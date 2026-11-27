@@ -37,9 +37,24 @@ pub enum Error {
     TruncatedData { path: PathBuf },
     #[error("{path}: not an IQ WAV (stereo, 16-bit PCM)")]
     NotIqWav { path: PathBuf },
+    #[error("{path}: invalid sample rate {rate}")]
+    InvalidSampleRate { path: PathBuf, rate: f64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A recording is only usable with a positive, finite sample rate: every duration and
+/// frequency derived from it would otherwise be infinite or NaN.
+fn check_rate(rate: f64, path: &Path) -> Result<()> {
+    if rate.is_finite() && rate > 0.0 {
+        Ok(())
+    } else {
+        Err(Error::InvalidSampleRate {
+            path: path.to_path_buf(),
+            rate,
+        })
+    }
+}
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::Io {
@@ -448,6 +463,7 @@ impl Reader {
             path: meta_path.clone(),
             source,
         })?;
+        check_rate(meta.global.sample_rate, &meta_path)?;
         let datatype = meta.datatype()?;
         let file = File::open(&data_path).map_err(io_err(&data_path))?;
         let len = file.metadata().map_err(io_err(&data_path))?.len();
@@ -470,6 +486,7 @@ impl Reader {
     fn open_wav(path: &Path) -> Result<Self> {
         let mut file = File::open(path).map_err(io_err(path))?;
         let (start, size, rate) = wav_iq_layout(&mut file, path)?;
+        check_rate(rate, path)?;
         file.seek(SeekFrom::Start(start)).map_err(io_err(path))?;
         let datatype = DataType::Ci16Le;
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -725,5 +742,42 @@ mod tests {
         w.write(&[0.0; 4]).unwrap();
         w.finish().unwrap();
         assert!(matches!(Reader::open(&mono), Err(Error::NotIqWav { .. })));
+    }
+
+    #[test]
+    fn rejects_a_recording_without_a_valid_sample_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, rate) in [("zero", "0"), ("negative", "-48000")] {
+            let base = dir.path().join(name);
+            std::fs::write(base.with_extension(DATA_EXT), [0u8; 4]).unwrap();
+            let json = format!(
+                r#"{{"global":{{"core:datatype":"cu8","core:sample_rate":{rate},
+                "core:version":"1.0.0"}},"captures":[{{"core:sample_start":0}}]}}"#
+            );
+            std::fs::write(base.with_extension(META_EXT), json).unwrap();
+            assert!(
+                matches!(Reader::open(&base), Err(Error::InvalidSampleRate { .. })),
+                "{name}"
+            );
+        }
+
+        let wav = dir.path().join("rate0.wav");
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 4]);
+        std::fs::write(&wav, b).unwrap();
+        assert!(matches!(
+            Reader::open(&wav),
+            Err(Error::InvalidSampleRate { .. })
+        ));
     }
 }
