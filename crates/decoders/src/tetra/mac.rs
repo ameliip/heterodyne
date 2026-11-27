@@ -265,7 +265,7 @@ impl LowerMac {
         self.stats.bsch += 1;
         let ok = d.crc_ok;
         let corrected = d.corrected;
-        let sync = ok.then(|| SyncPdu::parse(&d.info));
+        let sync = ok.then(|| SyncPdu::parse(&d.info)).flatten();
         if let Some(s) = sync.filter(|s| s.time.valid()) {
             self.stats.bsch_ok += 1;
             self.stats.corrected += u64::from(corrected);

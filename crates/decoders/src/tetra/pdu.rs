@@ -74,9 +74,12 @@ pub struct SyncPdu {
 }
 
 impl SyncPdu {
-    pub fn parse(bits: &[u8]) -> SyncPdu {
-        debug_assert!(bits.len() >= 60);
-        SyncPdu {
+    /// From the 60 type 1 bits of the BSCH; `None` if fewer bits are given.
+    pub fn parse(bits: &[u8]) -> Option<SyncPdu> {
+        if bits.len() < 60 {
+            return None;
+        }
+        Some(SyncPdu {
             system_code: field(bits, 0, 4) as u8,
             colour_code: field(bits, 4, 6) as u8,
             time: TdmaTime {
@@ -93,7 +96,7 @@ impl SyncPdu {
             neighbour_broadcast: field(bits, 55, 2) as u8,
             cell_service_level: field(bits, 57, 2) as u8,
             late_entry: bits[59] == 1,
-        }
+        })
     }
 
     pub fn summary(&self) -> String {
@@ -287,11 +290,14 @@ pub struct SysInfo {
 
 impl SysInfo {
     /// From all 124 bits of the block (the 10 and 00 headers included).
-    pub fn parse(bits: &[u8]) -> SysInfo {
-        debug_assert!(bits.len() >= 124);
+    /// `None` if fewer than 124 bits are given.
+    pub fn parse(bits: &[u8]) -> Option<SysInfo> {
+        if bits.len() < 124 {
+            return None;
+        }
         let cck = bits[43] == 1;
         let hf_or_cck = field(bits, 44, 16) as u16;
-        SysInfo {
+        Some(SysInfo {
             main_carrier: field(bits, 4, 12) as u16,
             band: field(bits, 16, 4) as u8,
             offset: field(bits, 20, 2) as u8,
@@ -309,7 +315,7 @@ impl SysInfo {
             location_area: field(bits, 82, 14) as u16,
             subscriber_class: field(bits, 96, 16) as u16,
             services: field(bits, 112, 12) as u16,
-        }
+        })
     }
 
     /// Frequency of the main downlink carrier, in Hz: band × 100 MHz, plus the carrier ×
@@ -461,7 +467,7 @@ impl MacPdu {
             1 if bits[2] == 0 => MacPdu::Frag,
             1 => MacPdu::End,
             2 => match field(bits, 2, 2) {
-                0 if bits.len() >= 124 => MacPdu::SysInfo(SysInfo::parse(bits)),
+                0 => SysInfo::parse(bits).map_or(MacPdu::Broadcast, MacPdu::SysInfo),
                 1 => MacPdu::AccessDefine,
                 2 => MacPdu::SysInfoDa,
                 _ => MacPdu::Broadcast,
@@ -555,12 +561,21 @@ mod tests {
     }
 
     #[test]
+    fn short_blocks_are_rejected_instead_of_panicking() {
+        assert!(SyncPdu::parse(&[0; 59]).is_none());
+        assert!(SyncPdu::parse(&[]).is_none());
+        assert!(SysInfo::parse(&[1; 123]).is_none());
+        assert!(SysInfo::parse(&[0; 124]).is_some());
+    }
+
+    #[test]
     fn sync_and_sysinfo_of_a_captured_cell() {
         // Type 1 bits of the first burst of `cella472_g40` (slot 0), read also from the
         // reference transcribed by osmo-tetra.
         let sync = SyncPdu::parse(&bits_of(
             "001110010110001101000010000000011111001110000111110011110001",
-        ));
+        ))
+        .expect("60 bits");
         assert_eq!((sync.system_code, sync.colour_code), (3, 37));
         assert_eq!((sync.mcc, sync.mnc), (999, 999));
         assert_eq!(

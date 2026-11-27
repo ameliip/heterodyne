@@ -20,9 +20,12 @@ pub struct Emb {
     pub corrected: u32,
 }
 
-/// Reads the EMB from the 24 centre dibits; `None` if the QR code fails.
+/// Reads the EMB from the 24 centre dibits; `None` if the QR code fails or `center` does
+/// not hold exactly 24 dibits.
 pub fn decode_emb(center: &[u8]) -> Option<Emb> {
-    debug_assert_eq!(center.len(), 24);
+    if center.len() != 24 {
+        return None;
+    }
     let word = center[..4]
         .iter()
         .chain(&center[20..])
@@ -40,9 +43,12 @@ pub fn decode_emb(center: &[u8]) -> Option<Emb> {
 /// Like [`decode_emb`] when the color code and the LCSS values possible in that position of
 /// the superframe are already known: picks the minimum-distance word among the few possible
 /// QR words, up to 3 bit errors, as long as it is unique. Gives more recognised bursts than
-/// the bare QR code (2 errors) without accepting random words.
+/// the bare QR code (2 errors) without accepting random words. `None` also when `center`
+/// does not hold exactly 24 dibits.
 pub fn decode_emb_expected(center: &[u8], color_code: u8, lcss: &[u8]) -> Option<Emb> {
-    debug_assert_eq!(center.len(), 24);
+    if center.len() != 24 {
+        return None;
+    }
     let word = center[..4]
         .iter()
         .chain(&center[20..])
@@ -213,5 +219,18 @@ mod tests {
         }
         let e = decode_emb(&c).unwrap();
         assert_eq!((e.color_code, e.pi, e.lcss, e.corrected), (5, false, 1, 0));
+    }
+
+    #[test]
+    fn wrong_length_centres_are_rejected_instead_of_panicking() {
+        for len in [0, 8, 23, 25] {
+            let center = vec![0u8; len];
+            assert_eq!(decode_emb(&center), None, "{len} dibits");
+            assert_eq!(
+                decode_emb_expected(&center, 1, &[0, 1, 2, 3]),
+                None,
+                "{len} dibits"
+            );
+        }
     }
 }
