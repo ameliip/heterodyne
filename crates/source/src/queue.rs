@@ -62,7 +62,8 @@ pub fn chunk_queue(
 }
 
 impl ChunkSender {
-    /// Queues a block with an even number of bytes (I and Q alternating). Returns false
+    /// Queues a block of bytes, I and Q alternating. An odd length is allowed: the last byte
+    /// waits for the next block. Returns false
     /// when nobody is left on the other side and it is best to stop.
     pub fn send(&self, chunk: Vec<u8>) -> bool {
         let samples = chunk.len() as u64 / 2;
@@ -92,8 +93,11 @@ impl ChunkReceiver {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.consumed >= self.current.len() {
-            self.current = match self.rx.recv_timeout(stall) {
+        // Fewer than two bytes left: no whole sample. An odd block leaves its last byte (an I
+        // without its Q) behind, and it is joined to the next block so the pairs stay aligned;
+        // returning 0 here would read as the end of the stream.
+        while self.current.len() - self.consumed < 2 {
+            let chunk = match self.rx.recv_timeout(stall) {
                 Ok(chunk) => chunk,
                 Err(RecvTimeoutError::Timeout) => return Err(Error::Stalled(stall.as_secs_f64())),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -106,6 +110,13 @@ impl ChunkReceiver {
                         .unwrap_or_else(|| "stream closed".into());
                     return Err(Error::Protocol(format!("{}: {reason}", self.what)));
                 }
+            };
+            self.current = if self.consumed < self.current.len() {
+                let mut joined = self.current[self.consumed..].to_vec();
+                joined.extend_from_slice(&chunk);
+                joined
+            } else {
+                chunk
             };
             self.consumed = 0;
         }
@@ -187,6 +198,34 @@ mod tests {
         assert!(tx.send(vec![255, 255, 255, 255]));
         assert_eq!(rx.read(&mut out, stall).unwrap(), 1);
         assert_eq!(out[0], Cf32::new(1.0, 1.0));
+    }
+
+    #[test]
+    fn odd_blocks_keep_i_and_q_paired_and_do_not_end_the_stream() {
+        let (tx, mut rx) = chunk_queue("test", 1.0, 4, 0.0);
+        assert!(tx.send(vec![0, 255, 255]));
+        assert!(tx.send(vec![]));
+        assert!(tx.send(vec![0]));
+        assert!(tx.send(vec![255, 0, 0]));
+        let mut out = [Cf32::default(); 4];
+        let stall = Duration::from_millis(10);
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            let n = rx.read(&mut out, stall).unwrap();
+            assert!(n > 0, "0 would mean the end of the stream");
+            got.extend_from_slice(&out[..n]);
+        }
+        assert_eq!(
+            got,
+            [
+                Cf32::new(-1.0, 1.0),
+                Cf32::new(1.0, -1.0),
+                Cf32::new(1.0, -1.0)
+            ]
+        );
+        // One byte left over: it waits, the read stalls instead of ending.
+        assert!(matches!(rx.read(&mut out, stall), Err(Error::Stalled(_))));
+        assert_eq!(rx.flush(), 0);
     }
 
     #[test]
