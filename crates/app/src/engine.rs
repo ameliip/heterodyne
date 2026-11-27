@@ -1292,11 +1292,12 @@ impl Worker {
                 }
             }
 
+            // The command loop only breaks out with an active source.
+            let Some(source) = self.source.as_mut() else {
+                continue;
+            };
             // Reading waits for samples: it is the source that paces time.
-            let stop = match read_full(
-                self.source.as_mut().expect("source present").as_mut(),
-                &mut block,
-            ) {
+            let stop = match read_full(source.as_mut(), &mut block) {
                 Ok(n) if n == block.len() => None,
                 Ok(_) => Some("the source ended".to_string()),
                 Err(error) => Some(error.to_string()),
@@ -1314,30 +1315,55 @@ impl Worker {
                     slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
                     slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
                 }
-                let _ = self.frames.send_blocking(Frame {
-                    db: vec![-200.0; FFT_SIZE],
-                    vfos: Vec::new(),
-                    recording_error: recording_error.clone(),
-                    dropped_samples: self.source.as_ref().map_or(0, |s| s.dropped_samples()),
-                    source_error: Some(reason),
+                // The engine stays alive and goes idle: a new OpenSource can follow.
+                let dropped_samples = self.source.as_ref().map_or(0, |s| s.dropped_samples());
+                self.source = None;
+                slots.clear();
+                adsb = None;
+                adsb_error = None;
+                info = SourceInfo {
+                    name: IDLE_SOURCE_NAME.to_string(),
+                    sample_rate: DEFAULT_SAMPLE_RATE,
                     center_freq,
-                    direct_sampling: self
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.is_direct_sampling()),
-                    control_error: control_error.clone(),
-                    audio: audio.as_ref().map(AudioOut::report),
-                    iq_recorded_s: iq.as_ref().map(IqRecording::seconds),
-                    events: std::mem::take(&mut sink.events),
-                    adsb: None,
-                    aprs: None,
-                    acars: None,
-                    trunk: None,
-                    edacs: None,
-                    info: info.clone(),
-                    gains_db: gains_db.clone(),
-                });
-                return;
+                    freq_range_hz: FULL_FREQ_RANGE_HZ,
+                    live: false,
+                };
+                gains_db = R820T_GAINS_DB.to_vec();
+                fs = info.sample_rate;
+                hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+                keep = hop.max(FFT_SIZE);
+                window = vec![Cf32::default(); keep];
+                block = vec![Cf32::default(); hop];
+                capture.finish(&mut recording_error);
+                capture = CallCapture::new(fs);
+                apply_specs(
+                    &mut slots,
+                    &specs,
+                    fs,
+                    center_freq,
+                    &self.edacs_table,
+                    &mut sink,
+                    &mut recording_error,
+                    &mut acars_closing(center_freq, &clock, &mut acars_table),
+                );
+                let mut frame = notice_frame(
+                    info.clone(),
+                    gains_db.clone(),
+                    center_freq,
+                    false,
+                    control_error.clone(),
+                    Some(reason),
+                    recording_error.clone(),
+                    audio.as_ref().map(AudioOut::report),
+                    iq.as_ref().map(IqRecording::seconds),
+                    std::mem::take(&mut sink.events),
+                );
+                frame.dropped_samples = dropped_samples;
+                if self.frames.send_blocking(frame).is_err() {
+                    // The UI is gone: nobody can send commands any more.
+                    return;
+                }
+                continue;
             }
 
             if let Some(recording) = &mut iq
@@ -1615,5 +1641,92 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use heterodyne_core::sigmf::{DataType, Meta, Writer};
+
+    use super::*;
+
+    const RATE: f64 = 48_000.0;
+
+    /// Source that delivers a fixed number of samples, then reports the end of the stream.
+    struct EndingSource {
+        info: SourceInfo,
+        left: usize,
+    }
+
+    impl Source for EndingSource {
+        fn info(&self) -> &SourceInfo {
+            &self.info
+        }
+
+        fn read(&mut self, out: &mut [Cf32]) -> heterodyne_source::Result<usize> {
+            let n = out.len().min(self.left);
+            out[..n].fill(Cf32::default());
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    fn next_frame(engine: &Engine, accept: impl Fn(&Frame) -> bool) -> Frame {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match engine.frames.try_recv() {
+                Ok(frame) if accept(&frame) => return frame,
+                Ok(_) => {}
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(async_channel::TryRecvError::Closed) => panic!("the engine thread ended"),
+            }
+        }
+        panic!("no matching frame within the deadline");
+    }
+
+    #[test]
+    fn engine_survives_the_end_of_the_source_and_opens_another() {
+        let source = EndingSource {
+            info: SourceInfo {
+                name: "ending".to_string(),
+                sample_rate: RATE,
+                center_freq: 100e6,
+                freq_range_hz: FULL_FREQ_RANGE_HZ,
+                live: false,
+            },
+            left: 10_000,
+        };
+        let engine = Engine::start(Some(Box::new(source)), Tuning::default(), Vec::new(), 0.0)
+            .expect("engine starts");
+
+        let stopped = next_frame(&engine, |frame| frame.source_error.is_some());
+        assert_eq!(stopped.info.name, IDLE_SOURCE_NAME);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stem = dir.path().join("tone");
+        let mut writer = Writer::create(&stem, DataType::Cf32Le).expect("create recording");
+        writer
+            .write(&vec![Cf32::new(0.5, 0.0); RATE as usize / 4])
+            .expect("write samples");
+        let (meta_path, _) = writer
+            .finish(Meta::new(DataType::Cf32Le, RATE, 145e6))
+            .expect("finish recording");
+
+        engine
+            .commands
+            .send(Command::OpenSource {
+                spec: SourceSpec::File(meta_path),
+                tuning: Tuning::default(),
+            })
+            .expect("engine still listening");
+        let running = next_frame(&engine, |frame| {
+            frame.source_error.is_none() && frame.info.name != IDLE_SOURCE_NAME
+        });
+        assert_eq!(running.info.sample_rate, RATE);
+        assert_eq!(running.center_freq, 145e6);
     }
 }

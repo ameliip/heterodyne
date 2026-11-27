@@ -1178,9 +1178,11 @@ impl Workspace {
             // (nothing when the listening VFO is not TETRA).
             self.trunk_report = frame.trunk;
             self.edacs_report = frame.edacs;
-            if frame.source_error.is_some() {
-                // Last update: it carries no spectrum, the screen stays as it was.
-                self.source_error = frame.source_error;
+            // A stopped source leaves the engine idle: the error stays on screen until the next
+            // frame, which comes from a new or closed source.
+            self.source_error = frame.source_error;
+            if self.source_error.is_some() {
+                // It carries no spectrum: the screen stays as it was.
                 continue;
             }
             self.status = frame
