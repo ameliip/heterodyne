@@ -144,6 +144,18 @@ struct Stereo {
     out: Vec<f32>,
 }
 
+/// Frequency where the DDC is tuned and, for SSB and CW, the beat oscillator frequency.
+fn tuning(config: &VfoConfig) -> (f64, Option<f64>) {
+    let bw = config.bandwidth_hz();
+    // In SSB the whole channel lies on one side of the tuned frequency.
+    match config.mode {
+        Mode::Usb => (config.offset_hz + bw / 2.0, Some(bw / 2.0)),
+        Mode::Lsb => (config.offset_hz - bw / 2.0, Some(-bw / 2.0)),
+        Mode::Cw { pitch_hz } => (config.offset_hz, Some(pitch_hz)),
+        Mode::Nfm { .. } | Mode::Wfm | Mode::Am => (config.offset_hz, None),
+    }
+}
+
 pub struct Vfo {
     config: VfoConfig,
     ddc: Ddc,
@@ -160,13 +172,7 @@ impl Vfo {
     /// `sample_rate` is that of the wideband input.
     pub fn new(sample_rate: f64, config: VfoConfig) -> Self {
         let bw = config.bandwidth_hz();
-        // In SSB the whole channel lies on one side of the tuned frequency.
-        let (tune, bfo_hz) = match config.mode {
-            Mode::Usb => (config.offset_hz + bw / 2.0, Some(bw / 2.0)),
-            Mode::Lsb => (config.offset_hz - bw / 2.0, Some(-bw / 2.0)),
-            Mode::Cw { pitch_hz } => (config.offset_hz, Some(pitch_hz)),
-            Mode::Nfm { .. } | Mode::Wfm | Mode::Am => (config.offset_hz, None),
-        };
+        let (tune, bfo_hz) = tuning(&config);
         // The wide broadcast channel already occupies much of the band: oversampling it 4x
         // would cost computation without improving anything.
         let min_rate = match config.mode {
@@ -296,6 +302,24 @@ impl Vfo {
 
     pub fn config(&self) -> &VfoConfig {
         &self.config
+    }
+
+    /// Applies a new configuration in place when mode and bandwidth stay the same: the offset
+    /// retunes the DDC without phase discontinuity and the squelch keeps its measured level,
+    /// while filters and demodulator keep their state (no click). Returns false, changing
+    /// nothing, when the processing chain differs and a new VFO is needed.
+    pub fn reconfigure(&mut self, config: VfoConfig) -> bool {
+        if config.mode != self.config.mode || config.bandwidth_hz() != self.config.bandwidth_hz() {
+            return false;
+        }
+        if config.offset_hz != self.config.offset_hz {
+            self.ddc.set_offset(tuning(&config).0);
+        }
+        if config.squelch_dbfs != self.config.squelch_dbfs {
+            self.squelch.set_threshold(config.squelch_dbfs);
+        }
+        self.config = config;
+        true
     }
 
     /// Mean power in the channel, in dBFS.
@@ -593,5 +617,58 @@ mod tests {
         assert!((y.len() as i64 - 48_000).abs() < 50);
         assert!(y[..23_000].iter().all(|v| *v == 0.0));
         assert!(y[30_000..].iter().any(|v| v.abs() > 0.3));
+    }
+
+    #[test]
+    fn reconfigure_changes_squelch_and_offset_in_place() {
+        let x = carrier(-20_000.0, 0.1, 250_000);
+        let base = VfoConfig::new(-20_000.0, Mode::Cw { pitch_hz: 700.0 });
+        let (first, second) = x.split_at(125_000);
+
+        // A squelch that stays open changes nothing in the audio: the chain is not restarted.
+        let mut reference = Vfo::new(250_000.0, base);
+        let mut tuned = Vfo::new(250_000.0, base);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        reference.process(first, &mut a);
+        tuned.process(first, &mut b);
+        let mut quieter = base;
+        quieter.squelch_dbfs = Some(-50.0);
+        assert!(tuned.reconfigure(quieter));
+        assert_eq!(tuned.config().squelch_dbfs, Some(-50.0));
+        reference.process(second, &mut a);
+        tuned.process(second, &mut b);
+        assert_eq!(a, b);
+
+        // Moving the offset away and back retunes the same chain.
+        let mut away = quieter;
+        away.offset_hz = 40_000.0;
+        assert!(tuned.reconfigure(away));
+        let mut silent = Vec::new();
+        tuned.process(second, &mut silent);
+        assert!(
+            silent[12_000..].iter().all(|v| *v == 0.0),
+            "squelch closes off the carrier"
+        );
+        assert!(tuned.reconfigure(quieter));
+        let mut back = Vec::new();
+        tuned.process(&x, &mut back);
+        let fit = tone_fit(&back[24_000..], AUDIO_RATE, &[700.0]);
+        assert!(fit.sinad_db() > 50.0, "SINAD {}", fit.sinad_db());
+    }
+
+    #[test]
+    fn reconfigure_refuses_a_different_chain() {
+        let base = VfoConfig::new(
+            0.0,
+            Mode::Nfm {
+                deviation_hz: 5_000.0,
+            },
+        );
+        let mut vfo = Vfo::new(250_000.0, base);
+        let mut wider = base;
+        wider.bandwidth_hz = Some(25_000.0);
+        assert!(!vfo.reconfigure(wider));
+        assert!(!vfo.reconfigure(VfoConfig::new(0.0, Mode::Am)));
+        assert_eq!(*vfo.config(), base);
     }
 }

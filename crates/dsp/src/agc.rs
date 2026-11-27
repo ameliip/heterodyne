@@ -69,6 +69,13 @@ impl Squelch {
         self.open
     }
 
+    /// Changes the threshold keeping the measured level: the new threshold applies from the
+    /// next sample, without the settling of a new squelch.
+    pub fn set_threshold(&mut self, threshold_dbfs: Option<f64>) {
+        self.threshold_db = threshold_dbfs;
+        self.open = threshold_dbfs.is_none_or(|thr| self.level_dbfs() > thr);
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -93,6 +100,22 @@ mod tests {
             let peak = y[24_000..].iter().fold(0f32, |a, v| a.max(v.abs()));
             assert!((peak - 0.5).abs() < 0.05, "amplitude {amp}: peak {peak}");
         }
+    }
+
+    #[test]
+    fn squelch_threshold_changes_keep_the_measured_level() {
+        let mut sq = Squelch::new(50_000.0, None);
+        let p = 10f64.powf(-30.0 / 10.0) as f32;
+        (0..5000).for_each(|_| {
+            sq.update(p);
+        });
+        sq.set_threshold(Some(-20.0));
+        assert!(!sq.is_open());
+        assert!((sq.level_dbfs() + 30.0).abs() < 0.1);
+        sq.set_threshold(Some(-40.0));
+        assert!(sq.is_open());
+        sq.set_threshold(None);
+        assert!(sq.is_open());
     }
 
     #[test]

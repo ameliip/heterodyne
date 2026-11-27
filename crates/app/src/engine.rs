@@ -291,6 +291,43 @@ fn build_vfo(sample_rate: f64, config: VfoConfig) -> (Vfo, Option<RdsDecoder>) {
 }
 
 impl Slot {
+    fn new(spec: VfoSpec, sample_rate: f64) -> Slot {
+        let (vfo, rds) = build_vfo(sample_rate, spec.config);
+        Slot {
+            spec,
+            vfo,
+            rds,
+            pocsag: None,
+            aprs: None,
+            aprs_error: None,
+            acars: None,
+            acars_error: None,
+            flex: None,
+            ism: None,
+            tetra: None,
+            edacs: None,
+            writer: None,
+            writer_stereo: false,
+            recorded_samples: 0,
+            was_open: false,
+        }
+    }
+
+    /// Applies a new VFO configuration. Squelch and offset change in place, so filters and
+    /// demodulator keep their state and the audio has no click; a new mode or bandwidth
+    /// needs a new VFO. Moving to another channel forgets the RDS station, changing only the
+    /// squelch keeps it.
+    fn set_config(&mut self, sample_rate: f64, config: VfoConfig) {
+        let old = self.vfo.config().offset_hz;
+        if self.vfo.reconfigure(config) {
+            if old != config.offset_hz {
+                self.restart_rds();
+            }
+        } else {
+            (self.vfo, self.rds) = build_vfo(sample_rate, config);
+        }
+    }
+
     /// Forgets the station received so far: do this when the VFO changes frequency.
     fn restart_rds(&mut self) {
         if self.rds.is_some() {
@@ -838,41 +875,11 @@ fn apply_specs(
     for spec in specs {
         let index = match slots.iter().position(|slot| slot.spec.id == spec.id) {
             Some(index) => {
-                if slots[index].spec.config != spec.config {
-                    let old = slots[index].spec.config;
-                    // Changing only the squelch keeps the same channel: the RDS decoder
-                    // continues with the station it is already receiving.
-                    let same_channel = old.offset_hz == spec.config.offset_hz
-                        && old.mode == spec.config.mode
-                        && old.bandwidth_hz() == spec.config.bandwidth_hz();
-                    let (vfo, rds) = build_vfo(sample_rate, spec.config);
-                    slots[index].vfo = vfo;
-                    if !same_channel {
-                        slots[index].rds = rds;
-                    }
-                }
+                slots[index].set_config(sample_rate, spec.config);
                 index
             }
             None => {
-                let (vfo, rds) = build_vfo(sample_rate, spec.config);
-                slots.push(Slot {
-                    spec: *spec,
-                    vfo,
-                    rds,
-                    pocsag: None,
-                    aprs: None,
-                    aprs_error: None,
-                    acars: None,
-                    acars_error: None,
-                    flex: None,
-                    ism: None,
-                    tetra: None,
-                    edacs: None,
-                    writer: None,
-                    writer_stereo: false,
-                    recorded_samples: 0,
-                    was_open: false,
-                });
+                slots.push(Slot::new(*spec, sample_rate));
                 slots.len() - 1
             }
         };
@@ -1695,6 +1702,55 @@ mod tests {
             spec: SourceSpec::File(path),
             tuning: Tuning::default(),
         }
+    }
+
+    #[test]
+    fn a_squelch_change_keeps_the_vfo_running() {
+        let fs = 250_000.0;
+        let tone: Vec<Cf32> = (0..fs as usize)
+            .map(|n| Cf32::from_polar(0.1, (n as f64 * 0.37).sin() as f32 * 2.0))
+            .collect();
+        let (first, second) = tone.split_at(tone.len() / 2);
+        let mut config = VfoConfig::new(
+            0.0,
+            Mode::Nfm {
+                deviation_hz: 5_000.0,
+            },
+        );
+        let spec = VfoSpec {
+            id: 1,
+            config,
+            listen: true,
+            record: false,
+            skip_silence: false,
+            pocsag: false,
+            aprs: false,
+            acars: false,
+            flex: false,
+            ism: false,
+            tetra: false,
+            edacs: false,
+            selected_call: None,
+        };
+        let mut slot = Slot::new(spec, fs);
+        let mut reference = Vfo::new(fs, config);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        reference.process(first, &mut a);
+        slot.vfo.process(first, &mut b);
+
+        // A threshold the signal always exceeds: rebuilding the VFO would restart filters
+        // and demodulator, and the audio would differ from the uninterrupted one.
+        config.squelch_dbfs = Some(-60.0);
+        slot.set_config(fs, config);
+        assert_eq!(slot.vfo.config().squelch_dbfs, Some(-60.0));
+        reference.process(second, &mut a);
+        slot.vfo.process(second, &mut b);
+        assert_eq!(a, b);
+
+        // A new bandwidth needs a new chain.
+        config.bandwidth_hz = Some(25_000.0);
+        slot.set_config(fs, config);
+        assert_eq!(slot.vfo.config().bandwidth_hz, Some(25_000.0));
     }
 
     #[test]
