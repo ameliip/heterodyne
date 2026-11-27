@@ -1805,6 +1805,9 @@ impl Workspace {
         };
         // Rate correction and audio interruptions: gaps and discarded samples.
         let audio = self.audio.map_or(String::new(), |a| {
+            if a.failed {
+                return "   DEVICE LOST, reopening".to_string();
+            }
             format!(
                 "   {:+.0} ppm   gaps {}   discarded {}",
                 a.correction_ppm, a.underruns, a.dropped

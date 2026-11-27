@@ -220,6 +220,9 @@ fn codec_panel(ws: &Workspace) -> Div {
     let codec_color = if vfo.tetra { GREEN } else { TEXT_DIM };
     let load = tetra.map_or("-".to_string(), |t| format!("{:.1}%", t.cpu_load * 100.0));
     let audio = ws.audio.map_or("starting".to_string(), |a| {
+        if a.failed {
+            return "device lost, reopening".to_string();
+        }
         format!(
             "rate {:+.0} ppm · gaps {} · discarded {}",
             a.correction_ppm, a.underruns, a.dropped

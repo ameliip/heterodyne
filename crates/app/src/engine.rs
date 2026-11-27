@@ -46,6 +46,8 @@ pub const FFT_SIZE: usize = 2048;
 pub const ROWS_PER_SECOND: f64 = 40.0;
 /// Source name when the engine is idle.
 pub const IDLE_SOURCE_NAME: &str = "no source";
+/// Interval between attempts to reopen a failed audio stream.
+const AUDIO_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A VFO as requested by the UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -963,6 +965,7 @@ impl Worker {
                 None
             }
         };
+        let mut audio_retry_at = Instant::now();
         let mut recording_error = None;
         let mut sink = Sink {
             events: Vec::new(),
@@ -1105,6 +1108,7 @@ impl Worker {
                         );
                     }
                     Command::Volume(volume) => {
+                        self.volume = volume;
                         if let Some(out) = &audio {
                             out.set_volume(volume);
                         }
@@ -1555,6 +1559,15 @@ impl Worker {
                 .iter()
                 .find(|slot| slot.spec.listen && slot.spec.edacs)
                 .and_then(|slot| slot.edacs.as_ref().map(EdacsRun::report));
+            // A failed audio stream (device unplugged) plays nothing: try to reopen it, at most
+            // once every AUDIO_RETRY.
+            if audio.as_ref().is_some_and(AudioOut::failed) && Instant::now() >= audio_retry_at {
+                audio_retry_at = Instant::now() + AUDIO_RETRY;
+                if let Ok(out) = AudioOut::open() {
+                    out.set_volume(self.volume);
+                    audio = Some(out);
+                }
+            }
             let frame = Frame {
                 db: power
                     .iter()

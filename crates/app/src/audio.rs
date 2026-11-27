@@ -1,7 +1,7 @@
 //! Audio output on the system default device.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -15,6 +15,9 @@ struct Shared {
     queue: Mutex<AudioQueue>,
     /// Linear gain, stored as the bits of an f32.
     gain: AtomicU32,
+    /// Set by the stream when it fails (device unplugged, driver error): from then on it
+    /// plays nothing and has to be reopened.
+    failed: AtomicBool,
 }
 
 /// How the audio output is performing.
@@ -27,6 +30,8 @@ pub struct AudioReport {
     pub underruns: u64,
     /// Samples discarded because the queue was full.
     pub dropped: u64,
+    /// The stream failed and plays nothing: the engine tries to reopen it.
+    pub failed: bool,
 }
 
 /// Open audio stream. It must be kept alive on the thread that created it.
@@ -62,6 +67,7 @@ impl AudioOut {
         let shared = Arc::new(Shared {
             queue: Mutex::new(AudioQueue::new(rate)),
             gain: AtomicU32::new(0f32.to_bits()),
+            failed: AtomicBool::new(false),
         });
         let stream = match format {
             cpal::SampleFormat::F32 => build::<f32>(&device, &config, channels, shared.clone()),
@@ -119,9 +125,12 @@ impl AudioOut {
             output.clear();
             resampler.process(input, output);
         }
-        let Ok(mut queue) = self.shared.queue.lock() else {
-            return;
-        };
+        // A panic while holding the lock leaves only samples behind: playback goes on.
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         queue.push(&self.output[0], &self.output[1]);
         let (fill, primed) = (queue.len(), queue.is_primed());
         let (underruns, dropped) = (queue.underruns, queue.dropped);
@@ -142,11 +151,20 @@ impl AudioOut {
             correction_ppm: (self.control.learned_offset() * 1e6) as f32,
             underruns,
             dropped,
+            failed: false,
         };
     }
 
+    /// True when the stream reported an error and no longer plays.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
+    }
+
     pub fn report(&self) -> AudioReport {
-        self.report
+        AudioReport {
+            failed: self.failed(),
+            ..self.report
+        }
     }
 }
 
@@ -159,36 +177,62 @@ fn build<T>(
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
+    let errors = shared.clone();
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             let gain = f32::from_bits(shared.gain.load(Ordering::Relaxed));
-            match shared.queue.lock() {
-                Ok(mut queue) => {
-                    let silence = T::from_sample(0.0f32);
-                    for frame in data.chunks_mut(channels) {
-                        let [left, right] = queue.pop();
-                        let level = |sample: f32| T::from_sample((sample * gain).clamp(-1.0, 1.0));
-                        if channels == 1 {
-                            frame[0] = level((left + right) / 2.0);
-                            continue;
-                        }
-                        // Only the two front channels: on multichannel devices the others
-                        // (center, subwoofer, surround) stay silent.
-                        for (index, out) in frame.iter_mut().enumerate() {
-                            *out = match index {
-                                0 => level(left),
-                                1 => level(right),
-                                _ => silence,
-                            };
-                        }
-                    }
+            let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let silence = T::from_sample(0.0f32);
+            for frame in data.chunks_mut(channels) {
+                let [left, right] = queue.pop();
+                let level = |sample: f32| T::from_sample((sample * gain).clamp(-1.0, 1.0));
+                if channels == 1 {
+                    frame[0] = level((left + right) / 2.0);
+                    continue;
                 }
-                Err(_) => data.fill(T::from_sample(0.0f32)),
+                // Only the two front channels: on multichannel devices the others
+                // (center, subwoofer, surround) stay silent.
+                for (index, out) in frame.iter_mut().enumerate() {
+                    *out = match index {
+                        0 => level(left),
+                        1 => level(right),
+                        _ => silence,
+                    };
+                }
             }
         },
-        |_error| {},
+        move |error: cpal::Error| {
+            if is_fatal(error.kind()) {
+                errors.failed.store(true, Ordering::Relaxed);
+            }
+        },
         None,
     )?;
     Ok(stream)
+}
+
+/// True for the stream errors after which nothing more is played. Underruns, a refused
+/// real-time priority and a route the backend already followed are only warnings: the
+/// stream keeps playing, and reopening it would just cut the audio.
+fn is_fatal(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_failures_mark_the_stream_as_failed() {
+        assert!(!is_fatal(cpal::ErrorKind::Xrun));
+        assert!(!is_fatal(cpal::ErrorKind::RealtimeDenied));
+        assert!(!is_fatal(cpal::ErrorKind::DeviceChanged));
+        assert!(is_fatal(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(is_fatal(cpal::ErrorKind::StreamInvalidated));
+        assert!(is_fatal(cpal::ErrorKind::BackendError));
+    }
 }
