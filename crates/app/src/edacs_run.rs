@@ -254,14 +254,18 @@ impl EdacsRun {
         self.apply_actions(&actions, center_freq);
     }
 
-    /// Appends the audio of the call being played.
-    pub fn audio(&mut self, out: &mut Vec<f32>) {
-        let Some(lcn) = self.effective() else {
+    /// Replaces `out` (the VFO audio of this block) with the audio of the call being played,
+    /// as TETRA does: silence when no call is played or its audio has not arrived yet.
+    pub fn audio(&mut self, out: &mut [f32]) {
+        let channel = self.effective().and_then(|lcn| self.channels.get_mut(&lcn));
+        let Some(channel) = channel else {
+            out.fill(0.0);
             return;
         };
-        if let Some(channel) = self.channels.get_mut(&lcn) {
-            out.append(&mut channel.pending);
-        }
+        let n = out.len().min(channel.pending.len());
+        out[..n].copy_from_slice(&channel.pending[..n]);
+        out[n..].fill(0.0);
+        channel.pending.drain(..n);
     }
 
     /// True when at least one call can be played right now.
@@ -447,6 +451,13 @@ mod tests {
 
     const CENTER_FREQ: f64 = 866_000_000.0;
     const CONTROL_OFFSET_HZ: f64 = -75_000.0;
+    /// One engine block of audio, and a value the decoded audio never takes.
+    const BLOCK: usize = 1_200;
+    const SENTINEL: f32 = 7.0;
+
+    fn rms(audio: &[f32]) -> f32 {
+        (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt()
+    }
 
     fn table() -> LcnTable {
         LcnTable::from_entries([
@@ -512,15 +523,19 @@ mod tests {
             .collect();
         assert_eq!(analog, vec![1, 2, 4]);
         assert!(report.calls.iter().any(|call| call.badge() == "PROVOICE"));
-        let mut audio = Vec::new();
+        // The call audio replaces the VFO audio: same length, nothing of the old content left.
+        let mut audio = vec![SENTINEL; BLOCK];
         run.audio(&mut audio);
-        assert!(!audio.is_empty());
+        assert_eq!(audio.len(), BLOCK);
+        assert!(audio.iter().all(|s| *s != SENTINEL));
+        assert!(rms(&audio) > 0.0);
         // ProVoice has its own IMBE channel and reaches the audio engine too.
         run.select(Some(3));
-        audio.clear();
+        let mut audio = vec![SENTINEL; BLOCK];
         run.audio(&mut audio);
-        assert!(!audio.is_empty());
-        let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
+        assert_eq!(audio.len(), BLOCK);
+        assert!(audio.iter().all(|s| *s != SENTINEL));
+        let rms = rms(&audio);
         assert!(rms > 0.05, "rms {rms}");
     }
 
@@ -542,8 +557,10 @@ mod tests {
         let report = run.report();
         assert_eq!(report.calls.len(), 4);
         assert!(report.calls.iter().all(|call| call.freq_hz.is_none()));
-        let mut audio = Vec::new();
+        // No playable call: the control channel audio becomes silence.
+        let mut audio = vec![SENTINEL; BLOCK];
         run.audio(&mut audio);
-        assert!(audio.is_empty());
+        assert_eq!(audio.len(), BLOCK);
+        assert!(audio.iter().all(|s| *s == 0.0));
     }
 }
