@@ -101,6 +101,9 @@ pub struct EdacsRun {
     load: f32,
     closed: bool,
     events: u64,
+    /// Set when a traffic channel starts for a new call; the engine reads it to trigger an IQ
+    /// capture of the call.
+    followed: bool,
 }
 
 impl EdacsRun {
@@ -124,6 +127,7 @@ impl EdacsRun {
             elapsed_s: 0.0,
             load: 0.0,
             closed: false,
+            followed: false,
             events: 0,
         })
     }
@@ -268,9 +272,9 @@ impl EdacsRun {
         channel.pending.drain(..n);
     }
 
-    /// True when at least one call can be played right now.
+    /// True once, right after a traffic channel started for a new call, as in TETRA.
     pub fn take_followed(&mut self) -> bool {
-        self.effective().is_some()
+        std::mem::take(&mut self.followed)
     }
 
     fn handle_event(
@@ -355,6 +359,7 @@ impl EdacsRun {
                     Err(_) => continue,
                 },
             };
+            self.followed = true;
             self.channels.insert(
                 lcn,
                 Traffic {
@@ -471,6 +476,11 @@ mod tests {
 
     /// Decodes the whole `edacs-trunk` preset once, in blocks of 1/40 s.
     fn run_with(table: LcnTable) -> EdacsRun {
+        run_counting(table).0
+    }
+
+    /// Like [`run_with`], also counting the blocks after which `take_followed` was true.
+    fn run_counting(table: LcnTable) -> (EdacsRun, usize) {
         let dir = tempfile::tempdir().unwrap();
         let scenario = heterodyne_sim::preset("edacs-trunk").unwrap();
         let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
@@ -479,15 +489,17 @@ mod tests {
         let mut run = EdacsRun::start(fs, CONTROL_OFFSET_HZ, table).unwrap();
         let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
         let mut events = Vec::new();
+        let mut followed = 0;
         loop {
             let n = reader.read(&mut block).unwrap();
             if n == 0 {
                 break;
             }
             run.process(&block[..n], CENTER_FREQ, &mut events);
+            followed += usize::from(run.take_followed());
         }
         assert!(!events.is_empty());
-        run
+        (run, followed)
     }
 
     fn run() -> EdacsRun {
@@ -537,6 +549,15 @@ mod tests {
         assert!(audio.iter().all(|s| *s != SENTINEL));
         let rms = rms(&audio);
         assert!(rms > 0.05, "rms {rms}");
+    }
+
+    #[test]
+    fn take_followed_is_true_once_per_followed_call() {
+        let (mut run, followed) = run_counting(table());
+        // Four playable calls in the preset, each starting its own traffic channel once; the
+        // calls on LCN 3 and 4 start in the same block, so three blocks raise the flag.
+        assert_eq!(followed, 3);
+        assert!(!run.take_followed());
     }
 
     #[test]
