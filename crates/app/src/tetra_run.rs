@@ -30,6 +30,7 @@ use heterodyne_dsp::resample::Resampler;
 use heterodyne_trunk::{Action, Follow, Tracker, TrafficRun};
 
 use crate::events::{Event, PANEL_CAPACITY};
+use crate::iq_history::IqHistory;
 use crate::tetra::{
     ActivityEvent, CellDetails, CurrentCall, MmEventData, NeighbourCellView, SdsEventData,
     TetraLock, TetraStatus, TimeslotKind, TimeslotState, TrunkCall, TrunkReport, event, mm_event,
@@ -153,10 +154,9 @@ pub struct TetraRun {
     samples: u64,
     /// Time spent decoding, in seconds, for the load.
     busy_s: f64,
-    /// Recent wideband samples, to pre-roll a newly started traffic carrier.
-    history: Vec<Cf32>,
-    /// Maximum length of `history`, in samples (about [`PREROLL_S`]).
-    history_cap: usize,
+    /// Recent wideband samples (about [`PREROLL_S`]), to pre-roll a newly started traffic
+    /// carrier.
+    history: IqHistory,
     /// Set when the trunk tracker followed a call; the engine reads it to trigger an IQ
     /// capture. Cleared when read.
     followed: bool,
@@ -197,8 +197,7 @@ impl TetraRun {
             priority: HashMap::new(),
             samples: 0,
             busy_s: 0.0,
-            history: Vec::new(),
-            history_cap: (sample_rate * PREROLL_S) as usize,
+            history: IqHistory::new((sample_rate * PREROLL_S) as usize),
             followed: false,
             bursts: Vec::new(),
             blocks: Vec::new(),
@@ -576,7 +575,9 @@ impl TetraRun {
             if !self.history.is_empty() {
                 self.run_events.clear();
                 if let Some(run) = self.runs.get_mut(&f.carrier) {
-                    run.process(&self.history, &mut self.run_events);
+                    let (older, newer) = self.history.as_slices();
+                    run.process(older, &mut self.run_events);
+                    run.process(newer, &mut self.run_events);
                 }
                 self.run_events.clear();
             }
@@ -675,14 +676,7 @@ impl TetraRun {
     /// Appends the last wideband block to the history, dropping the oldest samples past
     /// [`PREROLL_S`].
     fn record(&mut self, block: &[Cf32]) {
-        if self.history_cap == 0 {
-            return;
-        }
-        self.history.extend_from_slice(block);
-        let excess = self.history.len().saturating_sub(self.history_cap);
-        if excess > 0 {
-            self.history.drain(..excess);
-        }
+        self.history.push(block);
     }
 
     /// Decodes one traffic event of a carrier: a TCH block becomes the voice of the call

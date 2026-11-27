@@ -35,6 +35,7 @@ use crate::edacs::{EdacsReport, EdacsStatus};
 use crate::edacs_run::{EdacsRun, sync_edacs};
 use crate::events::{Event, EventLog};
 use crate::flex_run::{FlexRun, sync_flex};
+use crate::iq_history::IqHistory;
 use crate::ism_run::{IsmRun, sync_ism};
 use crate::recording::{audio_file_name, iq_file_stem, should_write};
 use crate::tetra::{TetraStatus, TrunkReport};
@@ -762,9 +763,8 @@ const CAPTURE_POST_S: f64 = 20.0;
 /// after the trigger, to capture the D-SETUP on the MCCH and the voice on the traffic
 /// carrier without recording non-stop.
 struct CallCapture {
-    /// Pre-roll samples, from the oldest to the newest.
-    pre: Vec<Cf32>,
-    pre_cap: usize,
+    /// Pre-roll samples.
+    pre: IqHistory,
     post_left: usize,
     recording: Option<IqRecording>,
 }
@@ -772,8 +772,7 @@ struct CallCapture {
 impl CallCapture {
     fn new(sample_rate: f64) -> Self {
         CallCapture {
-            pre: Vec::new(),
-            pre_cap: (sample_rate * CAPTURE_PRE_S) as usize,
+            pre: IqHistory::new((sample_rate * CAPTURE_PRE_S) as usize),
             post_left: 0,
             recording: None,
         }
@@ -790,10 +789,13 @@ impl CallCapture {
     }
 
     /// Feeds a block; with `trigger` it starts a capture (pre-roll + tail), if there
-    /// is not already one running.
+    /// is not already one running. The pre-roll is kept only while `armed` (a VFO that can
+    /// trigger is running); otherwise it is dropped, while a capture in progress still
+    /// writes its tail.
     fn feed(
         &mut self,
         block: &[Cf32],
+        armed: bool,
         trigger: bool,
         info: &SourceInfo,
         center_freq: f64,
@@ -802,10 +804,14 @@ impl CallCapture {
         if trigger && self.recording.is_none() {
             match IqRecording::start(info, center_freq) {
                 Ok(mut rec) => {
-                    if !self.pre.is_empty()
-                        && let Err(e) = rec.writer.write(&self.pre)
-                    {
-                        *error = Some(format!("call recording interrupted: {e:#}"));
+                    let (older, newer) = self.pre.as_slices();
+                    for part in [older, newer] {
+                        if !part.is_empty()
+                            && let Err(e) = rec.writer.write(part)
+                        {
+                            *error = Some(format!("call recording interrupted: {e:#}"));
+                            break;
+                        }
                     }
                     eprintln!(
                         "TETRA-TRUNK capture start {:.1}s pre-roll + {:.1}s tail",
@@ -818,10 +824,10 @@ impl CallCapture {
                 Err(e) => *error = Some(format!("call recording not started: {e:#}")),
             }
         }
-        self.pre.extend_from_slice(block);
-        let excess = self.pre.len().saturating_sub(self.pre_cap);
-        if excess > 0 {
-            self.pre.drain(..excess);
+        if armed {
+            self.pre.push(block);
+        } else {
+            self.pre.clear();
         }
         if let Some(rec) = &mut self.recording {
             if let Err(e) = rec.writer.write(block) {
@@ -1480,6 +1486,7 @@ impl Worker {
 
             capture.feed(
                 &block,
+                slots.iter().any(|s| s.tetra.is_some() || s.edacs.is_some()),
                 tetra_trigger,
                 &info,
                 center_freq,
@@ -1702,6 +1709,23 @@ mod tests {
             spec: SourceSpec::File(path),
             tuning: Tuning::default(),
         }
+    }
+
+    #[test]
+    fn call_capture_keeps_a_pre_roll_only_while_armed() {
+        let info = idle_info(145e6);
+        let block = vec![Cf32::new(0.1, 0.0); 4096];
+        let mut error = None;
+        let mut capture = CallCapture::new(10_000.0);
+        capture.feed(&block, false, false, &info, 145e6, &mut error);
+        assert!(capture.pre.is_empty(), "no trunk VFO: nothing is buffered");
+        for _ in 0..10 {
+            capture.feed(&block, true, false, &info, 145e6, &mut error);
+        }
+        assert_eq!(capture.pre.len(), 20_000, "2 s at 10 kS/s");
+        capture.feed(&block, false, false, &info, 145e6, &mut error);
+        assert!(capture.pre.is_empty(), "disarmed: the pre-roll is dropped");
+        assert!(error.is_none());
     }
 
     #[test]
