@@ -1,7 +1,7 @@
 //! `tetra` command: continuous downlink TETRA bursts (π/4-DQPSK at 18 kbaud) from an IQ
 //! channel, and check of the simulated TETRA signals against the ground truth.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -303,16 +303,31 @@ fn write_tch_wav(id: u16, blocks: &[TchBlock], dir: &Path) -> Result<()> {
 /// Number of VFOs available for the voice channels of the trunk tracker.
 const TRUNK_MAX_CHANNELS: usize = 4;
 
+/// Seconds of band history fed to a newly started traffic carrier, so its burst sync locks
+/// before the call's first voice (as in the app).
+const PREROLL_S: f64 = 1.1;
+
+/// A traffic carrier that delivers no TCH block of a followed call for this long is closed:
+/// it covers a release (D-RELEASE) that was not decoded.
+const TRAFFIC_IDLE_S: f64 = 30.0;
+
 /// The multi-carrier trunk tracker in the `cli`: follows the calls assigned to another
-/// carrier, runs one [`TrafficRun`] per traffic carrier and collects each call's TCH blocks
-/// by its usage marker, so the ACELP voice can be written per call.
+/// carrier, runs one [`TrafficRun`] per traffic carrier in use and collects each call's TCH
+/// blocks by its usage marker, so the ACELP voice can be written per call.
 struct Trunk {
     tracker: Tracker,
     runs: HashMap<u16, TrafficRun>,
     /// Per carrier: usage marker → call id.
     markers: HashMap<u16, HashMap<u8, u16>>,
+    /// Per carrier: the sample count of its last follow or TCH block.
+    active_at: HashMap<u16, u64>,
     /// Per call: the TCH blocks collected on the traffic carrier.
     voice: HashMap<u16, Vec<TchBlock>>,
+    /// Recent wideband samples, to pre-roll a newly started traffic carrier.
+    history: VecDeque<Cf32>,
+    history_cap: usize,
+    /// Samples processed so far.
+    samples: u64,
     sample_rate: f64,
     center_freq: f64,
 }
@@ -323,7 +338,11 @@ impl Trunk {
             tracker: Tracker::new(TRUNK_MAX_CHANNELS),
             runs: HashMap::new(),
             markers: HashMap::new(),
+            active_at: HashMap::new(),
             voice: HashMap::new(),
+            history: VecDeque::new(),
+            history_cap: (sample_rate * PREROLL_S) as usize,
+            samples: 0,
             sample_rate,
             center_freq,
         }
@@ -343,7 +362,12 @@ impl Trunk {
                     if !self.runs.contains_key(&f.carrier) {
                         let offset = f.freq_hz - self.center_freq;
                         match TrafficRun::start(self.sample_rate, offset) {
-                            Ok(run) => {
+                            Ok(mut run) => {
+                                // The segments recovered by the pre-roll belong to earlier
+                                // traffic: they are discarded.
+                                if !self.history.is_empty() {
+                                    run.process(self.history.make_contiguous(), &mut Vec::new());
+                                }
                                 self.runs.insert(f.carrier, run);
                             }
                             Err(e) => {
@@ -356,6 +380,7 @@ impl Trunk {
                             }
                         }
                     }
+                    self.active_at.insert(f.carrier, self.samples);
                     self.markers
                         .entry(f.carrier)
                         .or_default()
@@ -370,12 +395,27 @@ impl Trunk {
                     );
                 }
                 Action::Drop { call } => {
-                    for m in self.markers.values_mut() {
-                        m.retain(|_, c| *c != call);
-                    }
                     println!("TRUNK  releasing call {call}");
+                    self.release(call);
                 }
             }
+        }
+    }
+
+    /// Releases a call: its usage marker goes away, and so does the receiver of a carrier no
+    /// other call uses.
+    fn release(&mut self, call: u16) {
+        for m in self.markers.values_mut() {
+            m.retain(|_, c| *c != call);
+        }
+        let unused: Vec<u16> = self
+            .runs
+            .keys()
+            .filter(|carrier| self.markers.get(carrier).is_none_or(HashMap::is_empty))
+            .copied()
+            .collect();
+        for carrier in unused {
+            self.close_carrier(carrier);
         }
     }
 
@@ -386,81 +426,104 @@ impl Trunk {
         for (carrier, run) in self.runs.iter_mut() {
             events.clear();
             run.process(block, &mut events);
-            for event in events.drain(..) {
-                let TrafficEvent::Block {
-                    at_s,
-                    slot,
-                    time,
-                    channel: Channel::Tch,
-                    half,
-                    marker: Some(marker),
-                    bits,
-                } = event
-                else {
-                    continue;
-                };
-                let Some(call) = self
-                    .markers
-                    .get(carrier)
-                    .and_then(|m| m.get(&marker))
-                    .copied()
-                else {
-                    continue;
-                };
-                self.voice.entry(call).or_default().push(TchBlock {
-                    at_s,
-                    slot,
-                    time,
-                    half,
-                    bits,
-                });
+            if collect_tch(*carrier, &mut events, &self.markers, &mut self.voice) {
+                self.active_at.insert(*carrier, self.samples);
             }
         }
+        if self.history_cap > 0 {
+            self.history.extend(block);
+            let excess = self.history.len().saturating_sub(self.history_cap);
+            self.history.drain(..excess);
+        }
+        self.samples += block.len() as u64;
+        let idle = (TRAFFIC_IDLE_S * self.sample_rate) as u64;
+        let stale: Vec<u16> = self
+            .runs
+            .keys()
+            .filter(|carrier| {
+                let at = self.active_at.get(carrier).copied().unwrap_or(0);
+                self.samples.saturating_sub(at) > idle
+            })
+            .copied()
+            .collect();
+        for carrier in stale {
+            println!("TRUNK  carrier {carrier} idle for {TRAFFIC_IDLE_S:.0} s: closing it");
+            self.close_carrier(carrier);
+        }
+    }
+
+    /// Stops the receiver of a carrier: its last TCH blocks still go to their calls, then
+    /// the carrier and its usage markers are forgotten. The collected voice is kept.
+    fn close_carrier(&mut self, carrier: u16) {
+        if let Some(mut run) = self.runs.remove(&carrier) {
+            let mut events = Vec::new();
+            run.finish(&mut events);
+            collect_tch(carrier, &mut events, &self.markers, &mut self.voice);
+        }
+        self.markers.remove(&carrier);
+        self.active_at.remove(&carrier);
     }
 
     /// End of the stream: finishes the runs and the tracker.
     fn finish(&mut self) {
-        let mut events = Vec::new();
-        for (carrier, run) in &mut self.runs {
-            events.clear();
-            run.finish(&mut events);
-            for event in events.drain(..) {
-                let TrafficEvent::Block {
-                    at_s,
-                    slot,
-                    time,
-                    channel: Channel::Tch,
-                    half,
-                    marker: Some(marker),
-                    bits,
-                } = event
-                else {
-                    continue;
-                };
-                let Some(call) = self
-                    .markers
-                    .get(carrier)
-                    .and_then(|m| m.get(&marker))
-                    .copied()
-                else {
-                    continue;
-                };
-                self.voice.entry(call).or_default().push(TchBlock {
-                    at_s,
-                    slot,
-                    time,
-                    half,
-                    bits,
-                });
+        let carriers: Vec<u16> = self.runs.keys().copied().collect();
+        for carrier in carriers {
+            if let Some(run) = self.runs.get_mut(&carrier) {
+                let mut events = Vec::new();
+                run.finish(&mut events);
+                collect_tch(carrier, &mut events, &self.markers, &mut self.voice);
             }
         }
         self.tracker.finish(&mut Vec::new());
+    }
+
+    /// Number of traffic carrier receivers running.
+    #[cfg(test)]
+    fn traffic_runs(&self) -> usize {
+        self.runs.len()
     }
 
     /// The collected TCH blocks per call.
     fn voice(&self) -> &HashMap<u16, Vec<TchBlock>> {
         &self.voice
     }
+}
+
+/// Moves the TCH blocks of a carrier's traffic events to the voice of the call that owns
+/// their usage marker. True when at least one block belonged to a followed call.
+fn collect_tch(
+    carrier: u16,
+    events: &mut Vec<TrafficEvent>,
+    markers: &HashMap<u16, HashMap<u8, u16>>,
+    voice: &mut HashMap<u16, Vec<TchBlock>>,
+) -> bool {
+    let mut any = false;
+    for event in events.drain(..) {
+        let TrafficEvent::Block {
+            at_s,
+            slot,
+            time,
+            channel: Channel::Tch,
+            half,
+            marker: Some(marker),
+            bits,
+        } = event
+        else {
+            continue;
+        };
+        let Some(call) = markers.get(&carrier).and_then(|m| m.get(&marker)).copied() else {
+            continue;
+        };
+        any = true;
+        voice.entry(call).or_default().push(TchBlock {
+            at_s,
+            slot,
+            time,
+            half,
+            bits,
+        });
+    }
+    any
 }
 
 /// Timeslot list of a bitmap (one bit per timeslot, TN 1 to 4, most significant first).
@@ -1314,4 +1377,49 @@ pub fn check(path: &Path, truth: &Truth) -> Result<usize> {
         );
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod trunk_tests {
+    use super::*;
+
+    const RATE: f64 = 200_000.0;
+
+    /// A trunk with calls on carrier 7 at the given usage markers, as a follow leaves it.
+    fn trunk_with(calls: &[(u16, u8)]) -> Trunk {
+        let mut trunk = Trunk::new(RATE, 0.0);
+        trunk
+            .runs
+            .insert(7, TrafficRun::start(RATE, 25_000.0).unwrap());
+        trunk.active_at.insert(7, 0);
+        for (call, marker) in calls {
+            trunk.markers.entry(7).or_default().insert(*marker, *call);
+        }
+        trunk
+    }
+
+    #[test]
+    fn a_traffic_carrier_stops_when_its_last_call_is_released() {
+        let mut trunk = trunk_with(&[(20, 11), (21, 12)]);
+        trunk.release(20);
+        assert_eq!(trunk.traffic_runs(), 1);
+        trunk.release(21);
+        assert_eq!(trunk.traffic_runs(), 0);
+        assert!(trunk.markers.is_empty());
+    }
+
+    #[test]
+    fn an_idle_traffic_carrier_is_closed_after_the_timeout() {
+        let mut trunk = trunk_with(&[(20, 11)]);
+        let block = vec![Cf32::default(); 20_000];
+        // 30 s of band without TCH blocks keeps the carrier; the next block closes it.
+        for _ in 0..(TRAFFIC_IDLE_S * RATE) as usize / block.len() {
+            trunk.process(&block);
+        }
+        assert_eq!(trunk.traffic_runs(), 1);
+        trunk.process(&block);
+        assert_eq!(trunk.traffic_runs(), 0);
+        assert!(trunk.markers.is_empty());
+        assert!(trunk.history.len() <= trunk.history_cap);
+    }
 }

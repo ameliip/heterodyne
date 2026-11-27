@@ -49,6 +49,10 @@ const TRUNK_MAX_CHANNELS: usize = 4;
 /// in the history and locks before the call's first voice is lost.
 const PREROLL_S: f64 = 1.1;
 
+/// A traffic carrier that delivers no TCH block of a followed call for this long is closed,
+/// with its calls: it covers a release (D-RELEASE) that was not decoded.
+const TRAFFIC_IDLE_S: f64 = 30.0;
+
 fn unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -131,6 +135,8 @@ pub struct TetraRun {
     trunk: Tracker,
     /// One receiver per followed traffic carrier.
     runs: HashMap<u16, TrafficRun>,
+    /// Per carrier: the sample count (see `samples`) of its last follow or TCH block.
+    active_at: HashMap<u16, u64>,
     /// Per carrier: usage marker → call id.
     markers: HashMap<u16, HashMap<u8, u16>>,
     /// The voice of each followed call, by call id.
@@ -182,6 +188,7 @@ impl TetraRun {
             sample_rate,
             trunk: Tracker::new(TRUNK_MAX_CHANNELS),
             runs: HashMap::new(),
+            active_at: HashMap::new(),
             markers: HashMap::new(),
             voice: HashMap::new(),
             selected: None,
@@ -423,6 +430,12 @@ impl TetraRun {
         &self.own.pending
     }
 
+    /// Number of traffic carrier receivers running.
+    #[cfg(test)]
+    pub fn traffic_runs(&self) -> usize {
+        self.runs.len()
+    }
+
     /// Processes a wideband block: each closed call goes to `out` as an event, on the channel
     /// at `center_freq` plus the VFO's offset; the decoded voice waits in the buffers.
     pub fn process(&mut self, block: &[Cf32], center_freq: f64, out: &mut Vec<Event>) {
@@ -432,6 +445,7 @@ impl TetraRun {
         self.process_runs(block);
         self.record(block);
         self.samples += block.len() as u64;
+        self.close_idle_carriers();
         self.busy_s += started.elapsed().as_secs_f64();
     }
 
@@ -567,6 +581,7 @@ impl TetraRun {
                 self.run_events.clear();
             }
         }
+        self.active_at.insert(f.carrier, self.samples);
         self.markers
             .entry(f.carrier)
             .or_default()
@@ -584,7 +599,8 @@ impl TetraRun {
         );
     }
 
-    /// Drops a call: its marker and its voice go away.
+    /// Drops a call: its marker and its voice go away, and so does the receiver of a carrier
+    /// no other call uses.
     fn drop(&mut self, call: u16) {
         // TEMP: trunk diagnostics.
         eprintln!("TETRA-TRUNK drop call={call}");
@@ -592,6 +608,53 @@ impl TetraRun {
             markers.retain(|_, c| *c != call);
         }
         self.voice.remove(&call);
+        let unused: Vec<u16> = self
+            .runs
+            .keys()
+            .filter(|carrier| self.markers.get(carrier).is_none_or(HashMap::is_empty))
+            .copied()
+            .collect();
+        for carrier in unused {
+            self.close_carrier(carrier);
+        }
+    }
+
+    /// Closes the carriers that delivered no TCH block of a followed call for
+    /// [`TRAFFIC_IDLE_S`]: their release was missed.
+    fn close_idle_carriers(&mut self) {
+        let idle = (TRAFFIC_IDLE_S * self.sample_rate) as u64;
+        let stale: Vec<u16> = self
+            .runs
+            .keys()
+            .filter(|carrier| {
+                let at = self.active_at.get(carrier).copied().unwrap_or(0);
+                self.samples.saturating_sub(at) > idle
+            })
+            .copied()
+            .collect();
+        for carrier in stale {
+            self.close_carrier(carrier);
+        }
+    }
+
+    /// Stops the receiver of a carrier and forgets the calls still marked on it.
+    fn close_carrier(&mut self, carrier: u16) {
+        self.runs.remove(&carrier);
+        self.active_at.remove(&carrier);
+        for call in self
+            .markers
+            .remove(&carrier)
+            .unwrap_or_default()
+            .into_values()
+        {
+            let elsewhere = self
+                .markers
+                .values()
+                .any(|m| m.values().any(|c| *c == call));
+            if !elsewhere {
+                self.voice.remove(&call);
+            }
+        }
     }
 
     /// The traffic carriers: each TCH block becomes the voice of the call that owns its
@@ -645,6 +708,7 @@ impl TetraRun {
         else {
             return;
         };
+        self.active_at.insert(carrier, self.samples);
         if let Some(voice) = self.voice.get_mut(&call) {
             voice.push_blocks(&[TchBlock {
                 at_s,
@@ -814,6 +878,48 @@ mod tests {
 
     /// A tuning centre for the sync tests.
     const CENTER_HZ: f64 = 472_400_000.0;
+
+    fn follow_on(carrier: u16, call: u16, marker: u8) -> Follow {
+        Follow {
+            call,
+            carrier,
+            timeslots: 0b0100,
+            marker,
+            freq_hz: CENTER_HZ + 25_000.0,
+        }
+    }
+
+    #[test]
+    fn a_traffic_carrier_stops_when_its_last_call_is_dropped() {
+        let mut run = TetraRun::start(200_000.0, 0.0).unwrap();
+        run.follow(follow_on(7, 20, 11), CENTER_HZ);
+        run.follow(follow_on(7, 21, 12), CENTER_HZ);
+        assert_eq!(run.traffic_runs(), 1);
+        // Another call still uses the carrier: its receiver keeps running.
+        run.drop(20);
+        assert_eq!(run.traffic_runs(), 1);
+        run.drop(21);
+        assert_eq!(run.traffic_runs(), 0);
+        assert!(run.voice.is_empty());
+        // The carrier can be followed again later.
+        run.follow(follow_on(7, 22, 13), CENTER_HZ);
+        assert_eq!(run.traffic_runs(), 1);
+    }
+
+    #[test]
+    fn an_idle_traffic_carrier_is_closed_after_the_timeout() {
+        let mut run = TetraRun::start(200_000.0, 0.0).unwrap();
+        run.follow(follow_on(7, 20, 11), CENTER_HZ);
+        let idle = (TRAFFIC_IDLE_S * 200_000.0) as u64;
+        run.samples += idle;
+        run.close_idle_carriers();
+        assert_eq!(run.traffic_runs(), 1);
+        run.samples += 1;
+        run.close_idle_carriers();
+        assert_eq!(run.traffic_runs(), 0);
+        assert!(run.voice.is_empty());
+        assert!(run.markers.is_empty());
+    }
 
     #[test]
     fn a_tch_block_is_decoded_as_soon_as_it_arrives() {
