@@ -321,6 +321,8 @@ impl Source for RtlTcpSource {
         }
         self.command(CMD_FREQ, value)?;
         self.info.center_freq = value as f64;
+        // The queued samples were received at the previous frequency.
+        self.chunks.flush();
         Ok(())
     }
 
@@ -446,6 +448,43 @@ mod tests {
                 (CMD_GAIN_MODE, 0),
             ]
         );
+    }
+
+    #[test]
+    fn a_retune_discards_the_samples_of_the_previous_frequency() {
+        const OLD: u8 = 7;
+        const NEW: u8 = 200;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        // Fake rtl_tcp: OLD bytes until the retune to 433.92 MHz, NEW bytes after it.
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = b"RTL0".to_vec();
+            header.extend_from_slice(&5u32.to_be_bytes());
+            header.extend_from_slice(&29u32.to_be_bytes());
+            stream.write_all(&header).unwrap();
+            std::thread::sleep(SETTLE + Duration::from_millis(300));
+            stream.write_all(&vec![OLD; 4 * CHUNK_BYTES]).unwrap();
+            let mut packet = [0u8; 5];
+            while stream.read_exact(&mut packet).is_ok() {
+                let param = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+                if packet[0] == CMD_FREQ && param == 433_920_000 {
+                    let _ = stream.write_all(&vec![NEW; CHUNK_BYTES]);
+                }
+            }
+        });
+
+        let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
+        // Let the OLD samples reach the queue before retuning.
+        std::thread::sleep(SETTLE + Duration::from_millis(800));
+        src.set_center_freq(433.92e6).unwrap();
+        let mut buf = vec![Cf32::default(); CHUNK_BYTES / 2];
+        assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
+        let new = (NEW as f32 - 127.5) / 127.5;
+        assert!(buf.iter().all(|s| *s == Cf32::new(new, new)));
+        assert_eq!(src.dropped_samples(), 0);
+        drop(src);
+        handle.join().unwrap();
     }
 
     #[test]

@@ -122,6 +122,19 @@ impl ChunkReceiver {
         Ok(n)
     }
 
+    /// Discards the samples already queued and the rest of the current block, without
+    /// counting them as dropped: after a retune they belong to the previous frequency.
+    /// Returns how many samples were discarded.
+    pub fn flush(&mut self) -> u64 {
+        let mut bytes = self.current.len().saturating_sub(self.consumed);
+        self.current.clear();
+        self.consumed = 0;
+        while let Ok(chunk) = self.rx.try_recv() {
+            bytes += chunk.len();
+        }
+        bytes as u64 / 2
+    }
+
     /// Samples discarded so far because the queue was full.
     pub fn dropped_samples(&self) -> u64 {
         self.shared.dropped_samples.load(Ordering::Relaxed)
@@ -157,6 +170,23 @@ mod tests {
         };
         assert_eq!(total, 8);
         assert_eq!(error.to_string(), "test: plug pulled");
+    }
+
+    #[test]
+    fn flush_discards_the_queued_samples_without_counting_them() {
+        let (tx, mut rx) = chunk_queue("test", 1.0, 4, 0.0);
+        for _ in 0..3 {
+            assert!(tx.send(vec![0, 0, 0, 0]));
+        }
+        let mut out = [Cf32::default(); 1];
+        let stall = Duration::from_millis(10);
+        assert_eq!(rx.read(&mut out, stall).unwrap(), 1);
+        // One sample left of the current block, two whole blocks queued.
+        assert_eq!(rx.flush(), 5);
+        assert_eq!(rx.dropped_samples(), 0);
+        assert!(tx.send(vec![255, 255, 255, 255]));
+        assert_eq!(rx.read(&mut out, stall).unwrap(), 1);
+        assert_eq!(out[0], Cf32::new(1.0, 1.0));
     }
 
     #[test]

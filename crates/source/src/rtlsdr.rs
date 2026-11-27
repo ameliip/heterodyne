@@ -204,6 +204,8 @@ impl Source for RtlSdrSource {
             .set_center_freq(value)
             .map_err(usb("center frequency"))?;
         self.info.center_freq = value as f64;
+        // The queued samples were received at the previous frequency.
+        self.chunks.flush();
         Ok(())
     }
 
