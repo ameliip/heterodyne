@@ -326,6 +326,7 @@ impl Slot {
 
     /// Brings POCSAG decoding in line with the request and with the VFO channel.
     /// A message open before a channel change is closed and delivered.
+    /// `center_freq` is the band center the closed events were heard at.
     fn sync_pocsag(
         &mut self,
         sample_rate: f64,
@@ -394,6 +395,7 @@ impl Slot {
     /// Brings TETRA decoding in line with the request and with the VFO channel; it closes
     /// and delivers open calls when it moves or turns off, and the error goes where
     /// recording errors go.
+    /// `center_freq` is the band center the closed events were heard at.
     fn sync_tetra(
         &mut self,
         sample_rate: f64,
@@ -436,6 +438,7 @@ impl Slot {
 
     /// Brings EDACS decoding in line with the request and with the VFO channel, using the
     /// current LCN table; it closes and delivers open calls when it moves or turns off.
+    /// `center_freq` is the band center the closed events were heard at.
     fn sync_edacs(
         &mut self,
         sample_rate: f64,
@@ -1022,7 +1025,8 @@ impl Worker {
                         }
                     }
                     Command::CenterFreq(hz) => {
-                        // Pending ACARS messages were heard at the previous center.
+                        // Messages and calls still open were heard at the previous center: the
+                        // decoders restarted below close them with that frequency.
                         let previous_center = center_freq;
                         center_freq = hz;
                         if let Some(source) = self.source.as_mut() {
@@ -1058,7 +1062,7 @@ impl Worker {
                             slot.restart_rds();
                             slot.sync_pocsag(
                                 fs,
-                                center_freq,
+                                previous_center,
                                 true,
                                 &mut sink,
                                 &mut recording_error,
@@ -1073,10 +1077,16 @@ impl Worker {
                             );
                             slot.sync_flex(fs, true, &mut recording_error);
                             slot.sync_ism(fs, true, &mut recording_error);
-                            slot.sync_tetra(fs, center_freq, true, &mut sink, &mut recording_error);
+                            slot.sync_tetra(
+                                fs,
+                                previous_center,
+                                true,
+                                &mut sink,
+                                &mut recording_error,
+                            );
                             slot.sync_edacs(
                                 fs,
-                                center_freq,
+                                previous_center,
                                 true,
                                 &self.edacs_table,
                                 &mut sink,
