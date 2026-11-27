@@ -212,13 +212,7 @@ impl Engine {
     ) -> Result<Engine> {
         let info = match &source {
             Some(source) => source.info().clone(),
-            None => SourceInfo {
-                name: IDLE_SOURCE_NAME.to_string(),
-                sample_rate: DEFAULT_SAMPLE_RATE,
-                center_freq: tuning.center_freq.unwrap_or(100_000_000.0),
-                freq_range_hz: FULL_FREQ_RANGE_HZ,
-                live: false,
-            },
+            None => idle_info(tuning.center_freq.unwrap_or(100_000_000.0)),
         };
         let gains_db = match &source {
             Some(source) => source.gains_db(),
@@ -527,6 +521,49 @@ impl Slot {
         }
         self.recorded_samples = 0;
     }
+
+    /// Closes the VFO for good: the audio recording ends and every decoder delivers what is
+    /// still open, as heard at `center_freq`.
+    fn close(
+        &mut self,
+        center_freq: f64,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+        acars: &mut Closing<'_>,
+    ) {
+        self.stop_recording();
+        self.finish_pocsag(center_freq, sink, error);
+        self.finish_acars(acars, sink, error);
+        self.finish_tetra(center_freq, sink, error);
+        self.finish_edacs(center_freq, sink, error);
+    }
+}
+
+/// Closes everything the source fed: the IQ recording and every VFO (see [`Slot::close`]).
+/// The slots stay in place; the caller decides whether to clear them.
+fn close_all(
+    iq: &mut Option<IqRecording>,
+    slots: &mut [Slot],
+    center_freq: f64,
+    sink: &mut Sink,
+    error: &mut Option<String>,
+    acars: &mut Closing<'_>,
+) {
+    finish_iq(iq, error);
+    for slot in slots {
+        slot.close(center_freq, sink, error, acars);
+    }
+}
+
+/// The source information shown while no source is open.
+fn idle_info(center_freq: f64) -> SourceInfo {
+    SourceInfo {
+        name: IDLE_SOURCE_NAME.to_string(),
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        center_freq,
+        freq_range_hz: FULL_FREQ_RANGE_HZ,
+        live: false,
+    }
 }
 
 /// Outgoing events: they go to the log at once and to the UI with the next update.
@@ -792,11 +829,7 @@ fn apply_specs(
     slots.retain_mut(|slot| {
         let keep = specs.iter().any(|spec| spec.id == slot.spec.id);
         if !keep {
-            slot.stop_recording();
-            slot.finish_pocsag(center_freq, sink, error);
-            slot.finish_acars(acars, sink, error);
-            slot.finish_tetra(center_freq, sink, error);
-            slot.finish_edacs(center_freq, sink, error);
+            slot.close(center_freq, sink, error, acars);
         }
         keep
     });
@@ -973,8 +1006,54 @@ impl Worker {
         // Two-channel interleaved audio, for stereo files.
         let mut frames = Vec::new();
 
+        // Set to go idle at the next command check, with the reason the source stopped.
+        let mut go_idle: Option<Option<String>> = None;
+
         loop {
             loop {
+                // Goes idle after a closed, failed or stopped source: the slots are already
+                // closed; they start again on the idle band so the next source finds them.
+                if let Some(source_error) = go_idle.take() {
+                    self.source = None;
+                    slots.clear();
+                    adsb = None;
+                    adsb_error = None;
+                    info = idle_info(center_freq);
+                    gains_db = R820T_GAINS_DB.to_vec();
+                    fs = info.sample_rate;
+                    hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+                    keep = hop.max(FFT_SIZE);
+                    window = vec![Cf32::default(); keep];
+                    block = vec![Cf32::default(); hop];
+                    capture.finish(&mut recording_error);
+                    capture = CallCapture::new(fs);
+                    apply_specs(
+                        &mut slots,
+                        &specs,
+                        fs,
+                        center_freq,
+                        &self.edacs_table,
+                        &mut sink,
+                        &mut recording_error,
+                        &mut acars_closing(center_freq, &clock, &mut acars_table),
+                    );
+                    let frame = notice_frame(
+                        info.clone(),
+                        gains_db.clone(),
+                        center_freq,
+                        false,
+                        control_error.clone(),
+                        source_error,
+                        recording_error.clone(),
+                        audio.as_ref().map(AudioOut::report),
+                        iq.as_ref().map(IqRecording::seconds),
+                        std::mem::take(&mut sink.events),
+                    );
+                    if self.frames.send_blocking(frame).is_err() {
+                        // The UI is gone: nobody can send commands any more.
+                        return;
+                    }
+                }
                 // When idle, with no pending commands, wait for the next command; with an
                 // active source, move on to reading samples.
                 let cmd = match self.commands.try_recv() {
@@ -983,25 +1062,31 @@ impl Worker {
                         if self.source.is_none() {
                             match self.commands.recv() {
                                 Ok(cmd) => cmd,
-                                Err(_) => return,
+                                Err(_) => {
+                                    close_all(
+                                        &mut iq,
+                                        &mut slots,
+                                        center_freq,
+                                        &mut sink,
+                                        &mut recording_error,
+                                        &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                    );
+                                    return;
+                                }
                             }
                         } else {
                             break;
                         }
                     }
                     Err(TryRecvError::Disconnected) => {
-                        finish_iq(&mut iq, &mut recording_error);
-                        for slot in &mut slots {
-                            slot.stop_recording();
-                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_acars(
-                                &mut acars_closing(center_freq, &clock, &mut acars_table),
-                                &mut sink,
-                                &mut recording_error,
-                            );
-                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
-                        }
+                        close_all(
+                            &mut iq,
+                            &mut slots,
+                            center_freq,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
                         return;
                     }
                 };
@@ -1169,18 +1254,14 @@ impl Worker {
                     },
                     Command::OpenSource { spec, tuning } => {
                         // Closes the current source, then opens the requested one.
-                        finish_iq(&mut iq, &mut recording_error);
-                        for slot in &mut slots {
-                            slot.stop_recording();
-                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_acars(
-                                &mut acars_closing(center_freq, &clock, &mut acars_table),
-                                &mut sink,
-                                &mut recording_error,
-                            );
-                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
-                        }
+                        close_all(
+                            &mut iq,
+                            &mut slots,
+                            center_freq,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
                         self.source = None;
                         slots.clear();
                         adsb = None;
@@ -1219,85 +1300,22 @@ impl Worker {
                             }
                             Err(error) => {
                                 // Stays idle: the source did not open.
-                                info = SourceInfo {
-                                    name: IDLE_SOURCE_NAME.to_string(),
-                                    sample_rate: DEFAULT_SAMPLE_RATE,
-                                    center_freq,
-                                    freq_range_hz: FULL_FREQ_RANGE_HZ,
-                                    live: false,
-                                };
-                                gains_db = R820T_GAINS_DB.to_vec();
                                 control_error = Some(error.to_string());
-                                let _ = self.frames.send_blocking(notice_frame(
-                                    info.clone(),
-                                    gains_db.clone(),
-                                    center_freq,
-                                    false,
-                                    control_error.clone(),
-                                    None,
-                                    recording_error.clone(),
-                                    audio.as_ref().map(AudioOut::report),
-                                    iq.as_ref().map(IqRecording::seconds),
-                                    std::mem::take(&mut sink.events),
-                                ));
+                                go_idle = Some(None);
                             }
                         }
                     }
                     Command::CloseSource => {
-                        finish_iq(&mut iq, &mut recording_error);
-                        for slot in &mut slots {
-                            slot.stop_recording();
-                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_acars(
-                                &mut acars_closing(center_freq, &clock, &mut acars_table),
-                                &mut sink,
-                                &mut recording_error,
-                            );
-                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
-                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
-                        }
-                        self.source = None;
-                        slots.clear();
-                        adsb = None;
-                        adsb_error = None;
-                        info = SourceInfo {
-                            name: IDLE_SOURCE_NAME.to_string(),
-                            sample_rate: DEFAULT_SAMPLE_RATE,
-                            center_freq,
-                            freq_range_hz: FULL_FREQ_RANGE_HZ,
-                            live: false,
-                        };
-                        gains_db = R820T_GAINS_DB.to_vec();
-                        fs = info.sample_rate;
-                        hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
-                        keep = hop.max(FFT_SIZE);
-                        window = vec![Cf32::default(); keep];
-                        block = vec![Cf32::default(); hop];
-                        capture.finish(&mut recording_error);
-                        capture = CallCapture::new(fs);
-                        control_error = None;
-                        apply_specs(
+                        close_all(
+                            &mut iq,
                             &mut slots,
-                            &specs,
-                            fs,
                             center_freq,
-                            &self.edacs_table,
                             &mut sink,
                             &mut recording_error,
                             &mut acars_closing(center_freq, &clock, &mut acars_table),
                         );
-                        let _ = self.frames.send_blocking(notice_frame(
-                            info.clone(),
-                            gains_db.clone(),
-                            center_freq,
-                            false,
-                            None,
-                            None,
-                            recording_error.clone(),
-                            audio.as_ref().map(AudioOut::report),
-                            iq.as_ref().map(IqRecording::seconds),
-                            std::mem::take(&mut sink.events),
-                        ));
+                        control_error = None;
+                        go_idle = Some(None);
                     }
                 }
             }
@@ -1313,66 +1331,16 @@ impl Worker {
                 Err(error) => Some(error.to_string()),
             };
             if let Some(reason) = stop {
-                finish_iq(&mut iq, &mut recording_error);
-                for slot in &mut slots {
-                    slot.stop_recording();
-                    slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
-                    slot.finish_acars(
-                        &mut acars_closing(center_freq, &clock, &mut acars_table),
-                        &mut sink,
-                        &mut recording_error,
-                    );
-                    slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
-                    slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
-                }
-                // The engine stays alive and goes idle: a new OpenSource can follow.
-                let dropped_samples = self.source.as_ref().map_or(0, |s| s.dropped_samples());
-                self.source = None;
-                slots.clear();
-                adsb = None;
-                adsb_error = None;
-                info = SourceInfo {
-                    name: IDLE_SOURCE_NAME.to_string(),
-                    sample_rate: DEFAULT_SAMPLE_RATE,
-                    center_freq,
-                    freq_range_hz: FULL_FREQ_RANGE_HZ,
-                    live: false,
-                };
-                gains_db = R820T_GAINS_DB.to_vec();
-                fs = info.sample_rate;
-                hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
-                keep = hop.max(FFT_SIZE);
-                window = vec![Cf32::default(); keep];
-                block = vec![Cf32::default(); hop];
-                capture.finish(&mut recording_error);
-                capture = CallCapture::new(fs);
-                apply_specs(
+                close_all(
+                    &mut iq,
                     &mut slots,
-                    &specs,
-                    fs,
                     center_freq,
-                    &self.edacs_table,
                     &mut sink,
                     &mut recording_error,
                     &mut acars_closing(center_freq, &clock, &mut acars_table),
                 );
-                let mut frame = notice_frame(
-                    info.clone(),
-                    gains_db.clone(),
-                    center_freq,
-                    false,
-                    control_error.clone(),
-                    Some(reason),
-                    recording_error.clone(),
-                    audio.as_ref().map(AudioOut::report),
-                    iq.as_ref().map(IqRecording::seconds),
-                    std::mem::take(&mut sink.events),
-                );
-                frame.dropped_samples = dropped_samples;
-                if self.frames.send_blocking(frame).is_err() {
-                    // The UI is gone: nobody can send commands any more.
-                    return;
-                }
+                // The engine stays alive and goes idle: a new OpenSource can follow.
+                go_idle = Some(Some(reason));
                 continue;
             }
 
@@ -1637,16 +1605,14 @@ impl Worker {
                     sink.events = frame.events;
                 }
                 Err(async_channel::TrySendError::Closed(_)) => {
-                    finish_iq(&mut iq, &mut recording_error);
-                    for slot in &mut slots {
-                        slot.stop_recording();
-                        slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
-                        slot.finish_acars(
-                            &mut acars_closing(center_freq, &clock, &mut acars_table),
-                            &mut sink,
-                            &mut recording_error,
-                        );
-                    }
+                    close_all(
+                        &mut iq,
+                        &mut slots,
+                        center_freq,
+                        &mut sink,
+                        &mut recording_error,
+                        &mut acars_closing(center_freq, &clock, &mut acars_table),
+                    );
                     return;
                 }
             }
@@ -1698,6 +1664,51 @@ mod tests {
         panic!("no matching frame within the deadline");
     }
 
+    /// Writes a short constant recording at [`RATE`], centered on 145 MHz.
+    fn write_tone(dir: &std::path::Path) -> PathBuf {
+        let mut writer =
+            Writer::create(&dir.join("tone"), DataType::Cf32Le).expect("create recording");
+        writer
+            .write(&vec![Cf32::new(0.5, 0.0); RATE as usize / 4])
+            .expect("write samples");
+        writer
+            .finish(Meta::new(DataType::Cf32Le, RATE, 145e6))
+            .expect("finish recording")
+            .0
+    }
+
+    fn open_command(path: PathBuf) -> Command {
+        Command::OpenSource {
+            spec: SourceSpec::File(path),
+            tuning: Tuning::default(),
+        }
+    }
+
+    #[test]
+    fn a_failed_open_leaves_the_engine_idle_and_ready() {
+        let engine = Engine::start(None, Tuning::default(), Vec::new(), 0.0).expect("starts");
+        let dir = tempfile::tempdir().expect("temp dir");
+        engine
+            .commands
+            .send(open_command(dir.path().join("missing.sigmf-meta")))
+            .unwrap();
+        let failed = next_frame(&engine, |frame| frame.control_error.is_some());
+        assert_eq!(failed.info.name, IDLE_SOURCE_NAME);
+        assert!(failed.source_error.is_none());
+
+        engine
+            .commands
+            .send(open_command(write_tone(dir.path())))
+            .unwrap();
+        let running = next_frame(&engine, |frame| frame.info.name != IDLE_SOURCE_NAME);
+        assert!(running.control_error.is_none());
+
+        engine.commands.send(Command::CloseSource).unwrap();
+        let closed = next_frame(&engine, |frame| frame.info.name == IDLE_SOURCE_NAME);
+        assert!(closed.control_error.is_none());
+        assert!(closed.source_error.is_none());
+    }
+
     #[test]
     fn engine_survives_the_end_of_the_source_and_opens_another() {
         let source = EndingSource {
@@ -1717,21 +1728,11 @@ mod tests {
         assert_eq!(stopped.info.name, IDLE_SOURCE_NAME);
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let stem = dir.path().join("tone");
-        let mut writer = Writer::create(&stem, DataType::Cf32Le).expect("create recording");
-        writer
-            .write(&vec![Cf32::new(0.5, 0.0); RATE as usize / 4])
-            .expect("write samples");
-        let (meta_path, _) = writer
-            .finish(Meta::new(DataType::Cf32Le, RATE, 145e6))
-            .expect("finish recording");
+        let meta_path = write_tone(dir.path());
 
         engine
             .commands
-            .send(Command::OpenSource {
-                spec: SourceSpec::File(meta_path),
-                tuning: Tuning::default(),
-            })
+            .send(open_command(meta_path))
             .expect("engine still listening");
         let running = next_frame(&engine, |frame| {
             frame.source_error.is_none() && frame.info.name != IDLE_SOURCE_NAME
