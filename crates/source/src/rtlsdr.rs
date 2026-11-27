@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use heterodyne_core::Cf32;
-use librtlsdr_rs::{RtlSdrDevice, RtlSdrReader, TunerType};
+use librtlsdr_rs::{RtlSdrDevice, TunerType};
 
 use crate::queue::{ChunkReceiver, ChunkSender, chunk_queue};
 use crate::rtl_tcp::{R820T_RANGE_HZ, check_freq, check_sample_rate};
@@ -24,6 +24,8 @@ const QUEUE_SECONDS: f64 = 0.75;
 const SETTLE_CHUNKS: usize = 2;
 /// Receiver silence beyond which the read fails.
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// Pause after a USB read that returned no bytes, so the reader thread does not spin.
+const EMPTY_READ_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RtlSdrConfig {
@@ -136,7 +138,7 @@ impl RtlSdrSource {
         source.reader = Some(
             std::thread::Builder::new()
                 .name("rtlsdr".into())
-                .spawn(move || pump(&reader, &stop, &tx))
+                .spawn(move || pump(|buf| reader.read_sync(buf), &stop, &tx))
                 .map_err(|source| Error::Io {
                     what: "reader thread start".into(),
                     source,
@@ -152,12 +154,21 @@ impl RtlSdrSource {
 }
 
 /// Body of the reader thread: from the USB to the queue.
-fn pump(reader: &RtlSdrReader, stop: &AtomicBool, tx: &ChunkSender) {
+///
+/// `read` blocks until data arrives or the USB timeout expires; a read that returns
+/// no bytes (a zero-length packet) is followed by a short pause instead of retrying at
+/// once. A receiver that keeps returning nothing is reported by the stall timeout of
+/// the queue.
+fn pump<E: std::fmt::Display>(
+    mut read: impl FnMut(&mut [u8]) -> std::result::Result<usize, E>,
+    stop: &AtomicBool,
+    tx: &ChunkSender,
+) {
     let mut settle = SETTLE_CHUNKS;
     while !stop.load(Ordering::Relaxed) {
         let mut chunk = vec![0u8; CHUNK_BYTES];
-        match reader.read_sync(&mut chunk) {
-            Ok(0) => {}
+        match read(&mut chunk) {
+            Ok(0) => std::thread::sleep(EMPTY_READ_PAUSE),
             Ok(n) => {
                 if settle > 0 {
                     settle -= 1;
@@ -260,5 +271,54 @@ mod tests {
         assert_eq!(tuner_freq_range(TunerType::R820T), R820T_RANGE_HZ);
         assert_eq!(tuner_freq_range(TunerType::R828D), R820T_RANGE_HZ);
         assert_eq!(tuner_freq_range(TunerType::Unknown), DEFAULT_FREQ_RANGE_HZ);
+    }
+
+    #[test]
+    fn empty_usb_reads_do_not_spin_the_reader_thread() {
+        let (tx, _chunks) = chunk_queue("test", 2.4e6, CHUNK_BYTES, QUEUE_SECONDS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread = {
+            let (stop, calls) = (stop.clone(), calls.clone());
+            std::thread::spawn(move || {
+                let read = |_: &mut [u8]| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok::<usize, String>(0)
+                };
+                pump(read, &stop, &tx);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        // With a 5 ms pause about 40 reads fit in 200 ms; a spinning loop makes millions.
+        let calls = calls.load(Ordering::Relaxed);
+        assert!((1..=100).contains(&calls), "{calls} reads in 200 ms");
+    }
+
+    #[test]
+    fn data_after_empty_reads_reaches_the_queue() {
+        let (tx, mut chunks) = chunk_queue("test", 2.4e6, CHUNK_BYTES, QUEUE_SECONDS);
+        let stop = AtomicBool::new(false);
+        let mut call = 0u8;
+        let read = |buf: &mut [u8]| {
+            call += 1;
+            match call {
+                // Two empty reads, the settle chunks, then one chunk of samples.
+                1 | 2 => Ok(0),
+                n if usize::from(n) <= 2 + SETTLE_CHUNKS => Ok(buf.len()),
+                n if usize::from(n) == 3 + SETTLE_CHUNKS => {
+                    buf[..4].copy_from_slice(&[255, 0, 0, 255]);
+                    Ok(4)
+                }
+                _ => Err("end"),
+            }
+        };
+        pump(read, &stop, &tx);
+        let mut out = [Cf32::new(0.0, 0.0); 4];
+        let n = chunks.read(&mut out, Duration::from_secs(1)).unwrap();
+        assert_eq!(n, 2);
+        assert!(out[0].re > 0.9 && out[0].im < -0.9, "{:?}", out[0]);
+        assert!(out[1].re < -0.9 && out[1].im > 0.9, "{:?}", out[1]);
     }
 }
