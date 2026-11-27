@@ -1,0 +1,44 @@
+//! DMR (ETSI TS 102 361, Tier I and II): from 4FSK symbols at 4800 baud to bursts and
+//! level 2 events.
+//!
+//! 30 ms bursts (264 bits): 108 bits, 48-bit sync or EMB in the middle, 108 bits; on the
+//! repeater every burst is preceded by the 24 CACH bits. [`DmrReceiver`] (from an IQ
+//! channel) and [`DmrAudioReceiver`] (from discriminator audio) combine the modem
+//! ([`heterodyne_dsp::modem::Fsk4Receiver`]) and [`DmrDecoder`], which finds the syncs
+//! (repeater, terminal, direct mode; voice or data), chooses the polarity, reads slot type,
+//! CACH (TACT and Short LC), the content of data bursts (voice header and terminator with
+//! their LC, CSBK) and the B-F voice bursts of a superframe from their EMB, with the
+//! embedded LC. [`CallTracker`] derives the [`Event`]s from them: a call, a CSBK, a Short LC.
+//!
+//! Not done yet (later stages): the actual data bursts (header, rate 1/2, 3/4,
+//! PI header), voice.
+
+mod bptc;
+mod cach;
+mod calls;
+mod crc;
+mod csbk;
+mod decoder;
+mod emb;
+mod fec;
+mod lc;
+mod link;
+mod receiver;
+mod slot_type;
+mod sync;
+
+pub use cach::{Cach, ShortLc, Tact};
+pub use calls::{CALL_TIMEOUT_S, Call, CallEnd, CallTracker, CsbkEvent, Event, LcSource};
+pub use csbk::Csbk;
+pub use decoder::{Burst, DmrDecoder, Polarity, Stats};
+pub use emb::Emb;
+pub use lc::{Lc, LcKind};
+pub use link::Content;
+pub use receiver::{
+    DEFAULT_BANDWIDTH_HZ, DMR_BAUD, DMR_DEVIATION_HZ, DmrAudioReceiver, DmrReceiver, Received,
+};
+pub use slot_type::{DataType, MAX_CORRECTED, SlotType, golay_20_8_decode, golay_20_8_encode};
+pub use sync::{
+    MAX_SYNC_ERRORS, SYNC_SYMBOLS, Station, SyncMatch, dibit_level, find_sync, invert, level_dibit,
+    sync_signs,
+};

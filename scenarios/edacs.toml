@@ -1,0 +1,263 @@
+# EDACS control channel at 9600 baud: four transmissions, one inverted, one with a fast
+# symbol clock and one weak, plus noise. Frames are 288 bits (48 sync + 240 payload) with
+# BCH(40,28) words in pairs A,A,B,B,C,C; bit 1 goes on the high frequency. The typed
+# messages include one- and two-word messages and a grant that straddles two frames.
+name = "edacs"
+description = "EDACS a 9600 baud: messaggi del canale di controllo, invertito, con clock +40 ppm e debole"
+sample_rate = 250000.0
+center_freq = 866000000.0
+duration_s = 2.0
+seed = 13
+# Total power over the whole band: about -63 dBFS in 12.5 kHz.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "edacs-9600"
+offset_hz = -40000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "edacs"
+baud = 9600.0
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0102
+site_id = 3
+control_lcn = 1
+
+[[signals.modulation.messages]]
+kind = "adjacent_site"
+site_id = 0x1234
+control_lcn = 4
+status = 2
+
+# Two words: the header is the last word of frame 1, the caller the first of frame 2.
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 5
+talkgroup = 100
+caller_lid = 200
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 6
+talkgroup = 101
+caller_lid = 201
+encrypted = true
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 7
+target_lid = 102
+caller_lid = 202
+service = "analog"
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 7
+target_lid = 103
+caller_lid = 203
+service = "provoice"
+emergency = true
+encrypted = true
+
+[[signals.modulation.messages]]
+kind = "data_grant"
+lcn = 8
+address = 104
+caller_lid = 204
+
+[[signals.modulation.messages]]
+kind = "emergency"
+lcn = 9
+address = 105
+status = 1
+
+[[signals.modulation.messages]]
+kind = "patch"
+lcn = 10
+talkgroup = 106
+patch = 2
+
+[[signals.modulation.messages]]
+kind = "status_update"
+lid = 107
+status = 3
+
+[[signals.modulation.messages]]
+kind = "affiliation"
+lid = 108
+talkgroup = 300
+
+[[signals.modulation.messages]]
+kind = "registration"
+lid = 109
+talkgroup = 301
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals]]
+label = "edacs-9600-invertito"
+offset_hz = 40000.0
+level_dbfs = -38.0
+start_s = 0.25
+
+[signals.modulation]
+type = "edacs"
+baud = 9600.0
+invert = true
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0203
+site_id = 1
+control_lcn = 2
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 3
+talkgroup = 120
+caller_lid = 220
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 4
+talkgroup = 121
+caller_lid = 221
+encrypted = true
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 5
+target_lid = 122
+caller_lid = 222
+service = "provoice"
+
+[[signals.modulation.messages]]
+kind = "emergency"
+lcn = 6
+address = 123
+status = 1
+
+[[signals.modulation.messages]]
+kind = "patch"
+lcn = 7
+talkgroup = 124
+patch = 1
+
+[[signals.modulation.messages]]
+kind = "status_update"
+lid = 125
+status = 2
+
+[[signals.modulation.messages]]
+kind = "affiliation"
+lid = 126
+talkgroup = 302
+
+[[signals.modulation.messages]]
+kind = "registration"
+lid = 127
+talkgroup = 303
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals]]
+label = "edacs-9600-clock"
+offset_hz = 100000.0
+level_dbfs = -40.0
+start_s = 0.5
+# Transmitter symbol clock 40 ppm fast: frame time 29.9988 ms.
+
+[signals.modulation]
+type = "edacs"
+baud = 9600.0
+clock_ppm = 40.0
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0304
+site_id = 2
+control_lcn = 3
+
+[[signals.modulation.messages]]
+kind = "adjacent_site"
+site_id = 0x2345
+control_lcn = 5
+status = 1
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 8
+talkgroup = 130
+caller_lid = 230
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 9
+talkgroup = 131
+caller_lid = 231
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "emergency"
+lcn = 10
+address = 132
+status = 2
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals]]
+label = "edacs-9600-debole"
+offset_hz = 70000.0
+level_dbfs = -52.0
+start_s = 0.35
+
+[signals.modulation]
+type = "edacs"
+baud = 9600.0
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0405
+site_id = 4
+control_lcn = 6
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 11
+talkgroup = 140
+caller_lid = 240
+emergency = true
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "status_update"
+lid = 141
+status = 5
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "registration"
+lid = 142
+talkgroup = 304

@@ -1,0 +1,49 @@
+# --- Build artifacts ---
+/target
+
+# --- Local documentation / development notes ---
+/localdata
+
+# --- Generated IQ, audio and ground truth ---
+/out
+/recordings
+*.sigmf-data
+*.sigmf-meta
+*.truth.json
+*.wav
+*.mp3
+*.raw
+*.iq
+*.cu8
+*.pcap
+*.tch
+
+# --- AI ---
+AGENTS.md
+opencode.json
+
+# --- Logs and runtime state ---
+*.log
+/heterodyne-app.log
+/heterodyne.toml
+
+# --- Temporary files ---
+/tmp
+/temp
+*.tmp
+
+# --- Python byproducts (scripts) ---
+__pycache__/
+*.pyc
+
+# --- IDE / editors ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- OS metadata ---
+Thumbs.db
+Desktop.ini
+.DS_Store

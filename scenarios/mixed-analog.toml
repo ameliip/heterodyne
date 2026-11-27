@@ -1,0 +1,28 @@
+# Portante, AM e NFM insieme: utile per provare demodulatori diversi sullo stesso file.
+name = "mixed-analog"
+description = "Portante, AM e NFM nella stessa banda"
+sample_rate = 250000.0
+center_freq = 121000000.0
+duration_s = 5.0
+seed = 2
+noise_dbfs = -55.0
+
+[[signals]]
+label = "portante"
+offset_hz = -100000.0
+level_dbfs = -25.0
+modulation = { type = "carrier" }
+
+[[signals]]
+label = "am-voce"
+offset_hz = -25000.0
+level_dbfs = -22.0
+modulation = { type = "am", depth = 0.8, tones_hz = [600.0, 1500.0] }
+
+[[signals]]
+label = "nfm"
+offset_hz = 50000.0
+level_dbfs = -28.0
+start_s = 1.0
+duration_s = 3.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [1000.0] }

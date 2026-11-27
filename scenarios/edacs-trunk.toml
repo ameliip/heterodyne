@@ -1,0 +1,167 @@
+# EDACS site: one control channel at 865.925 MHz and four traffic carriers on the LCNs the
+# control channel grants. LCNs 1, 2 and 4 are analog NFM with a different tone each; LCN 3 is
+# an unencrypted ProVoice call carrying IMBE frames, so a following receiver can prove it
+# tuned the right channel and decode its voice. Grants repeat so the tracker never times a
+# call out.
+name = "edacs-trunk"
+description = "EDACS: canale di controllo con grant e quattro portanti di traffico NFM"
+sample_rate = 250000.0
+center_freq = 866000000.0
+duration_s = 1.2
+seed = 49
+noise_dbfs = -50.0
+
+[[signals]]
+label = "edacs-control"
+offset_hz = -75000.0
+level_dbfs = -35.0
+start_s = 0.15
+
+[signals.modulation]
+type = "edacs"
+baud = 9600.0
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0102
+site_id = 3
+control_lcn = 1
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 1
+talkgroup = 100
+caller_lid = 200
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 2
+talkgroup = 200
+caller_lid = 201
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 3
+talkgroup = 300
+caller_lid = 202
+encrypted = false
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 4
+target_lid = 400
+caller_lid = 203
+service = "analog"
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 1
+talkgroup = 100
+caller_lid = 200
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 2
+talkgroup = 200
+caller_lid = 201
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 3
+talkgroup = 300
+caller_lid = 202
+encrypted = false
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 4
+target_lid = 400
+caller_lid = 203
+service = "analog"
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 1
+talkgroup = 100
+caller_lid = 200
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 2
+talkgroup = 200
+caller_lid = 201
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 3
+talkgroup = 300
+caller_lid = 202
+encrypted = false
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 4
+target_lid = 400
+caller_lid = 203
+service = "analog"
+
+# LCN 1 = 866.025 MHz.
+[[signals]]
+label = "edacs-traffic-1"
+offset_hz = 25000.0
+level_dbfs = -34.0
+start_s = 0.1
+
+[signals.modulation]
+type = "nfm"
+deviation_hz = 2500.0
+tones_hz = [1000.0]
+
+# LCN 2 = 866.0375 MHz.
+[[signals]]
+label = "edacs-traffic-2"
+offset_hz = 37500.0
+level_dbfs = -34.0
+start_s = 0.1
+
+[signals.modulation]
+type = "nfm"
+deviation_hz = 2500.0
+tones_hz = [1300.0]
+
+# LCN 3 = 866.05 MHz: unencrypted ProVoice. A long key-up preamble lets a receiver that
+# starts following the call after the grant acquire the symbol clock; then 20 ms IMBE
+# frames, nine per superframe, with four different tones.
+[[signals]]
+label = "edacs-traffic-3"
+offset_hz = 50000.0
+level_dbfs = -34.0
+start_s = 0.0
+
+[signals.modulation]
+type = "provoice"
+baud = 9600.0
+frames = [
+    { pitch_hz = 200.0, amplitude = 0.8, repeat = 9 },
+    { pitch_hz = 300.0, amplitude = 0.7, repeat = 9 },
+    { pitch_hz = 250.0, amplitude = 0.75, repeat = 9 },
+    { pitch_hz = 350.0, amplitude = 0.65, repeat = 9 },
+]
+
+# LCN 4 = 866.0625 MHz: individual analog call.
+[[signals]]
+label = "edacs-traffic-4"
+offset_hz = 62500.0
+level_dbfs = -34.0
+start_s = 0.1
+
+[signals.modulation]
+type = "nfm"
+deviation_hz = 2500.0
+tones_hz = [1900.0]

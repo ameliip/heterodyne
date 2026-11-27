@@ -1,0 +1,12 @@
+[package]
+name = "heterodyne-dsp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heterodyne-core.workspace = true
+rustfft.workspace = true
+
+[lints]
+workspace = true

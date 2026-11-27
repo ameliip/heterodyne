@@ -1,0 +1,40 @@
+[package]
+name = "heterodyne-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["rtlsdr"]
+# Accesso nativo all'RTL-SDR via USB. Se libusb non si compila, si esclude con
+# --no-default-features e resta rtl_tcp.
+rtlsdr = ["heterodyne-source/rtlsdr"]
+
+[dependencies]
+heterodyne-core.workspace = true
+heterodyne-dsp.workspace = true
+heterodyne-sim.workspace = true
+heterodyne-source.workspace = true
+heterodyne-decoders.workspace = true
+heterodyne-trunk.workspace = true
+anyhow.workspace = true
+async-channel = "2"
+cpal = "0.18"
+# Stessa famiglia di versioni usata da LFRF Studio.
+gpui-kit = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde.workspace = true
+serde_json.workspace = true
+smallvec = "1"
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Embeds the "Nodo Eterodina" icon in the Windows executable (Explorer,
+# taskbar and Alt-Tab read it from the PE resources, not from GPUI).
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[lints]
+workspace = true

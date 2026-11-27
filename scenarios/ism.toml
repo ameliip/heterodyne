@@ -1,0 +1,80 @@
+# Sensori ISM in OOK a 433,92 MHz, uno dopo l'altro come nell'etere: banco di prova del
+# modem OOK e dei decoder del blocco 29. Tempi e pacchetti come le registrazioni vere di
+# rtl_433_tests; il Prologue ha il clock sbagliato del 2% e impulsi allungati di 60 µs.
+name = "ism"
+description = "Nexus, Prologue, Rubicson e un telecomando EV1527 a 433,92 MHz, in OOK"
+sample_rate = 250000.0
+center_freq = 433920000.0
+duration_s = 4.8
+seed = 29
+# Potenza totale sull'intera banda, che con il canale predefinito (300 kHz) è il canale.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "ism-nexus"
+offset_hz = 40000.0
+level_dbfs = -30.0
+start_s = 0.1
+
+[signals.modulation]
+type = "ook"
+
+[[signals.modulation.messages]]
+device = "nexus"
+id = 23
+channel = 1
+temperature_c = 21.3
+humidity = 45
+
+[[signals]]
+label = "ism-prologue"
+offset_hz = -30000.0
+level_dbfs = -32.0
+start_s = 1.2
+
+[signals.modulation]
+type = "ook"
+clock_ppm = 20000.0
+pulse_extra_us = 60.0
+
+[[signals.modulation.messages]]
+device = "prologue"
+id = 213
+channel = 2
+battery_ok = false
+button = true
+temperature_c = -5.4
+
+[[signals]]
+label = "ism-rubicson"
+offset_hz = 75000.0
+level_dbfs = -38.0
+start_s = 2.35
+
+[signals.modulation]
+type = "ook"
+
+[[signals.modulation.messages]]
+device = "rubicson"
+id = 75
+channel = 3
+temperature_c = 26.8
+
+[[signals]]
+label = "ism-telecomando"
+offset_hz = -60000.0
+level_dbfs = -30.0
+start_s = 3.4
+
+[signals.modulation]
+type = "ook"
+
+[[signals.modulation.messages]]
+device = "remote"
+id = 4660
+cmd = 90
+
+[[signals.modulation.messages]]
+device = "remote"
+id = 4660
+cmd = 165

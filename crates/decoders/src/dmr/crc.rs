@@ -1,0 +1,96 @@
+//! Redundancy checks of DMR bursts (ETSI TS 102 361-1, B.3): CRC-CCITT with the data
+//! type mask, modulo 31 sum of the embedded LC, CRC-8 of the Short LC.
+
+/// CRC-CCITT mask of a CSBK (B.3.12).
+pub const MASK_CSBK: u16 = 0xA5A5;
+/// CRC-CCITT mask of the first block of a multi-block CSBK (MBC header).
+pub const MASK_MBC_HEADER: u16 = 0xAAAA;
+/// Reed-Solomon (12,9) mask of the LC of a voice header.
+pub const MASK_VOICE_LC: u32 = 0x96_9696;
+/// Reed-Solomon (12,9) mask of the LC of a terminator.
+pub const MASK_TERMINATOR_LC: u32 = 0x99_9999;
+
+/// CRC-CCITT (x^16 + x^12 + x^5 + 1, start 0, inverted) of a bit sequence.
+pub fn crc_ccitt(bits: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for b in bits {
+        let top = (crc >> 15 & 1) ^ u16::from(*b & 1);
+        crc <<= 1;
+        if top == 1 {
+            crc ^= 0x1021;
+        }
+    }
+    crc ^ 0xFFFF
+}
+
+/// 5-bit CRC of the embedded LC: sum of the 9 bytes modulo 31.
+pub fn crc5(bytes: &[u8; 9]) -> u8 {
+    (bytes.iter().map(|b| u32::from(*b)).sum::<u32>() % 31) as u8
+}
+
+/// Remainder of the CRC-8 (x^8 + x^2 + x + 1, start 0) of a bit sequence: zero if the
+/// sequence ends with its own CRC.
+pub fn crc8_remainder(bits: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for b in bits {
+        let top = (crc >> 7 & 1) ^ (*b & 1);
+        crc <<= 1;
+        if top == 1 {
+            crc ^= 0x07;
+        }
+    }
+    crc
+}
+
+/// Bit (0 or 1) → number, first bit most significant.
+pub fn bits_to_u64(bits: &[u8]) -> u64 {
+    bits.iter().fold(0, |v, b| v << 1 | u64::from(*b & 1))
+}
+
+#[cfg(test)]
+/// Number → `n` bits, most significant first.
+pub fn u64_to_bits(v: u64, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| {
+            let sh = n - 1 - i;
+            if sh >= 64 { 0 } else { (v >> sh & 1) as u8 }
+        })
+        .collect()
+}
+
+/// Bytes from a bit sequence (the length must be a multiple of 8).
+pub fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
+    bits.chunks(8).map(|c| bits_to_u64(c) as u8).collect()
+}
+
+#[cfg(test)]
+/// Bits from bytes.
+pub fn bytes_to_bits(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .flat_map(|b| u64_to_bits(u64::from(*b), 8))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc8_of_data_plus_crc_is_zero() {
+        let data = u64_to_bits(0x0123_4567, 28);
+        let rem = crc8_remainder(&data);
+        let mut full = data;
+        full.extend(u64_to_bits(u64::from(rem), 8));
+        assert_eq!(crc8_remainder(&full), 0);
+    }
+
+    #[test]
+    fn ccitt_detects_a_flipped_bit() {
+        let mut bits = u64_to_bits(0xDEAD_BEEF_0123, 80);
+        let a = crc_ccitt(&bits);
+        bits[17] ^= 1;
+        assert_ne!(a, crc_ccitt(&bits));
+        assert_eq!(crc5(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), 45 % 31);
+    }
+}

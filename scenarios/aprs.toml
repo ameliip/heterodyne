@@ -1,0 +1,73 @@
+# Due stazioni APRS in AFSK Bell 202 a 1200 baud su FM stretta: la prima forte a 144,800 MHz
+# con pacchetti di ogni tipo letto dal decoder, la seconda debole. Banco di prova di M4.
+name = "aprs"
+description = "APRS a 1200 baud: posizione, messaggio, stato, meteo; una stazione forte e una debole"
+sample_rate = 250000.0
+center_freq = 144850000.0
+duration_s = 9.0
+seed = 11
+# Potenza totale sull'intera banda: in 10 kHz equivale a circa -64 dBFS.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "aprs-forte"
+offset_hz = -50000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "aprs"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+dest = "APRS"
+path = ["WIDE1-1*", "WIDE2-1"]
+info = "!1248.24N/01219.92E>Prova Heterodyne APRS"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+dest = "APRS"
+path = ["WIDE1-1*"]
+info = "/092345z4903.50N/07201.75W>270/045/A=000123Auto in movimento"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+dest = "APRS"
+info = "=/5L!!<*e7>7P["
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+dest = "APRS"
+path = ["WIDE2-2"]
+info = ":IW1XYZ-5 :Ciao da Heterodyne{42"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+dest = "APRS"
+info = ">Stazione di prova in ascolto"
+
+[[signals.modulation.packets]]
+source = "IW1WX"
+dest = "APRS"
+path = ["WIDE1-1*"]
+info = "@092345z4903.50N/07201.75W_220/004g005t077r000p000P000h50b09900wRSW"
+
+[[signals]]
+label = "aprs-debole"
+offset_hz = 30000.0
+level_dbfs = -50.0
+start_s = 0.5
+
+[signals.modulation]
+type = "aprs"
+
+[[signals.modulation.packets]]
+source = "IK2DEF-7"
+dest = "APRS"
+path = ["WIDE1-1*"]
+info = "!4530.00N/00912.00E-Segnale debole"
+
+[[signals.modulation.packets]]
+source = "IK2DEF-7"
+dest = "APRS"
+info = ">Debole ma si sente"

@@ -1,0 +1,12 @@
+[package]
+name = "heterodyne-trunk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heterodyne-core.workspace = true
+heterodyne-decoders.workspace = true
+
+[lints]
+workspace = true

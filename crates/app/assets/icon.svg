@@ -1,0 +1,19 @@
+<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <filter id="glow">
+      <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
+      <feMerge>
+        <feMergeNode in="coloredBlur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect width="200" height="200" fill="none"/>
+  <!-- Onda 1: RF (Ciano) -->
+  <path d="M 20 100 Q 50 30, 100 100 Q 150 170, 180 100" stroke="#00bcd4" stroke-width="8" fill="none" stroke-linecap="round"/>
+  <!-- Onda 2: LO (Ambra) sfasata -->
+  <path d="M 20 100 Q 50 170, 100 100 Q 150 30, 180 100" stroke="#ffc107" stroke-width="8" fill="none" stroke-linecap="round" opacity="0.85"/>
+  <!-- Punto focale centrale (Bianco) -->
+  <circle cx="100" cy="100" r="14" fill="#ffffff" filter="url(#glow)"/>
+  <circle cx="100" cy="100" r="6" fill="#121418"/>
+</svg>

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/dsp",
+    "crates/sim",
+    "crates/source",
+    "crates/decoders",
+    "crates/trunk",
+    "crates/cli",
+    "crates/app",
+]
+# L'interfaccia grafica si compila solo su richiesta (-p heterodyne-app o --workspace):
+# trascina con sé tutto gpui e renderebbe lenti i cicli di test del resto.
+default-members = ["crates/core", "crates/dsp", "crates/sim", "crates/source", "crates/decoders", "crates/trunk", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+heterodyne-core = { path = "crates/core" }
+heterodyne-dsp = { path = "crates/dsp" }
+heterodyne-sim = { path = "crates/sim" }
+heterodyne-source = { path = "crates/source" }
+heterodyne-decoders = { path = "crates/decoders" }
+heterodyne-trunk = { path = "crates/trunk" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+num-complex = "0.4"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"

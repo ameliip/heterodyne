@@ -1,0 +1,1619 @@
+//! Receive engine: runs on its own thread, sends ready spectrum rows to the UI,
+//! runs all VFOs on the same stream, plays the one being listened to and records those
+//! that ask for it.
+//!
+//! Samples come from a [`Source`]: it sets the pace, whether a receiver or a
+//! recording played back in real time.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use heterodyne_core::Cf32;
+use heterodyne_core::sigmf::{DataType, Meta, Writer};
+use heterodyne_core::wav::WavWriter;
+use heterodyne_decoders::pocsag::{Content, ContentMode, PocsagReceiver, Received};
+use heterodyne_decoders::rds::RdsDecoder;
+use heterodyne_dsp::spectrum::Spectrum;
+use heterodyne_dsp::{AUDIO_RATE, Mode, Vfo, VfoConfig};
+use heterodyne_source::rtl_tcp::{DEFAULT_SAMPLE_RATE, R820T_GAINS_DB};
+use heterodyne_source::{
+    FULL_FREQ_RANGE_HZ, FileOptions, Gain, Source, SourceInfo, SourceSpec, Tuning, open, read_full,
+};
+use heterodyne_trunk::LcnTable;
+
+use crate::acars::{AIRCRAFT_TTL_S, AcarsReport, AircraftTable};
+use crate::acars_run::{AcarsRun, Closing, sync_acars};
+use crate::adsb::{AdsbReport, REPORT_EVERY_S};
+use crate::adsb_run::{AdsbRun, sync_adsb};
+use crate::aprs::{AprsReport, STATION_TTL_S, StationTable};
+use crate::aprs_run::{AprsRun, sync_aprs};
+use crate::audio::{AudioOut, AudioReport};
+use crate::edacs::{EdacsReport, EdacsStatus};
+use crate::edacs_run::{EdacsRun, sync_edacs};
+use crate::events::{Event, EventLog};
+use crate::flex_run::{FlexRun, sync_flex};
+use crate::ism_run::{IsmRun, sync_ism};
+use crate::recording::{audio_file_name, iq_file_stem, should_write};
+use crate::tetra::{TetraStatus, TrunkReport};
+use crate::tetra_run::{TetraRun, sync_tetra};
+
+/// Number of bins in each spectrum row.
+pub const FFT_SIZE: usize = 2048;
+/// Spectrum rows produced per second.
+pub const ROWS_PER_SECOND: f64 = 40.0;
+/// Source name when the engine is idle.
+pub const IDLE_SOURCE_NAME: &str = "no source";
+
+/// A VFO as requested by the UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VfoSpec {
+    pub id: u32,
+    pub config: VfoConfig,
+    /// Its audio goes to the audio device. At most one at a time.
+    pub listen: bool,
+    /// Its audio is saved to a WAV file.
+    pub record: bool,
+    /// When recording, does not write stretches with the squelch closed.
+    pub skip_silence: bool,
+    /// Decodes POCSAG (512, 1200 and 2400 baud) on the VFO channel.
+    pub pocsag: bool,
+    /// Decodes APRS (AFSK at 1200 baud) on the VFO channel.
+    pub aprs: bool,
+    /// Decodes ACARS (MSK at 2400 bit/s on AM, 12.5 kHz channel) on the VFO channel.
+    pub acars: bool,
+    /// Decodes FLEX (1600, 3200 and 6400 bit/s, 20 kHz channel) on the VFO channel.
+    pub flex: bool,
+    /// Decodes ISM sensors (OOK at 433.92 MHz, 300 kHz channel) on the VFO channel.
+    pub ism: bool,
+    /// Decodes TETRA (π/4-DQPSK at 18 kbaud, 25 kHz channel) on the VFO channel.
+    pub tetra: bool,
+    /// Decodes EDACS (GFSK at 9600/4800 baud) and trunk tracking with analog NFM voice.
+    pub edacs: bool,
+    /// Call to listen to among those followed by the trunk tracker; `None` for the
+    /// automatic choice (the highest priority).
+    pub selected_call: Option<u16>,
+}
+
+/// Orders from the UI to the engine.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Complete list of VFOs: the engine creates, updates and removes accordingly.
+    Vfos(Vec<VfoSpec>),
+    /// Linear volume from 0 to 1.
+    Volume(f32),
+    /// New band center frequency, in Hz. Receivers only.
+    CenterFreq(f64),
+    Gain(Gain),
+    Ppm(i32),
+    /// Starts or stops wideband recording to a SigMF file.
+    RecordIq(bool),
+    /// Turns ADS-B decoding on the wideband on or off (center near 1090 MHz).
+    Adsb(bool),
+    /// Receiver station position for local CPR decoding and the radar; `None`
+    /// goes back to the automatic estimate from global fixes.
+    StationPosition(Option<(f64, f64)>),
+    /// Changes hold, lockout and/or priority of a talkgroup in the trunk tracker of the
+    /// listening VFO. `None` leaves the value as it is.
+    Trunk {
+        call: u16,
+        hold: Option<bool>,
+        lockout: Option<bool>,
+        priority: Option<u8>,
+    },
+    /// Replaces the EDACS trunk tracker LCN table (`0` as frequency removes the entry).
+    EdacsTable(Vec<(u8, f64)>),
+    /// Opens (or replaces) the source: the engine closes the current one, opens `spec`
+    /// with `tuning` and resumes reading.
+    OpenSource {
+        spec: SourceSpec,
+        tuning: Tuning,
+    },
+    /// Closes the current source: the engine goes back to idle, waiting for the next
+    /// `OpenSource`.
+    CloseSource,
+}
+
+/// RDS data of the station a WFM VFO is tuned to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RdsStatus {
+    /// Program identification.
+    pub pi: Option<u16>,
+    /// Station name, with `_` in place of characters not yet received.
+    pub name: String,
+    /// RadioText ricevuto finora.
+    pub text: String,
+}
+
+/// VFO status reported to the UI.
+#[derive(Debug, Clone)]
+pub struct VfoStatus {
+    pub id: u32,
+    /// Power in the channel in dBFS.
+    pub level_dbfs: f32,
+    pub squelch_open: bool,
+    /// Secondi registrati finora, se sta registrando.
+    pub recorded_s: Option<f32>,
+    /// Present once at least one RDS group has arrived.
+    pub rds: Option<RdsStatus>,
+    /// The FM station is broadcasting in stereo (19 kHz pilot present).
+    pub stereo: bool,
+    /// TETRA cell status, when the VFO decodes it.
+    pub tetra: Option<TetraStatus>,
+    /// EDACS control channel status, when the VFO decodes it.
+    pub edacs: Option<EdacsStatus>,
+}
+
+/// An update from the engine to the UI.
+pub struct Frame {
+    /// Spettro in dBFS, da -fs/2 a +fs/2.
+    pub db: Vec<f32>,
+    pub vfos: Vec<VfoStatus>,
+    /// Last recording error, if any.
+    pub recording_error: Option<String>,
+    /// Samples lost by the source since startup.
+    pub dropped_samples: u64,
+    /// Present only in the last update: why the source stopped.
+    pub source_error: Option<String>,
+    /// Band center frequency this spectrum refers to.
+    pub center_freq: f64,
+    /// The source is sampling the antenna directly, without a tuner.
+    pub direct_sampling: bool,
+    /// Last failed command to the receiver.
+    pub control_error: Option<String>,
+    /// Audio output status, if there is a device.
+    pub audio: Option<AudioReport>,
+    /// Wideband seconds recorded so far, if IQ recording is running.
+    pub iq_recorded_s: Option<f32>,
+    /// Messages decoded since the previous update.
+    pub events: Vec<Event>,
+    /// Aircraft table and counters, about once a second with ADS-B on; once only,
+    /// with `enabled` false, if it does not start.
+    pub adsb: Option<AdsbReport>,
+    /// APRS station table and counters, about once a second while a VFO
+    /// has APRS on.
+    pub aprs: Option<AprsReport>,
+    /// ACARS aircraft table and counters, about once a second while a VFO
+    /// has ACARS on.
+    pub acars: Option<AcarsReport>,
+    /// Calls followed by the TETRA trunk tracker of the listening VFO, and the selected one.
+    pub trunk: Option<TrunkReport>,
+    /// System, LCN table and calls of the EDACS trunk tracker of the listening VFO.
+    pub edacs: Option<EdacsReport>,
+    /// Information about the current source: name, sample rate, center and whether it is
+    /// live. When idle the name is "no source".
+    pub info: SourceInfo,
+    /// Gain scale of the current tuner; empty if it does not know it.
+    pub gains_db: Vec<f64>,
+}
+
+pub struct Engine {
+    pub info: SourceInfo,
+    /// Receiver settings at startup.
+    pub tuning: Tuning,
+    /// Tuner gain scale in dB; empty if the source does not know it.
+    pub gains_db: Vec<f64>,
+    pub frames: async_channel::Receiver<Frame>,
+    pub commands: Sender<Command>,
+    /// Audio device format, or the reason there is no audio.
+    pub audio_status: Arc<OnceLock<String>>,
+}
+
+impl Engine {
+    /// Starts the processing thread. With `source` set to `None` the engine starts idle and
+    /// waits for an `OpenSource` command; otherwise it processes the given source at once.
+    pub fn start(
+        source: Option<Box<dyn Source>>,
+        tuning: Tuning,
+        vfos: Vec<VfoSpec>,
+        volume: f32,
+    ) -> Result<Engine> {
+        let info = match &source {
+            Some(source) => source.info().clone(),
+            None => SourceInfo {
+                name: IDLE_SOURCE_NAME.to_string(),
+                sample_rate: DEFAULT_SAMPLE_RATE,
+                center_freq: tuning.center_freq.unwrap_or(100_000_000.0),
+                freq_range_hz: FULL_FREQ_RANGE_HZ,
+                live: false,
+            },
+        };
+        let gains_db = match &source {
+            Some(source) => source.gains_db(),
+            None => R820T_GAINS_DB.to_vec(),
+        };
+        let (frame_tx, frames) = async_channel::bounded(64);
+        let (commands, command_rx) = channel();
+        let audio_status = Arc::new(OnceLock::new());
+        let worker = Worker {
+            source,
+            frames: frame_tx,
+            commands: command_rx,
+            audio_status: audio_status.clone(),
+            specs: vfos,
+            volume,
+            info: info.clone(),
+            gains_db: gains_db.clone(),
+            edacs_table: LcnTable::default(),
+        };
+        std::thread::Builder::new()
+            .name("engine".into())
+            .spawn(move || worker.run())
+            .context("starting the engine thread")?;
+        Ok(Engine {
+            info,
+            tuning,
+            gains_db,
+            frames,
+            commands,
+            audio_status,
+        })
+    }
+}
+
+/// A VFO running inside the engine.
+struct Slot {
+    spec: VfoSpec,
+    vfo: Vfo,
+    /// WFM only.
+    rds: Option<RdsDecoder>,
+    /// POCSAG decoding, if requested, with the offset it was built at.
+    pocsag: Option<(PocsagReceiver, f64)>,
+    /// APRS decoding, if requested, and why it did not start.
+    aprs: Option<AprsRun>,
+    aprs_error: Option<String>,
+    /// ACARS decoding, if requested, and why it did not start.
+    acars: Option<AcarsRun>,
+    acars_error: Option<String>,
+    /// FLEX decoding, if requested. No pages pending: closing it is just dropping it.
+    flex: Option<FlexRun>,
+    /// ISM decoding, if requested. No readings pending: closing it is just dropping it.
+    ism: Option<IsmRun>,
+    /// TETRA decoding, if requested, with the voice for the VFO.
+    tetra: Option<TetraRun>,
+    /// EDACS decoding and trunk tracker, if requested.
+    edacs: Option<EdacsRun>,
+    writer: Option<WavWriter>,
+    /// The file being written has two channels: the mode decides it at startup.
+    writer_stereo: bool,
+    recorded_samples: u64,
+    /// Squelch state at the end of the previous block.
+    was_open: bool,
+}
+
+/// A VFO ready to work; in WFM with stereo and with its RDS decoder.
+fn build_vfo(sample_rate: f64, config: VfoConfig) -> (Vfo, Option<RdsDecoder>) {
+    let mut vfo = Vfo::new(sample_rate, config);
+    let rds = (config.mode == Mode::Wfm).then(|| {
+        vfo.enable_mpx();
+        vfo.enable_stereo();
+        RdsDecoder::new(vfo.channel_rate())
+    });
+    (vfo, rds)
+}
+
+impl Slot {
+    /// Forgets the station received so far: do this when the VFO changes frequency.
+    fn restart_rds(&mut self) {
+        if self.rds.is_some() {
+            self.rds = Some(RdsDecoder::new(self.vfo.channel_rate()));
+        }
+    }
+
+    fn rds_status(&self) -> Option<RdsStatus> {
+        let station = self.rds.as_ref()?.station();
+        (station.groups() > 0).then(|| RdsStatus {
+            pi: station.pi(),
+            name: station.ps_partial(),
+            text: station.radiotext(),
+        })
+    }
+
+    /// Closes the POCSAG messages still open and delivers the events.
+    fn finish_pocsag(&mut self, center_freq: f64, sink: &mut Sink, error: &mut Option<String>) {
+        let Some((rx, offset)) = &mut self.pocsag else {
+            return;
+        };
+        let mut done = Vec::new();
+        rx.finish(&mut done);
+        let freq = center_freq + *offset;
+        for received in done {
+            sink.emit(pocsag_event(&received, freq), error);
+        }
+    }
+
+    /// Brings POCSAG decoding in line with the request and with the VFO channel.
+    /// A message open before a channel change is closed and delivered.
+    fn sync_pocsag(
+        &mut self,
+        sample_rate: f64,
+        center_freq: f64,
+        restart: bool,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        let offset = self.spec.config.offset_hz;
+        let stale = self
+            .pocsag
+            .as_ref()
+            .is_some_and(|(_, built_at)| restart || *built_at != offset);
+        if stale || (!self.spec.pocsag && self.pocsag.is_some()) {
+            self.finish_pocsag(center_freq, sink, error);
+            self.pocsag = None;
+        }
+        if self.spec.pocsag && self.pocsag.is_none() {
+            match PocsagReceiver::standard(sample_rate, offset) {
+                Ok(rx) => self.pocsag = Some((rx, offset)),
+                Err(e) => *error = Some(format!("POCSAG not started: {e}")),
+            }
+        }
+    }
+
+    /// Brings APRS decoding in line with the request and with the VFO channel.
+    fn sync_aprs(&mut self, sample_rate: f64, restart: bool) {
+        sync_aprs(
+            &mut self.aprs,
+            &mut self.aprs_error,
+            self.spec.aprs,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+        );
+    }
+
+    /// Brings FLEX decoding in line with the request and with the VFO channel; if it does
+    /// not start, the error goes where recording errors go.
+    fn sync_flex(&mut self, sample_rate: f64, restart: bool, error: &mut Option<String>) {
+        if let Some(e) = sync_flex(
+            &mut self.flex,
+            self.spec.flex,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+        ) {
+            *error = Some(e);
+        }
+    }
+
+    /// Brings ISM decoding in line with the request and with the VFO channel; if it does
+    /// not start, the error goes where recording errors go.
+    fn sync_ism(&mut self, sample_rate: f64, restart: bool, error: &mut Option<String>) {
+        if let Some(e) = sync_ism(
+            &mut self.ism,
+            self.spec.ism,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+        ) {
+            *error = Some(e);
+        }
+    }
+
+    /// Brings TETRA decoding in line with the request and with the VFO channel; it closes
+    /// and delivers open calls when it moves or turns off, and the error goes where
+    /// recording errors go.
+    fn sync_tetra(
+        &mut self,
+        sample_rate: f64,
+        center_freq: f64,
+        restart: bool,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        let mut out = Vec::new();
+        if let Some(e) = sync_tetra(
+            &mut self.tetra,
+            self.spec.tetra,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+            center_freq,
+            &mut out,
+        ) {
+            *error = Some(e);
+        }
+        if let Some(run) = self.tetra.as_mut() {
+            run.select(self.spec.selected_call);
+        }
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Closes TETRA decoding and delivers the calls still open.
+    fn finish_tetra(&mut self, center_freq: f64, sink: &mut Sink, error: &mut Option<String>) {
+        let Some(run) = &mut self.tetra else {
+            return;
+        };
+        let mut out = Vec::new();
+        run.finish(center_freq, &mut out);
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Brings EDACS decoding in line with the request and with the VFO channel, using the
+    /// current LCN table; it closes and delivers open calls when it moves or turns off.
+    fn sync_edacs(
+        &mut self,
+        sample_rate: f64,
+        center_freq: f64,
+        restart: bool,
+        table: &LcnTable,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        let mut out = Vec::new();
+        if let Some(e) = sync_edacs(
+            &mut self.edacs,
+            self.spec.edacs,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+            center_freq,
+            table,
+            &mut out,
+        ) {
+            *error = Some(e);
+        }
+        if let Some(run) = self.edacs.as_mut() {
+            run.select(self.spec.selected_call);
+        }
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Closes EDACS decoding and delivers the calls still open.
+    fn finish_edacs(&mut self, center_freq: f64, sink: &mut Sink, error: &mut Option<String>) {
+        let Some(run) = &mut self.edacs else {
+            return;
+        };
+        let mut out = Vec::new();
+        run.finish(center_freq, &mut out);
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Brings ACARS decoding in line with the request and with the VFO channel. ETB
+    /// blocks waiting for the continuation, if decoding closes, come out as events.
+    fn sync_acars(
+        &mut self,
+        sample_rate: f64,
+        restart: bool,
+        closing: &mut Closing<'_>,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        sync_acars(
+            &mut self.acars,
+            &mut self.acars_error,
+            self.spec.acars,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+            closing,
+        );
+        for event in closing.out.drain(..) {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Closes ACARS messages still waiting for the continuation and delivers the events.
+    fn finish_acars(
+        &mut self,
+        closing: &mut Closing<'_>,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        let Some(run) = &mut self.acars else {
+            return;
+        };
+        run.finish(closing);
+        for event in closing.out.drain(..) {
+            sink.emit(event, error);
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.finish();
+        }
+        self.recorded_samples = 0;
+    }
+}
+
+/// Outgoing events: they go to the log at once and to the UI with the next update.
+struct Sink {
+    events: Vec<Event>,
+    log: EventLog,
+}
+
+impl Sink {
+    fn emit(&mut self, event: Event, error: &mut Option<String>) {
+        if let Err(e) = self.log.write(&event) {
+            *error = Some(format!("event log not written: {e}"));
+        }
+        self.events.push(event);
+    }
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Event for a POCSAG message received on the channel at `freq_hz`.
+fn pocsag_event(received: &Received, freq_hz: f64) -> Event {
+    let m = &received.message;
+    let (kind, text) = match m.content(ContentMode::Auto) {
+        Content::Tone => ("TONE", String::new()),
+        Content::Numeric(t) => ("NUM", t),
+        Content::Alpha(t) => ("ALPHA", t),
+    };
+    let mut notes = Vec::new();
+    if m.corrected_bits > 0 {
+        notes.push(format!("{} corrected bits", m.corrected_bits));
+    }
+    if m.bad_codewords > 0 {
+        notes.push(format!("{} unreadable codewords", m.bad_codewords));
+    }
+    Event {
+        unix_s: now_s(),
+        freq_hz,
+        protocol: "POCSAG",
+        detail: format!(
+            "{}  RIC {}  F{}  {kind}",
+            received.baud, m.address, m.function
+        ),
+        text,
+        content: String::new(),
+        notes: notes.join(", "),
+    }
+}
+
+struct Worker {
+    source: Option<Box<dyn Source>>,
+    frames: async_channel::Sender<Frame>,
+    commands: Receiver<Command>,
+    audio_status: Arc<OnceLock<String>>,
+    specs: Vec<VfoSpec>,
+    volume: f32,
+    /// Information about the current source (when idle, the stopped engine's).
+    info: SourceInfo,
+    /// Gain scale of the current tuner.
+    gains_db: Vec<f64>,
+    /// LCN table of the EDACS trunk tracker, shared by all VFOs.
+    edacs_table: LcnTable,
+}
+
+/// Directory of the audio recordings, next to the executable.
+pub fn recordings_dir() -> PathBuf {
+    crate::config::app_dir().join("recordings")
+}
+
+/// Opens the recording file of a VFO: two channels in WFM, mono otherwise.
+/// Also returns whether it has two channels.
+fn open_writer(spec: &VfoSpec, center_freq: f64) -> std::io::Result<(WavWriter, bool)> {
+    let dir = recordings_dir();
+    std::fs::create_dir_all(&dir)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = audio_file_name(
+        now,
+        center_freq + spec.config.offset_hz,
+        spec.config.mode.name(),
+    );
+    let path = dir.join(name);
+    let stereo = spec.config.mode == Mode::Wfm;
+    let writer = if stereo {
+        WavWriter::create_stereo(&path, AUDIO_RATE as u32)
+    } else {
+        WavWriter::create(&path, AUDIO_RATE as u32)
+    };
+    Ok((writer?, stereo))
+}
+
+/// Wideband recording in progress.
+struct IqRecording {
+    writer: Writer,
+    datatype: DataType,
+    sample_rate: f64,
+    center_freq: f64,
+    source_name: String,
+}
+
+impl IqRecording {
+    /// Opens a new file in `recordings\`. From the receiver it saves in `cu8`, its native
+    /// format; from a recording played back in `cf32_le`, to avoid losing precision.
+    fn start(info: &SourceInfo, center_freq: f64) -> Result<IqRecording> {
+        let dir = recordings_dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let datatype = if info.live {
+            DataType::Cu8
+        } else {
+            DataType::Cf32Le
+        };
+        Ok(IqRecording {
+            writer: Writer::create(&dir.join(iq_file_stem(now, center_freq)), datatype)?,
+            datatype,
+            sample_rate: info.sample_rate,
+            center_freq,
+            source_name: info.name.clone(),
+        })
+    }
+
+    fn seconds(&self) -> f32 {
+        (self.writer.samples_written() as f64 / self.sample_rate) as f32
+    }
+
+    /// Closes the file and writes its metadata.
+    fn finish(self) -> Result<()> {
+        let mut meta = Meta::new(self.datatype, self.sample_rate, self.center_freq);
+        meta.global.recorder = Some(format!("heterodyne {}", env!("CARGO_PKG_VERSION")));
+        meta.global.description = Some(format!("Recording from {}", self.source_name));
+        self.writer.finish(meta)?;
+        Ok(())
+    }
+}
+
+/// Closes the IQ recording, if any, reporting any error.
+fn finish_iq(iq: &mut Option<IqRecording>, error: &mut Option<String>) {
+    if let Some(recording) = iq.take()
+        && let Err(e) = recording.finish()
+    {
+        *error = Some(format!("IQ recording not closed: {e:#}"));
+    }
+}
+
+/// Wideband seconds held in memory before the trigger.
+const CAPTURE_PRE_S: f64 = 2.0;
+/// Wideband seconds written after the trigger.
+const CAPTURE_POST_S: f64 = 20.0;
+
+/// Automatic IQ recording of a TETRA call: a pre-roll in memory plus a tail written
+/// after the trigger, to capture the D-SETUP on the MCCH and the voice on the traffic
+/// carrier without recording non-stop.
+struct CallCapture {
+    /// Pre-roll samples, from the oldest to the newest.
+    pre: Vec<Cf32>,
+    pre_cap: usize,
+    post_left: usize,
+    recording: Option<IqRecording>,
+}
+
+impl CallCapture {
+    fn new(sample_rate: f64) -> Self {
+        CallCapture {
+            pre: Vec::new(),
+            pre_cap: (sample_rate * CAPTURE_PRE_S) as usize,
+            post_left: 0,
+            recording: None,
+        }
+    }
+
+    /// Closes a capture in progress, if any, without rewinding the pre-roll.
+    fn finish(&mut self, error: &mut Option<String>) {
+        if let Some(recording) = self.recording.take()
+            && let Err(e) = recording.finish()
+        {
+            *error = Some(format!("call recording not closed: {e:#}"));
+        }
+        self.post_left = 0;
+    }
+
+    /// Feeds a block; with `trigger` it starts a capture (pre-roll + tail), if there
+    /// is not already one running.
+    fn feed(
+        &mut self,
+        block: &[Cf32],
+        trigger: bool,
+        info: &SourceInfo,
+        center_freq: f64,
+        error: &mut Option<String>,
+    ) {
+        if trigger && self.recording.is_none() {
+            match IqRecording::start(info, center_freq) {
+                Ok(mut rec) => {
+                    if !self.pre.is_empty()
+                        && let Err(e) = rec.writer.write(&self.pre)
+                    {
+                        *error = Some(format!("call recording interrupted: {e:#}"));
+                    }
+                    eprintln!(
+                        "TETRA-TRUNK capture start {:.1}s pre-roll + {:.1}s tail",
+                        self.pre.len() as f64 / info.sample_rate,
+                        CAPTURE_POST_S
+                    );
+                    self.recording = Some(rec);
+                    self.post_left = (info.sample_rate * CAPTURE_POST_S) as usize;
+                }
+                Err(e) => *error = Some(format!("call recording not started: {e:#}")),
+            }
+        }
+        self.pre.extend_from_slice(block);
+        let excess = self.pre.len().saturating_sub(self.pre_cap);
+        if excess > 0 {
+            self.pre.drain(..excess);
+        }
+        if let Some(rec) = &mut self.recording {
+            if let Err(e) = rec.writer.write(block) {
+                *error = Some(format!("call recording interrupted: {e:#}"));
+                self.finish(error);
+            } else {
+                self.post_left = self.post_left.saturating_sub(block.len());
+                if self.post_left == 0 {
+                    eprintln!("TETRA-TRUNK capture done");
+                    self.finish(error);
+                }
+            }
+        }
+    }
+}
+
+/// Context for closing pending ACARS messages: center frequency they were heard
+/// at, clock and aircraft table.
+fn acars_closing<'a>(
+    center_freq: f64,
+    clock: &Instant,
+    table: &'a mut AircraftTable,
+) -> Closing<'a> {
+    Closing {
+        center_freq,
+        now_s: clock.elapsed().as_secs_f64(),
+        table,
+        out: Vec::new(),
+    }
+}
+
+/// Aligns the running VFOs with the requested list, keeping the state of unchanged ones.
+#[allow(clippy::too_many_arguments)]
+fn apply_specs(
+    slots: &mut Vec<Slot>,
+    specs: &[VfoSpec],
+    sample_rate: f64,
+    center_freq: f64,
+    table: &LcnTable,
+    sink: &mut Sink,
+    error: &mut Option<String>,
+    acars: &mut Closing<'_>,
+) {
+    slots.retain_mut(|slot| {
+        let keep = specs.iter().any(|spec| spec.id == slot.spec.id);
+        if !keep {
+            slot.stop_recording();
+            slot.finish_pocsag(center_freq, sink, error);
+            slot.finish_acars(acars, sink, error);
+            slot.finish_tetra(center_freq, sink, error);
+            slot.finish_edacs(center_freq, sink, error);
+        }
+        keep
+    });
+    for spec in specs {
+        let index = match slots.iter().position(|slot| slot.spec.id == spec.id) {
+            Some(index) => {
+                if slots[index].spec.config != spec.config {
+                    let old = slots[index].spec.config;
+                    // Changing only the squelch keeps the same channel: the RDS decoder
+                    // continues with the station it is already receiving.
+                    let same_channel = old.offset_hz == spec.config.offset_hz
+                        && old.mode == spec.config.mode
+                        && old.bandwidth_hz() == spec.config.bandwidth_hz();
+                    let (vfo, rds) = build_vfo(sample_rate, spec.config);
+                    slots[index].vfo = vfo;
+                    if !same_channel {
+                        slots[index].rds = rds;
+                    }
+                }
+                index
+            }
+            None => {
+                let (vfo, rds) = build_vfo(sample_rate, spec.config);
+                slots.push(Slot {
+                    spec: *spec,
+                    vfo,
+                    rds,
+                    pocsag: None,
+                    aprs: None,
+                    aprs_error: None,
+                    acars: None,
+                    acars_error: None,
+                    flex: None,
+                    ism: None,
+                    tetra: None,
+                    edacs: None,
+                    writer: None,
+                    writer_stereo: false,
+                    recorded_samples: 0,
+                    was_open: false,
+                });
+                slots.len() - 1
+            }
+        };
+        let slot = &mut slots[index];
+        slot.spec = *spec;
+        slot.sync_pocsag(sample_rate, center_freq, false, sink, error);
+        slot.sync_aprs(sample_rate, false);
+        slot.sync_acars(sample_rate, false, acars, sink, error);
+        slot.sync_flex(sample_rate, false, error);
+        slot.sync_ism(sample_rate, false, error);
+        slot.sync_tetra(sample_rate, center_freq, false, sink, error);
+        slot.sync_edacs(sample_rate, center_freq, false, table, sink, error);
+        match (spec.record, slot.writer.is_some()) {
+            (true, false) => match open_writer(spec, center_freq) {
+                Ok((writer, stereo)) => {
+                    slot.writer = Some(writer);
+                    slot.writer_stereo = stereo;
+                }
+                Err(e) => *error = Some(format!("recording not started: {e}")),
+            },
+            (false, true) => slot.stop_recording(),
+            _ => {}
+        }
+    }
+}
+
+/// Status frame sent when the source changes without producing spectrum: it tells the UI
+/// the new info, the gain scale and any opening error.
+#[allow(clippy::too_many_arguments)]
+fn notice_frame(
+    info: SourceInfo,
+    gains_db: Vec<f64>,
+    center_freq: f64,
+    direct_sampling: bool,
+    control_error: Option<String>,
+    source_error: Option<String>,
+    recording_error: Option<String>,
+    audio: Option<AudioReport>,
+    iq_recorded_s: Option<f32>,
+    events: Vec<Event>,
+) -> Frame {
+    Frame {
+        db: vec![-200.0; FFT_SIZE],
+        vfos: Vec::new(),
+        recording_error,
+        dropped_samples: 0,
+        source_error,
+        center_freq,
+        direct_sampling,
+        control_error,
+        audio,
+        iq_recorded_s,
+        events,
+        adsb: None,
+        aprs: None,
+        acars: None,
+        trunk: None,
+        edacs: None,
+        info,
+        gains_db,
+    }
+}
+
+impl Worker {
+    fn run(mut self) {
+        let mut fs = self.info.sample_rate;
+        let mut center_freq = self.info.center_freq;
+        let mut control_error = None;
+        let mut hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+        let mut spectrum = Spectrum::new(FFT_SIZE);
+        // Sliding window: always holds at least one whole FFT even when hop < FFT_SIZE.
+        let mut keep = hop.max(FFT_SIZE);
+        let mut window = vec![Cf32::default(); keep];
+        let mut block = vec![Cf32::default(); hop];
+        let mut db = vec![0f32; FFT_SIZE];
+        let mut power = vec![0f32; FFT_SIZE];
+        let mut info = self.info.clone();
+        let mut gains_db = std::mem::take(&mut self.gains_db);
+        let mut specs = std::mem::take(&mut self.specs);
+
+        // The audio stream is born and dies on this thread.
+        let mut audio = match AudioOut::open() {
+            Ok(out) => {
+                out.set_volume(self.volume);
+                let _ = self.audio_status.set(out.description.clone());
+                Some(out)
+            }
+            Err(error) => {
+                let _ = self.audio_status.set(format!("unavailable ({error:#})"));
+                None
+            }
+        };
+        let mut recording_error = None;
+        let mut sink = Sink {
+            events: Vec::new(),
+            log: EventLog::new(recordings_dir()),
+        };
+        let mut slots: Vec<Slot> = Vec::new();
+        let clock = Instant::now();
+        let mut acars_table = AircraftTable::default();
+        apply_specs(
+            &mut slots,
+            &specs,
+            fs,
+            center_freq,
+            &self.edacs_table,
+            &mut sink,
+            &mut recording_error,
+            &mut acars_closing(center_freq, &clock, &mut acars_table),
+        );
+        let mut received = Vec::new();
+        let mut adsb_received: Vec<heterodyne_decoders::adsb::Received> = Vec::new();
+        let mut adsb_events = Vec::new();
+        let mut adsb_wanted = false;
+        let mut adsb: Option<AdsbRun> = None;
+        let mut adsb_error: Option<String> = None;
+        // Station position for the local CPR anchor.
+        let mut station_position: Option<(f64, f64)> = None;
+        // A report without decoding must be sent to the UI (off or not started).
+        let mut adsb_notice = false;
+        let mut adsb_report_at = Instant::now();
+        let mut aprs_packets = Vec::new();
+        let mut aprs_table = StationTable::default();
+        let mut aprs_report_at = Instant::now();
+        let mut aprs_pruned_at = 0.0;
+        let mut acars_received = Vec::new();
+        let mut flex_received = Vec::new();
+        let mut acars_report_at = Instant::now();
+        let mut acars_pruned_at = 0.0;
+        let mut pcm = Vec::new();
+        let mut iq: Option<IqRecording> = None;
+        let mut capture = CallCapture::new(fs);
+        // Two-channel interleaved audio, for stereo files.
+        let mut frames = Vec::new();
+
+        loop {
+            loop {
+                // When idle, with no pending commands, wait for the next command; with an
+                // active source, move on to reading samples.
+                let cmd = match self.commands.try_recv() {
+                    Ok(cmd) => cmd,
+                    Err(TryRecvError::Empty) => {
+                        if self.source.is_none() {
+                            match self.commands.recv() {
+                                Ok(cmd) => cmd,
+                                Err(_) => return,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        finish_iq(&mut iq, &mut recording_error);
+                        for slot in &mut slots {
+                            slot.stop_recording();
+                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_acars(
+                                &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
+                        }
+                        return;
+                    }
+                };
+                match cmd {
+                    Command::Vfos(new_specs) => {
+                        specs = new_specs;
+                        apply_specs(
+                            &mut slots,
+                            &specs,
+                            fs,
+                            center_freq,
+                            &self.edacs_table,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
+                    }
+                    Command::Volume(volume) => {
+                        if let Some(out) = &audio {
+                            out.set_volume(volume);
+                        }
+                    }
+                    Command::CenterFreq(hz) => {
+                        // Pending ACARS messages were heard at the previous center.
+                        let previous_center = center_freq;
+                        center_freq = hz;
+                        if let Some(source) = self.source.as_mut() {
+                            control_error = source.set_center_freq(hz).err().map(|e| e.to_string());
+                            center_freq = source.info().center_freq;
+                        }
+                        // A SigMF file declares a single center frequency: if it changes,
+                        // the IQ recording continues in a new file.
+                        if iq.is_some() {
+                            finish_iq(&mut iq, &mut recording_error);
+                            match IqRecording::start(&info, center_freq) {
+                                Ok(recording) => iq = Some(recording),
+                                Err(e) => {
+                                    recording_error =
+                                        Some(format!("IQ recording not started: {e:#}"));
+                                }
+                            }
+                        }
+                        if adsb_wanted {
+                            sync_adsb(
+                                &mut adsb,
+                                &mut adsb_error,
+                                true,
+                                true,
+                                fs,
+                                center_freq,
+                                station_position,
+                            );
+                            adsb_notice = adsb.is_none();
+                        }
+                        // Every VFO now looks at another frequency.
+                        for slot in &mut slots {
+                            slot.restart_rds();
+                            slot.sync_pocsag(
+                                fs,
+                                center_freq,
+                                true,
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                            slot.sync_aprs(fs, true);
+                            slot.sync_acars(
+                                fs,
+                                true,
+                                &mut acars_closing(previous_center, &clock, &mut acars_table),
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                            slot.sync_flex(fs, true, &mut recording_error);
+                            slot.sync_ism(fs, true, &mut recording_error);
+                            slot.sync_tetra(fs, center_freq, true, &mut sink, &mut recording_error);
+                            slot.sync_edacs(
+                                fs,
+                                center_freq,
+                                true,
+                                &self.edacs_table,
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                        }
+                    }
+                    Command::Gain(gain) => {
+                        if let Some(source) = self.source.as_mut() {
+                            control_error = source.set_gain(gain).err().map(|e| e.to_string());
+                        }
+                    }
+                    Command::Ppm(ppm) => {
+                        if let Some(source) = self.source.as_mut() {
+                            control_error = source.set_ppm(ppm).err().map(|e| e.to_string());
+                        }
+                    }
+                    Command::RecordIq(true) => {
+                        if self.source.is_some() && iq.is_none() {
+                            match IqRecording::start(&info, center_freq) {
+                                Ok(recording) => iq = Some(recording),
+                                Err(e) => {
+                                    recording_error =
+                                        Some(format!("IQ recording not started: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+                    Command::RecordIq(false) => finish_iq(&mut iq, &mut recording_error),
+                    Command::Adsb(wanted) => {
+                        adsb_wanted = wanted;
+                        sync_adsb(
+                            &mut adsb,
+                            &mut adsb_error,
+                            wanted,
+                            false,
+                            fs,
+                            center_freq,
+                            station_position,
+                        );
+                        adsb_notice = wanted && adsb.is_none();
+                        adsb_report_at = Instant::now();
+                    }
+                    Command::StationPosition(pos) => {
+                        station_position = pos;
+                        if let Some(run) = &mut adsb {
+                            run.set_reference_position(pos);
+                        }
+                        adsb_report_at = Instant::now();
+                    }
+                    Command::Trunk {
+                        call,
+                        hold,
+                        lockout,
+                        priority,
+                    } => {
+                        if let Some(slot) = slots
+                            .iter_mut()
+                            .find(|slot| slot.spec.listen && (slot.spec.tetra || slot.spec.edacs))
+                        {
+                            if let Some(run) = slot.tetra.as_mut() {
+                                run.apply(call, hold, lockout, priority);
+                            }
+                            if let Some(run) = slot.edacs.as_mut() {
+                                run.apply(call, hold, lockout, priority);
+                            }
+                        }
+                    }
+                    Command::EdacsTable(entries) => match LcnTable::from_entries(entries) {
+                        Ok(table) => {
+                            self.edacs_table = table.clone();
+                            control_error = None;
+                            for slot in &mut slots {
+                                if let Some(run) = slot.edacs.as_mut() {
+                                    run.set_table(table.clone());
+                                }
+                            }
+                        }
+                        Err(error) => control_error = Some(format!("LCN table: {error}")),
+                    },
+                    Command::OpenSource { spec, tuning } => {
+                        // Closes the current source, then opens the requested one.
+                        finish_iq(&mut iq, &mut recording_error);
+                        for slot in &mut slots {
+                            slot.stop_recording();
+                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_acars(
+                                &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
+                        }
+                        self.source = None;
+                        slots.clear();
+                        adsb = None;
+                        adsb_error = None;
+                        match open(
+                            &spec,
+                            &tuning,
+                            FileOptions {
+                                looped: true,
+                                realtime: true,
+                            },
+                        ) {
+                            Ok(source) => {
+                                info = source.info().clone();
+                                gains_db = source.gains_db();
+                                fs = info.sample_rate;
+                                center_freq = info.center_freq;
+                                hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+                                keep = hop.max(FFT_SIZE);
+                                window = vec![Cf32::default(); keep];
+                                block = vec![Cf32::default(); hop];
+                                capture.finish(&mut recording_error);
+                                capture = CallCapture::new(fs);
+                                self.source = Some(source);
+                                control_error = None;
+                                apply_specs(
+                                    &mut slots,
+                                    &specs,
+                                    fs,
+                                    center_freq,
+                                    &self.edacs_table,
+                                    &mut sink,
+                                    &mut recording_error,
+                                    &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                );
+                            }
+                            Err(error) => {
+                                // Stays idle: the source did not open.
+                                info = SourceInfo {
+                                    name: IDLE_SOURCE_NAME.to_string(),
+                                    sample_rate: DEFAULT_SAMPLE_RATE,
+                                    center_freq,
+                                    freq_range_hz: FULL_FREQ_RANGE_HZ,
+                                    live: false,
+                                };
+                                gains_db = R820T_GAINS_DB.to_vec();
+                                control_error = Some(error.to_string());
+                                let _ = self.frames.send_blocking(notice_frame(
+                                    info.clone(),
+                                    gains_db.clone(),
+                                    center_freq,
+                                    false,
+                                    control_error.clone(),
+                                    None,
+                                    recording_error.clone(),
+                                    audio.as_ref().map(AudioOut::report),
+                                    iq.as_ref().map(IqRecording::seconds),
+                                    std::mem::take(&mut sink.events),
+                                ));
+                            }
+                        }
+                    }
+                    Command::CloseSource => {
+                        finish_iq(&mut iq, &mut recording_error);
+                        for slot in &mut slots {
+                            slot.stop_recording();
+                            slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_acars(
+                                &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                &mut sink,
+                                &mut recording_error,
+                            );
+                            slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
+                            slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
+                        }
+                        self.source = None;
+                        slots.clear();
+                        adsb = None;
+                        adsb_error = None;
+                        info = SourceInfo {
+                            name: IDLE_SOURCE_NAME.to_string(),
+                            sample_rate: DEFAULT_SAMPLE_RATE,
+                            center_freq,
+                            freq_range_hz: FULL_FREQ_RANGE_HZ,
+                            live: false,
+                        };
+                        gains_db = R820T_GAINS_DB.to_vec();
+                        fs = info.sample_rate;
+                        hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+                        keep = hop.max(FFT_SIZE);
+                        window = vec![Cf32::default(); keep];
+                        block = vec![Cf32::default(); hop];
+                        capture.finish(&mut recording_error);
+                        capture = CallCapture::new(fs);
+                        control_error = None;
+                        apply_specs(
+                            &mut slots,
+                            &specs,
+                            fs,
+                            center_freq,
+                            &self.edacs_table,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
+                        let _ = self.frames.send_blocking(notice_frame(
+                            info.clone(),
+                            gains_db.clone(),
+                            center_freq,
+                            false,
+                            None,
+                            None,
+                            recording_error.clone(),
+                            audio.as_ref().map(AudioOut::report),
+                            iq.as_ref().map(IqRecording::seconds),
+                            std::mem::take(&mut sink.events),
+                        ));
+                    }
+                }
+            }
+
+            // Reading waits for samples: it is the source that paces time.
+            let stop = match read_full(
+                self.source.as_mut().expect("source present").as_mut(),
+                &mut block,
+            ) {
+                Ok(n) if n == block.len() => None,
+                Ok(_) => Some("the source ended".to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(reason) = stop {
+                finish_iq(&mut iq, &mut recording_error);
+                for slot in &mut slots {
+                    slot.stop_recording();
+                    slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
+                    slot.finish_acars(
+                        &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        &mut sink,
+                        &mut recording_error,
+                    );
+                    slot.finish_tetra(center_freq, &mut sink, &mut recording_error);
+                    slot.finish_edacs(center_freq, &mut sink, &mut recording_error);
+                }
+                let _ = self.frames.send_blocking(Frame {
+                    db: vec![-200.0; FFT_SIZE],
+                    vfos: Vec::new(),
+                    recording_error: recording_error.clone(),
+                    dropped_samples: self.source.as_ref().map_or(0, |s| s.dropped_samples()),
+                    source_error: Some(reason),
+                    center_freq,
+                    direct_sampling: self
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.is_direct_sampling()),
+                    control_error: control_error.clone(),
+                    audio: audio.as_ref().map(AudioOut::report),
+                    iq_recorded_s: iq.as_ref().map(IqRecording::seconds),
+                    events: std::mem::take(&mut sink.events),
+                    adsb: None,
+                    aprs: None,
+                    acars: None,
+                    trunk: None,
+                    edacs: None,
+                    info: info.clone(),
+                    gains_db: gains_db.clone(),
+                });
+                return;
+            }
+
+            if let Some(recording) = &mut iq
+                && let Err(e) = recording.writer.write(&block)
+            {
+                recording_error = Some(format!("IQ recording interrupted: {e}"));
+                finish_iq(&mut iq, &mut None);
+            }
+
+            if let Some(run) = &mut adsb {
+                run.process(&block, &mut adsb_received, &mut adsb_events);
+                for event in adsb_events.drain(..) {
+                    sink.emit(event, &mut recording_error);
+                }
+            }
+
+            let mut tetra_trigger = false;
+            for slot in &mut slots {
+                pcm.clear();
+                slot.vfo.process(&block, &mut pcm);
+                if let Some(rds) = &mut slot.rds {
+                    rds.process(slot.vfo.mpx());
+                }
+                if let Some((rx, offset)) = &mut slot.pocsag {
+                    received.clear();
+                    rx.process(&block, &mut received);
+                    for message in received.drain(..) {
+                        let freq = center_freq + *offset;
+                        sink.emit(pocsag_event(&message, freq), &mut recording_error);
+                    }
+                }
+                if let Some(run) = &mut slot.aprs {
+                    let mut events = Vec::new();
+                    run.process(
+                        &block,
+                        center_freq,
+                        clock.elapsed().as_secs_f64(),
+                        &mut aprs_packets,
+                        &mut aprs_table,
+                        &mut events,
+                    );
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                }
+                if let Some(run) = &mut slot.acars {
+                    let mut events = Vec::new();
+                    run.process(
+                        &block,
+                        center_freq,
+                        clock.elapsed().as_secs_f64(),
+                        &mut acars_received,
+                        &mut acars_table,
+                        &mut events,
+                    );
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                }
+                if let Some(run) = &mut slot.flex {
+                    let mut events = Vec::new();
+                    run.process(&block, center_freq, &mut flex_received, &mut events);
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                }
+                if let Some(run) = &mut slot.ism {
+                    let mut events = Vec::new();
+                    run.process(&block, center_freq, &mut events);
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                }
+                if let Some(run) = &mut slot.tetra {
+                    let mut events = Vec::new();
+                    run.process(&block, center_freq, &mut events);
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                    // The decoded voice takes the place of the demodulator audio.
+                    run.audio(&mut pcm);
+                    tetra_trigger |= run.take_followed();
+                }
+                if let Some(run) = &mut slot.edacs {
+                    let mut events = Vec::new();
+                    run.process(&block, center_freq, &mut events);
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                    // The NFM voice of the followed call takes the place of the VFO audio.
+                    run.audio(&mut pcm);
+                    tetra_trigger |= run.take_followed();
+                }
+                if slot.spec.listen
+                    && let Some(out) = &mut audio
+                {
+                    out.push(&pcm, slot.vfo.stereo_difference());
+                }
+                let open = slot.vfo.squelch_open();
+                let write = should_write(slot.spec.skip_silence, open, slot.was_open);
+                slot.was_open = open;
+                if write && let Some(writer) = &mut slot.writer {
+                    let samples = if slot.writer_stereo {
+                        // If the mode changed meanwhile the difference is missing: the two
+                        // channels become equal.
+                        let difference = slot.vfo.stereo_difference();
+                        frames.clear();
+                        for (index, mono) in pcm.iter().enumerate() {
+                            let side = difference.get(index).copied().unwrap_or(0.0);
+                            frames.extend([mono + side, mono - side]);
+                        }
+                        &frames
+                    } else {
+                        &pcm
+                    };
+                    match writer.write(samples) {
+                        Ok(()) => slot.recorded_samples += pcm.len() as u64,
+                        Err(e) => {
+                            recording_error = Some(format!("recording interrupted: {e}"));
+                            slot.stop_recording();
+                        }
+                    }
+                }
+            }
+
+            capture.feed(
+                &block,
+                tetra_trigger,
+                &info,
+                center_freq,
+                &mut recording_error,
+            );
+
+            window.copy_within(hop.., 0);
+            window[keep - hop..].copy_from_slice(&block);
+            // Power average of all whole FFTs contained in the block.
+            power.fill(0.0);
+            let segments = keep / FFT_SIZE;
+            for segment in window.chunks_exact(FFT_SIZE).take(segments) {
+                spectrum.process(segment, &mut db);
+                for (p, d) in power.iter_mut().zip(&db) {
+                    *p += 10f32.powf(d / 10.0);
+                }
+            }
+            let adsb_report = if let Some(run) = &adsb {
+                (adsb_report_at.elapsed().as_secs_f64() >= REPORT_EVERY_S).then(|| {
+                    adsb_report_at = Instant::now();
+                    run.report()
+                })
+            } else if adsb_notice {
+                adsb_notice = false;
+                Some(AdsbReport {
+                    error: adsb_error.clone(),
+                    effective_station: station_position,
+                    ..AdsbReport::default()
+                })
+            } else {
+                None
+            };
+            let aprs_report = if slots.iter().any(|slot| slot.spec.aprs) {
+                let now = clock.elapsed().as_secs_f64();
+                if now - aprs_pruned_at >= 10.0 {
+                    aprs_pruned_at = now;
+                    aprs_table.prune(now, STATION_TTL_S);
+                }
+                (aprs_report_at.elapsed().as_secs_f64() >= crate::aprs::REPORT_EVERY_S).then(|| {
+                    aprs_report_at = Instant::now();
+                    let load: f32 = slots
+                        .iter()
+                        .filter_map(|slot| slot.aprs.as_ref().map(AprsRun::load))
+                        .sum();
+                    let error = slots.iter().find_map(|slot| slot.aprs_error.clone());
+                    aprs_table.report(now, load, error)
+                })
+            } else {
+                // No VFO with APRS: the table is no longer needed.
+                if !aprs_table.is_empty() {
+                    aprs_table.clear();
+                }
+                None
+            };
+            let acars_report = if slots.iter().any(|slot| slot.spec.acars) {
+                let now = clock.elapsed().as_secs_f64();
+                if now - acars_pruned_at >= 10.0 {
+                    acars_pruned_at = now;
+                    acars_table.prune(now, AIRCRAFT_TTL_S);
+                }
+                (acars_report_at.elapsed().as_secs_f64() >= crate::acars::REPORT_EVERY_S).then(
+                    || {
+                        acars_report_at = Instant::now();
+                        let load: f32 = slots
+                            .iter()
+                            .filter_map(|slot| slot.acars.as_ref().map(AcarsRun::load))
+                            .sum();
+                        let error = slots.iter().find_map(|slot| slot.acars_error.clone());
+                        acars_table.report(now, load, error)
+                    },
+                )
+            } else {
+                // No VFO with ACARS: the table is no longer needed.
+                if !acars_table.is_empty() {
+                    acars_table.clear();
+                }
+                None
+            };
+            let trunk = slots
+                .iter()
+                .find(|slot| slot.spec.listen && slot.spec.tetra)
+                .and_then(|slot| slot.tetra.as_ref().map(TetraRun::report));
+            let edacs = slots
+                .iter()
+                .find(|slot| slot.spec.listen && slot.spec.edacs)
+                .and_then(|slot| slot.edacs.as_ref().map(EdacsRun::report));
+            let frame = Frame {
+                db: power
+                    .iter()
+                    .map(|p| 10.0 * (p / segments as f32).max(1e-20).log10())
+                    .collect(),
+                vfos: slots
+                    .iter()
+                    .map(|slot| VfoStatus {
+                        id: slot.spec.id,
+                        level_dbfs: slot.vfo.level_dbfs() as f32,
+                        squelch_open: slot.vfo.squelch_open(),
+                        recorded_s: slot
+                            .writer
+                            .is_some()
+                            .then_some((slot.recorded_samples as f64 / AUDIO_RATE) as f32),
+                        rds: slot.rds_status(),
+                        stereo: slot.vfo.stereo_locked(),
+                        tetra: slot.tetra.as_ref().map(TetraRun::status),
+                        edacs: slot.edacs.as_ref().map(EdacsRun::status),
+                    })
+                    .collect(),
+                recording_error: recording_error.clone(),
+                dropped_samples: self.source.as_ref().map_or(0, |s| s.dropped_samples()),
+                source_error: None,
+                center_freq,
+                direct_sampling: self
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.is_direct_sampling()),
+                control_error: control_error.clone(),
+                audio: audio.as_ref().map(AudioOut::report),
+                iq_recorded_s: iq.as_ref().map(IqRecording::seconds),
+                events: std::mem::take(&mut sink.events),
+                adsb: adsb_report,
+                aprs: aprs_report,
+                acars: acars_report,
+                trunk,
+                edacs,
+                info: info.clone(),
+                gains_db: gains_db.clone(),
+            };
+            match self.frames.try_send(frame) {
+                Ok(()) => {}
+                // UI late: the spectrum row is lost, the events stay for the next one.
+                // The report with the table is redone in a second; the error one is retried.
+                Err(async_channel::TrySendError::Full(frame)) => {
+                    adsb_notice |= frame.adsb.is_some_and(|report| !report.enabled);
+                    sink.events = frame.events;
+                }
+                Err(async_channel::TrySendError::Closed(_)) => {
+                    finish_iq(&mut iq, &mut recording_error);
+                    for slot in &mut slots {
+                        slot.stop_recording();
+                        slot.finish_pocsag(center_freq, &mut sink, &mut recording_error);
+                        slot.finish_acars(
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                            &mut sink,
+                            &mut recording_error,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}

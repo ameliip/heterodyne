@@ -1,0 +1,263 @@
+//! Persisted application settings.
+//!
+//! The settings file and the recordings live next to the executable, as `heterodyne.toml` and
+//! `recordings/`. A missing or unreadable file is not an error: the defaults are used.
+
+use std::path::{Path, PathBuf};
+
+/// Name of the settings file, resolved next to the executable.
+const CONFIG_FILE: &str = "heterodyne.toml";
+
+/// Directory containing the executable, falling back to the current directory.
+pub fn app_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// Settings saved between runs.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Legacy single-value coordinates, kept so old files still load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_lon: Option<f64>,
+    pub station: StationConfig,
+    pub source: SourceConfig,
+    pub radio: RadioConfig,
+    pub edacs: EdacsConfig,
+    pub bookmarks: Vec<Bookmark>,
+}
+
+/// Receiver station position.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StationConfig {
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+}
+
+/// Input source selected in the Radio card.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SourceConfig {
+    /// `Usb` for a local dongle, `Tcp` for an rtl_tcp endpoint.
+    pub kind: String,
+    pub host: String,
+    pub port: String,
+    pub device_index: u32,
+    pub ppm: i32,
+    pub agc: bool,
+    pub manual_gain_db: f64,
+}
+
+/// Active VFO tuning and audio settings.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RadioConfig {
+    pub center_freq_hz: f64,
+    pub vfo_offset_hz: f64,
+    pub mode: String,
+    pub bandwidth_index: usize,
+    pub squelch_dbfs: Option<f64>,
+    pub volume: f32,
+    pub skip_silence: bool,
+}
+
+/// EDACS trunk tracker settings.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EdacsConfig {
+    pub lcn_table: String,
+}
+
+/// A tuned channel saved for quick recall.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Bookmark {
+    pub name: String,
+    pub freq_hz: f64,
+    pub mode: String,
+    pub bandwidth_index: usize,
+    pub group: String,
+    pub squelch_dbfs: Option<f64>,
+}
+
+impl StationConfig {
+    /// The position, only when both coordinates are present.
+    pub fn position(&self) -> Option<(f64, f64)> {
+        Some((self.lat?, self.lon?))
+    }
+}
+
+impl AppConfig {
+    /// Path of the settings file, next to the executable.
+    pub fn path() -> PathBuf {
+        app_dir().join(CONFIG_FILE)
+    }
+
+    /// Loads the settings, falling back silently to the defaults.
+    pub fn load() -> Self {
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return Self::default();
+        };
+        Self::parse(&text)
+    }
+
+    /// Parses and migrates a settings document.
+    fn parse(text: &str) -> Self {
+        let mut config: Self = toml::from_str(text).unwrap_or_default();
+        config.migrate();
+        config
+    }
+
+    /// Moves the legacy top-level coordinates into the `station` table.
+    fn migrate(&mut self) {
+        if self.station.lat.is_none() && self.station.lon.is_none() {
+            self.station = StationConfig {
+                lat: self.station_lat,
+                lon: self.station_lon,
+            };
+        }
+        self.station_lat = None;
+        self.station_lon = None;
+    }
+
+    /// Writes the settings as readable TOML; a failure is not fatal for the running app.
+    pub fn save(&self) {
+        if let Ok(text) = toml::to_string_pretty(self) {
+            let _ = std::fs::write(Self::path(), text);
+        }
+    }
+
+    /// The configured station position, old or new schema, only when both coordinates are present.
+    pub fn station(&self) -> Option<(f64, f64)> {
+        self.station
+            .position()
+            .or_else(|| Some((self.station_lat?, self.station_lon?)))
+    }
+
+    /// Replaces the station position, dropping the legacy fields.
+    pub fn set_station(&mut self, pos: Option<(f64, f64)>) {
+        let (lat, lon) = pos.map_or((None, None), |(lat, lon)| (Some(lat), Some(lon)));
+        self.station = StationConfig { lat, lon };
+        self.station_lat = None;
+        self.station_lon = None;
+    }
+}
+
+/// Asks `ip-api.com` for the public address position through `curl`, which ships with Windows
+/// and is the only HTTP client available without adding a dependency. Runs off the UI thread.
+pub fn locate_station() -> Result<(f64, f64), String> {
+    let output = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "5",
+            "http://ip-api.com/json/?fields=status,lat,lon",
+        ])
+        .output()
+        .map_err(|e| format!("curl not available: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("curl failed: {}", output.status));
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid reply: {e}"))?;
+    if value.get("status").and_then(|s| s.as_str()) != Some("success") {
+        return Err("location service unavailable".to_string());
+    }
+    let lat = value
+        .get("lat")
+        .and_then(|v| v.as_f64())
+        .ok_or("latitude missing")?;
+    let lon = value
+        .get("lon")
+        .and_then(|v| v.as_f64())
+        .ok_or("longitude missing")?;
+    Ok((lat, lon))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppConfig, Bookmark, EdacsConfig, RadioConfig, SourceConfig, StationConfig};
+
+    fn full_config() -> AppConfig {
+        AppConfig {
+            station_lat: None,
+            station_lon: None,
+            station: StationConfig {
+                lat: Some(12.3456),
+                lon: Some(12.3456),
+            },
+            source: SourceConfig {
+                kind: "Tcp".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: "1234".to_string(),
+                device_index: 2,
+                ppm: -3,
+                agc: false,
+                manual_gain_db: 25.4,
+            },
+            radio: RadioConfig {
+                center_freq_hz: 433_920_000.0,
+                vfo_offset_hz: 12_500.0,
+                mode: "NFM".to_string(),
+                bandwidth_index: 1,
+                squelch_dbfs: Some(-55.0),
+                volume: 0.35,
+                skip_silence: true,
+            },
+            edacs: EdacsConfig {
+                lcn_table: "1=866.025, 2=866.0375".to_string(),
+            },
+            bookmarks: vec![Bookmark {
+                name: "Repeater".to_string(),
+                freq_hz: 145_500_000.0,
+                mode: "NFM".to_string(),
+                bandwidth_index: 1,
+                group: "VHF".to_string(),
+                squelch_dbfs: Some(-60.0),
+            }],
+        }
+    }
+
+    #[test]
+    fn round_trips_the_full_toml() {
+        let config = full_config();
+        let text = toml::to_string_pretty(&config).expect("serialize the config");
+        let parsed = AppConfig::parse(&text);
+        assert_eq!(parsed, config);
+        assert!(text.contains("[station]"));
+        assert!(text.contains("[source]"));
+        assert!(text.contains("[radio]"));
+        assert!(text.contains("[edacs]"));
+        assert!(text.contains("[[bookmarks]]"));
+    }
+
+    #[test]
+    fn migrates_the_legacy_station_fields() {
+        let text = "station_lat = 12.3456\nstation_lon = 12.3456\n";
+        let parsed = AppConfig::parse(text);
+        assert_eq!(
+            parsed.station,
+            StationConfig {
+                lat: Some(12.3456),
+                lon: Some(12.3456),
+            }
+        );
+        assert_eq!(parsed.station(), Some((12.3456, 12.3456)));
+        assert_eq!(parsed.station_lat, None);
+        assert_eq!(parsed.station_lon, None);
+    }
+
+    #[test]
+    fn legacy_coordinates_still_work_without_migration() {
+        let text = "station_lat = 12.0\nstation_lon = 12.0\n";
+        let parsed: AppConfig = toml::from_str(text).expect("parse the legacy config");
+        assert_eq!(parsed.station(), Some((12.0, 12.0)));
+    }
+}

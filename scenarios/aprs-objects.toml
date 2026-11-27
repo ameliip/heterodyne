@@ -1,0 +1,52 @@
+# Una stazione APRS in AFSK a 1200 baud che trasmette oggetti, elementi e telemetria: oggetto
+# vivo, cancellato, compresso e con il meteo, elemento vivo e cancellato, due rapporti di
+# telemetria (uno con valori interi, uno con decimali, otto bit e commento).
+name = "aprs-objects"
+description = "APRS: oggetti (vivi, cancellati, compressi, meteo), elementi e telemetria"
+sample_rate = 250000.0
+center_freq = 144850000.0
+duration_s = 8.0
+seed = 13
+noise_dbfs = -50.0
+
+[[signals]]
+label = "oggetti"
+offset_hz = -50000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "aprs"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+path = ["WIDE1-1*", "WIDE2-1"]
+info = ";POSTO PC *070352z1229.20N/01225.95EoPunto di coordinamento"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = ";PROVA-1  _070400z1248.24N/01219.92E>Fine prova"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = ";METEO-01 *092345z4903.50N/07201.75W_220/004g005t077r000p000P000h50b09900wRSW"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = ";MEZZO-2  *092345z/5L!!<*e7>7P["
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = ")RIFUGIO!1230.50N/01212.00E-Rifugio aperto"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = ")SOSTA_1248.24N/01219.92E>270/045/A=000123Chiuso"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = "T#005,199,000,255,073,123,01101001"
+
+[[signals.modulation.packets]]
+source = "IW1ABC-9"
+info = "T#491,4.9,0.3,25.0,0.0,1.0,00000000Cabina"

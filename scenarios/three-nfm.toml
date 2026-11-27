@@ -1,0 +1,29 @@
+# Tre canali NFM nella stessa banda: è lo scenario di accettazione di M0 e M1.
+name = "three-nfm"
+description = "Tre canali NFM a livelli diversi, uno a burst, su rumore bianco"
+sample_rate = 250000.0
+center_freq = 145500000.0
+duration_s = 10.0
+seed = 1
+# Potenza totale sull'intera banda: in 12,5 kHz equivale a circa -63 dBFS.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "nfm-forte"
+offset_hz = -75000.0
+level_dbfs = -20.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [1000.0] }
+
+[[signals]]
+label = "nfm-medio-due-toni"
+offset_hz = 12500.0
+level_dbfs = -30.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [700.0, 1900.0] }
+
+[[signals]]
+label = "nfm-debole-burst"
+offset_hz = 87500.0
+level_dbfs = -40.0
+start_s = 2.0
+duration_s = 5.0
+modulation = { type = "nfm", deviation_hz = 5000.0, tones_hz = [400.0] }

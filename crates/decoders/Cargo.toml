@@ -1,0 +1,16 @@
+[package]
+name = "heterodyne-decoders"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heterodyne-core.workspace = true
+heterodyne-dsp.workspace = true
+
+[dev-dependencies]
+heterodyne-sim.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

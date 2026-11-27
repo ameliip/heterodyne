@@ -1,0 +1,274 @@
+# ACARS (MSK a 2400 bit/s su AM) su due canali europei: il primo forte a 131,525 MHz con
+# messaggi di vari tipi (downlink con testo, uplink, squitter senza testo, blocco con ETB e
+# a capo, un bit invertito da correggere), il secondo debole a 131,725 MHz. Banco di prova
+# del blocco 12.
+name = "acars"
+description = "ACARS a 2400 bit/s su AM: downlink, uplink, squitter, ETB, un errore; un canale forte e uno debole"
+sample_rate = 250000.0
+center_freq = 131625000.0
+duration_s = 3.0
+seed = 12
+# Potenza totale sull'intera banda: in 4,8 kHz equivale a circa -67 dBFS (il canale
+# debole ha quindi circa 15 dB di rapporto portante/rumore: poco sopra la soglia).
+noise_dbfs = -50.0
+
+[[signals]]
+label = "acars-forte"
+offset_hz = -100000.0
+level_dbfs = -40.0
+start_s = 0.2
+
+[signals.modulation]
+type = "acars"
+
+[[signals.modulation.messages]]
+reg = "I-AAAA"
+label = "H1"
+block_id = "1"
+msg_no = "M01A"
+flight = "AZ0123"
+text = "#DFB/PROVA HETERODYNE ACARS"
+
+[[signals.modulation.messages]]
+reg = "I-AAAA"
+ack = "1"
+label = "SA"
+block_id = "A"
+text = "0EV1234567V"
+
+[[signals.modulation.messages]]
+reg = "I-AAAA"
+label = "Q0"
+block_id = "2"
+
+[[signals.modulation.messages]]
+reg = "I-AAAA"
+label = "80"
+block_id = "3"
+msg_no = "M02A"
+flight = "AZ0123"
+text = "3N01 POSRPT\r\n/POS N12123E012345"
+etb = true
+
+[[signals.modulation.messages]]
+reg = "I-AAAA"
+label = "H1"
+block_id = "4"
+msg_no = "M03A"
+flight = "AZ0123"
+text = "UN BIT SBAGLIATO DA CORREGGERE"
+
+[[signals.modulation.errors]]
+message = 4
+byte = 20
+bit = 3
+
+[[signals]]
+label = "acars-debole"
+offset_hz = 100000.0
+level_dbfs = -52.0
+start_s = 0.4
+
+[signals.modulation]
+type = "acars"
+clock_ppm = 200.0
+
+[[signals.modulation.messages]]
+reg = "EI-XYZ"
+label = "_d"
+block_id = "5"
+
+[[signals.modulation.messages]]
+reg = "EI-XYZ"
+label = "H1"
+block_id = "6"
+msg_no = "M04B"
+flight = "FR1234"
+text = "SEGNALE DEBOLE"
+
+# Terzo canale, a +50 kHz (131,675 MHz): messaggi con un contenuto che il decoder sa leggere,
+# per il blocco 14 (OOOI e posizioni). Le label 44 (POS, OFF), Q1, 12 e 10 sono downlink, la
+# 8E un uplink. Il blocco con `/POS` in millesimi di grado è il quarto del canale forte.
+# Gli altri due canali non cambiano: i test dell'app contano i loro messaggi.
+[[signals]]
+label = "acars-dati"
+offset_hz = 50000.0
+level_dbfs = -42.0
+start_s = 0.25
+
+[signals.modulation]
+type = "acars"
+prekey_bits = 64
+gap_s = 0.1
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+label = "Q1"
+block_id = "1"
+msg_no = "M10A"
+flight = "OS0123"
+text = "ZZZZ05420554063006410123YYYY"
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+label = "44"
+block_id = "2"
+msg_no = "M11A"
+flight = "OS0123"
+text = "POS02,N12123E012345,350,ZZZZ,YYYY,1119,1054,1130,0123"
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+label = "44"
+block_id = "3"
+msg_no = "M12A"
+flight = "OS0123"
+text = "OFF01,N12123E012345,ZZZZ,YYYY,1119,1054,1130,0123"
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+label = "12"
+block_id = "4"
+msg_no = "M13A"
+flight = "OS0123"
+text = "ZZZZ,YYYY"
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+ack = "1"
+label = "8E"
+block_id = "B"
+text = "YYYY,1415"
+
+[[signals.modulation.messages]]
+reg = "OE-AAA"
+label = "10"
+block_id = "5"
+msg_no = "M14A"
+flight = "OS0123"
+text = "ARR011234567YYYY1234"
+
+# Quarto canale, a -50 kHz (131,575 MHz): messaggi H1 con un rapporto di posizione ARINC 702
+# (blocco 17). Il controllo in coda al testo (quattro cifre esadecimali) è già calcolato:
+# due messaggi veri dei test di Airframes, uno con il prefisso `#M1B`, uno a 21
+# campi con tratta e ETA, uno con l'intestazione `/HDQDLUA.`. Gli altri canali non cambiano.
+[[signals]]
+label = "acars-h1"
+offset_hz = -50000.0
+level_dbfs = -42.0
+start_s = 0.3
+
+[signals.modulation]
+type = "acars"
+prekey_bits = 64
+gap_s = 0.1
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "1"
+msg_no = "M20A"
+flight = "WN0123"
+text = "POSN43312W123174,EASON,215754,370,EBINY,220601,ELENN,M48,02216,185/TS215754,0921227A40"
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "2"
+msg_no = "M21A"
+flight = "WN0123"
+text = "#M1BPOSN37533W096476,ROKNE,185212,330,DOSOA,190059,BUM,M50,272100,157154DCE8"
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "3"
+msg_no = "M22A"
+flight = "WN0123"
+text = "POSN41167W082339,AYYLE,123109,191,BRNIN,3,123139,GTLKE,M15,270024,423K,319K,1271,138,KCLE,KMDW,31R,103,131033,240,739D28"
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "4"
+msg_no = "M23A"
+flight = "WN0123"
+text = "/HDQDLUA.POSN33225W079428,SCOOB,232933,340,ENEME,235712,FETAL,M42,003051,18C10"
+
+# Quinto canale, a -75 kHz (131,550 MHz): messaggi su più blocchi (ETB), per il blocco 24. Il
+# POS ARINC 702 di Airframes (260 caratteri, CRC 8E85 sul messaggio intero) è
+# spezzato in tre blocchi M30A-M30C: ogni pezzo da solo non si legge, uniti sì. Un label 80
+# (esempio dei test del contenuto) è spezzato in mezzo a `/ALT +15608`: il primo blocco da solo
+# darebbe la posizione senza quota. L'ultimo messaggio salta la lettera B (M32A, poi M32C): il
+# riassemblaggio lo segnala fuori sequenza e i due blocchi escono come sono. Gli altri canali
+# non cambiano: i test dell'app contano i loro messaggi.
+[[signals]]
+label = "acars-multi"
+offset_hz = -75000.0
+level_dbfs = -42.0
+start_s = 0.2
+
+[signals.modulation]
+type = "acars"
+prekey_bits = 64
+gap_s = 0.05
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "1"
+msg_no = "M30A"
+flight = "WN0000"
+text = "POSN41167W082339,AYYLE,123109,191,BRNIN,3,123139,GTLKE,M15,270024,423K,319K,1271,138,KCLE,"
+etb = true
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "2"
+msg_no = "M30B"
+flight = "WN0000"
+text = "KMDW,31R,103,131033,240,73/PR1271,222,260,138,,63,80,275023,M32,180,P0,P0/RI:DA:KCLE:AA:KM"
+etb = true
+
+[[signals.modulation.messages]]
+reg = "N00000"
+label = "H1"
+block_id = "3"
+msg_no = "M30C"
+flight = "WN0000"
+text = "DW(31R):D:GTLKE6.BAGEL:F:BAGEL:A:PANGG7.BAGEL:F:HILLS:AP:ILS 31R.HILLS:F:EON8E85"
+
+[[signals.modulation.messages]]
+reg = "XA-AAA"
+label = "80"
+block_id = "4"
+msg_no = "M31A"
+flight = "AM0123"
+text = "3N01 POSRPT 5891/04 KIAH/MMGL .XA-AAA\r\n/POS N29395W095133/ALT +156"
+etb = true
+
+[[signals.modulation.messages]]
+reg = "XA-AAA"
+label = "80"
+block_id = "5"
+msg_no = "M31B"
+flight = "AM0123"
+text = "08/MCH 558/FOB 0100/ETA 0410"
+
+[[signals.modulation.messages]]
+reg = "D-AAAA"
+label = "B9"
+block_id = "6"
+msg_no = "M32A"
+flight = "LH0123"
+text = "PRIMO BLOCCO"
+etb = true
+
+[[signals.modulation.messages]]
+reg = "D-AAAA"
+label = "B9"
+block_id = "7"
+msg_no = "M32C"
+flight = "LH0123"
+text = "TERZO BLOCCO"

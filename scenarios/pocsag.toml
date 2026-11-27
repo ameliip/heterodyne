@@ -1,0 +1,86 @@
+# Tre trasmissioni POCSAG, una per velocità, con messaggi di ogni tipo: banco di prova del
+# decoder di M4. Il bit 1 va sulla frequenza bassa, come da standard.
+name = "pocsag"
+description = "POCSAG a 512, 1200 e 2400 baud: messaggi numerici, alfanumerici, toni"
+sample_rate = 250000.0
+center_freq = 466000000.0
+duration_s = 6.0
+seed = 7
+# Potenza totale sull'intera banda: in 12,5 kHz equivale a circa -63 dBFS.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "pocsag-1200"
+offset_hz = -40000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "pocsag"
+baud = 1200.0
+
+[[signals.modulation.messages]]
+address = 1234567
+function = 3
+alpha = "Prova Heterodyne: POCSAG 1200"
+
+[[signals.modulation.messages]]
+address = 200
+function = 0
+numeric = "0612-345 678"
+
+[[signals.modulation.messages]]
+address = 2097151
+function = 1
+
+# Messaggio lungo: continua per tre batch.
+[[signals.modulation.messages]]
+address = 1000003
+function = 3
+alpha = "Messaggio lungo che attraversa piu' batch: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz {}[]<>~|"
+
+[[signals]]
+label = "pocsag-512-debole"
+offset_hz = 30000.0
+level_dbfs = -53.0
+start_s = 0.2
+
+[signals.modulation]
+type = "pocsag"
+baud = 512.0
+
+[[signals.modulation.messages]]
+address = 77
+function = 0
+numeric = "112"
+
+[[signals.modulation.messages]]
+address = 1600005
+function = 3
+alpha = "Segnale debole a 512 baud"
+
+[[signals]]
+label = "pocsag-2400"
+offset_hz = 85000.0
+level_dbfs = -40.0
+start_s = 1.0
+
+[signals.modulation]
+type = "pocsag"
+baud = 2400.0
+
+# Stesso frame tre volte: ogni indirizzo dopo il primo passa al batch successivo.
+[[signals.modulation.messages]]
+address = 16
+function = 3
+alpha = "Uno"
+
+[[signals.modulation.messages]]
+address = 24
+function = 3
+alpha = "Due"
+
+[[signals.modulation.messages]]
+address = 32
+function = 2
+alpha = "Tre, funzione 2"

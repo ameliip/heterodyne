@@ -1,0 +1,118 @@
+# Due aerei a 1090 MHz, uno forte e uno debole con 200 kHz di errore di frequenza:
+# banco di prova del decoder ADS-B di M4. A 2,4 MS/s mezzo microsecondo vale 1,2 campioni,
+# quindi gli impulsi cadono a cavallo dei campioni.
+name = "adsb"
+description = "ADS-B e Mode S: nominativo, posizioni, velocità, quota, squawk, un bit da correggere"
+sample_rate = 2400000.0
+center_freq = 1090000000.0
+duration_s = 0.4
+seed = 11
+noise_dbfs = -45.0
+
+[[signals]]
+label = "adsb-forte"
+offset_hz = 0.0
+level_dbfs = -15.0
+start_s = 0.01
+
+[signals.modulation]
+type = "adsb"
+interval_s = 0.02
+
+[[signals.modulation.messages]]
+kind = "all_call"
+icao = 0x300ABC
+
+[[signals.modulation.messages]]
+kind = "ident"
+icao = 0x300ABC
+callsign = "AZA1234"
+
+[[signals.modulation.messages]]
+kind = "position"
+icao = 0x300ABC
+altitude_ft = 35000
+lat = 12.1001
+lon = 12.2002
+odd = false
+
+[[signals.modulation.messages]]
+kind = "position"
+icao = 0x300ABC
+altitude_ft = 35000
+lat = 12.1007
+lon = 12.2013
+odd = true
+
+[[signals.modulation.messages]]
+kind = "velocity"
+icao = 0x300ABC
+speed_kt = 450.0
+track_deg = 135.0
+vertical_rate_fpm = -1024
+
+[[signals.modulation.messages]]
+kind = "altitude"
+icao = 0x300ABC
+altitude_ft = 34975
+
+[[signals.modulation.messages]]
+kind = "squawk"
+icao = 0x300ABC
+squawk = "1234"
+
+# Con un bit sbagliato (vedi errors): va corretto. Decodifica locale.
+[[signals.modulation.messages]]
+kind = "position"
+icao = 0x300ABC
+altitude_ft = 34950
+lat = 12.1026
+lon = 12.2043
+odd = false
+
+[[signals.modulation.errors]]
+message = 7
+bit = 60
+
+[[signals]]
+label = "adsb-debole"
+offset_hz = 200000.0
+level_dbfs = -33.0
+start_s = 0.015
+
+[signals.modulation]
+type = "adsb"
+interval_s = 0.02
+
+[[signals.modulation.messages]]
+kind = "ident"
+icao = 0x4CA2D1
+callsign = "RYR56XK"
+
+[[signals.modulation.messages]]
+kind = "position"
+icao = 0x4CA2D1
+altitude_ft = 12000
+lat = 12.5001
+lon = 12.6001
+odd = true
+
+[[signals.modulation.messages]]
+kind = "position"
+icao = 0x4CA2D1
+altitude_ft = 12025
+lat = 12.5019
+lon = 12.6024
+odd = false
+
+[[signals.modulation.messages]]
+kind = "velocity"
+icao = 0x4CA2D1
+speed_kt = 280.0
+track_deg = 310.0
+vertical_rate_fpm = 1536
+
+[[signals.modulation.messages]]
+kind = "squawk"
+icao = 0x4CA2D1
+squawk = "7000"

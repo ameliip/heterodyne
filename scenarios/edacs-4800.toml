@@ -1,0 +1,162 @@
+# Narrowband EDACS at 4800 baud: ±1.5 kHz deviation, 7.5 kHz channel, 60 ms frames.
+# Two transmissions, the second inverted, so the polarity detection is exercised too.
+# The typed messages cover the one- and two-word control-channel messages.
+name = "edacs_4800"
+description = "EDACS a 4800 baud in banda stretta: messaggi del canale di controllo, normale e invertito"
+sample_rate = 100000.0
+center_freq = 866000000.0
+duration_s = 2.0
+seed = 17
+noise_dbfs = -50.0
+
+[[signals]]
+label = "edacs-4800"
+offset_hz = -30000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "edacs"
+baud = 4800.0
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0506
+site_id = 5
+control_lcn = 7
+
+[[signals.modulation.messages]]
+kind = "adjacent_site"
+site_id = 0x3456
+control_lcn = 8
+status = 3
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 12
+talkgroup = 150
+caller_lid = 250
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 13
+talkgroup = 151
+caller_lid = 251
+encrypted = true
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 14
+target_lid = 152
+caller_lid = 252
+service = "analog"
+emergency = true
+
+[[signals.modulation.messages]]
+kind = "data_grant"
+lcn = 15
+address = 153
+caller_lid = 253
+
+[[signals.modulation.messages]]
+kind = "emergency"
+lcn = 1
+address = 154
+status = 4
+
+[[signals.modulation.messages]]
+kind = "patch"
+lcn = 2
+talkgroup = 155
+patch = 3
+
+[[signals.modulation.messages]]
+kind = "status_update"
+lid = 156
+status = 6
+
+[[signals.modulation.messages]]
+kind = "affiliation"
+lid = 157
+talkgroup = 305
+
+[[signals.modulation.messages]]
+kind = "registration"
+lid = 158
+talkgroup = 306
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals]]
+label = "edacs-4800-invertito"
+offset_hz = 30000.0
+level_dbfs = -38.0
+start_s = 0.8
+
+[signals.modulation]
+type = "edacs"
+baud = 4800.0
+invert = true
+
+[[signals.modulation.messages]]
+kind = "system_id"
+system_id = 0x0607
+site_id = 6
+control_lcn = 9
+
+[[signals.modulation.messages]]
+kind = "group_voice_grant"
+lcn = 3
+talkgroup = 160
+caller_lid = 260
+
+[[signals.modulation.messages]]
+kind = "idle"
+
+[[signals.modulation.messages]]
+kind = "pro_voice_grant"
+lcn = 4
+talkgroup = 161
+caller_lid = 261
+
+[[signals.modulation.messages]]
+kind = "individual_call"
+lcn = 5
+target_lid = 162
+caller_lid = 262
+service = "provoice"
+encrypted = true
+
+[[signals.modulation.messages]]
+kind = "emergency"
+lcn = 6
+address = 163
+status = 5
+
+[[signals.modulation.messages]]
+kind = "patch"
+lcn = 7
+talkgroup = 164
+patch = 4
+
+[[signals.modulation.messages]]
+kind = "status_update"
+lid = 165
+status = 7
+
+[[signals.modulation.messages]]
+kind = "affiliation"
+lid = 166
+talkgroup = 307
+
+[[signals.modulation.messages]]
+kind = "registration"
+lid = 167
+talkgroup = 308
+
+[[signals.modulation.messages]]
+kind = "idle"

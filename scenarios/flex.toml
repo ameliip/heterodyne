@@ -1,0 +1,133 @@
+# Quattro trasmissioni FLEX, una per modo, con messaggi di ogni tipo: banco di prova del
+# decoder di M4. Il bit 1 va sulla frequenza alta; a quattro livelli 10 = +4800 Hz.
+name = "flex"
+description = "FLEX a 1600/2, 3200/2, 3200/4 e 6400/4: alfanumerici, numerici, toni, capcode lunghi"
+sample_rate = 250000.0
+center_freq = 169600000.0
+duration_s = 4.5
+seed = 11
+# Potenza totale sull'intera banda: in 20 kHz equivale a circa -61 dBFS.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "flex-1600"
+offset_hz = 50000.0
+level_dbfs = -35.0
+start_s = 0.3
+
+[signals.modulation]
+type = "flex"
+bps = 1600
+cycle = 3
+frame = 10
+
+[[signals.modulation.messages]]
+capcode = 1234567
+alpha = "Prova Heterodyne: FLEX 1600"
+
+[[signals.modulation.messages]]
+capcode = 200
+numeric = "0612-345 678"
+
+[[signals.modulation.messages]]
+capcode = 77
+
+[[signals.modulation.messages]]
+capcode = 4242
+short = "911"
+
+[[signals.modulation.messages]]
+capcode = 123456789
+alpha = "Capcode lungo"
+
+[[signals]]
+label = "flex-3200-4"
+offset_hz = -50000.0
+level_dbfs = -38.0
+start_s = 0.2
+
+[signals.modulation]
+type = "flex"
+bps = 3200
+levels = 4
+cycle = 7
+frame = 127
+
+[[signals.modulation.messages]]
+capcode = 1000001
+phase = "A"
+alpha = "Fase A a quattro livelli"
+
+[[signals.modulation.messages]]
+capcode = 1000002
+phase = "C"
+alpha = "Fase C a quattro livelli"
+
+[[signals.modulation.messages]]
+capcode = 1000003
+phase = "C"
+numeric = "[112] 3456"
+
+[[signals]]
+label = "flex-6400"
+offset_hz = 100000.0
+level_dbfs = -45.0
+start_s = 0.6
+# Trasmettitore imperfetto: deviazione bassa e clock dei simboli lento.
+
+[signals.modulation]
+type = "flex"
+bps = 6400
+cycle = 0
+frame = 0
+deviation_hz = 4300.0
+clock_ppm = -200.0
+
+[[signals.modulation.messages]]
+capcode = 501
+phase = "A"
+alpha = "Uno"
+
+[[signals.modulation.messages]]
+capcode = 502
+phase = "B"
+alpha = "Due"
+
+[[signals.modulation.messages]]
+capcode = 503
+phase = "C"
+alpha = "Tre"
+
+[[signals.modulation.messages]]
+capcode = 2500000000
+phase = "D"
+numeric = "4444 5555"
+
+[[signals]]
+label = "flex-3200-2"
+offset_hz = -100000.0
+level_dbfs = -40.0
+start_s = 0.4
+
+[signals.modulation]
+type = "flex"
+bps = 3200
+levels = 2
+cycle = 14
+frame = 127
+
+# Testo lungo: riempie la fase A della prima trama, il messaggio dopo passa alla seconda.
+[[signals.modulation.messages]]
+capcode = 1933312
+phase = "A"
+alpha = "Messaggio lungo a 3200 bit/s su due livelli, che occupa quasi tutta la fase A della trama: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz {}[]<>~| 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghij! ABCDEFGHIJKLMNOPQRSTUVWXY"
+
+[[signals.modulation.messages]]
+capcode = 1
+phase = "A"
+alpha = "Seconda trama"
+
+[[signals.modulation.messages]]
+capcode = 9999
+phase = "C"
+alpha = "Fase C"

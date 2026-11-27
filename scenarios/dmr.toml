@@ -1,0 +1,59 @@
+# DMR a 430 MHz: un ripetitore con i due slot continui, un terminale verso un ripetitore e
+# uno in modo diretto, banco di prova del modem 4FSK, dei sincronismi e del livello 2 (blocchi
+# 33 e 34). Sincronismo, slot type, CACH con lo Short LC, LC di header, terminatore e
+# incorporato, EMB e CSBK sono veri; la voce è casuale. Il centro (430,5 MHz) resta vuoto.
+name = "dmr"
+description = "DMR: ripetitore su due slot, terminale e modo diretto, con voce e dati"
+sample_rate = 300000.0
+center_freq = 430500000.0
+duration_s = 1.6
+seed = 33
+# Potenza totale sull'intera banda (300 kS/s, come la registrazione prevista per i ponti
+# of a reference cell): in 12.5 kHz equivale a circa -64 dBFS.
+noise_dbfs = -50.0
+
+# Il ripetitore di Salsomaggiore (IR4UAV, 430,3875 MHz): una chiamata sullo slot 1, il
+# canale di controllo sullo slot 2.
+[[signals]]
+label = "dmr-bs"
+offset_hz = -112500.0
+level_dbfs = -35.0
+start_s = 0.1
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=pre,100,22", "vlc=100,22", "voice=100,22", "voice=100,22", "tlc=100,22"]
+slot2 = ["csbk=uuv,2017,3002", "idle", "csbk=con03,100,22", "idle"]
+short_lc = "sys"
+net = 3
+site = 5
+
+# Un terminale verso il ripetitore di Monte Canate (430,625 MHz), con il clock spostato.
+[[signals]]
+label = "dmr-ms"
+offset_hz = 125000.0
+level_dbfs = -38.0
+start_s = 0.25
+
+[signals.modulation]
+type = "dmr"
+station = "ms"
+color_code = 13
+slot1 = ["vlc=2017,3002,p", "vlc=2017,3002,p", "voice=2017,3002,p", "tlc=2017,3002,p"]
+clock_ppm = 40.0
+
+# Modo diretto sullo slot 2, con la deviazione bassa.
+[[signals]]
+label = "dmr-dm"
+offset_hz = 50000.0
+level_dbfs = -35.0
+start_s = 0.4
+
+[signals.modulation]
+type = "dmr"
+station = "dm2"
+color_code = 3
+slot1 = ["vlc=9,4321,e", "voice=9,4321,e", "tlc=9,4321,e"]
+deviation_hz = 1700.0
