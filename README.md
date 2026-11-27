@@ -15,6 +15,8 @@ cargo build --release -p heterodyne-cli   # headless CLI
 cargo build --release -p heterodyne-app   # desktop GUI (heavy)
 ```
 
+CLI reference: [docs/cli.md](docs/cli.md).
+
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
