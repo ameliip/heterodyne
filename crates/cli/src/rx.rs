@@ -8,9 +8,11 @@ use heterodyne_core::Cf32;
 use heterodyne_core::sigmf::Reader;
 use heterodyne_core::wav::WavWriter;
 use heterodyne_dsp::channelizer::Channelizer;
-use heterodyne_dsp::measure::tone_fit;
+use heterodyne_dsp::measure::tone_fit_at;
 use heterodyne_dsp::{AUDIO_RATE, Mode, NoiseBlankerConfig, Vfo, VfoConfig, VoiceConfig};
-use heterodyne_sim::{Modulation, Truth, truth_path};
+use heterodyne_sim::{Modulation, SignalTruth, Truth, truth_path};
+
+use crate::nr::{AlignedNr, NrArgs};
 
 const BLOCK: usize = 65_536;
 
@@ -20,7 +22,7 @@ pub fn parse_freq(text: &str) -> Result<f64> {
 }
 
 /// Parses `FREQUENCY:MODE[:WIDTH]` into an absolute frequency and a VFO configuration.
-fn parse_vfo(spec: &str, deviation_hz: f64) -> Result<(f64, Mode, Option<f64>)> {
+pub(crate) fn parse_vfo(spec: &str, deviation_hz: f64) -> Result<(f64, Mode, Option<f64>)> {
     let parts: Vec<&str> = spec.split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         bail!("invalid VFO: {spec}. Format: FREQUENCY:MODE[:WIDTH]");
@@ -63,6 +65,8 @@ pub struct VoiceArgs {
     pub nb_width: f64,
     /// Everything off.
     pub off: bool,
+    /// Noise reduction on the 48 kHz audio, independent of `off` (never in wfm).
+    pub nr: NrArgs,
 }
 
 impl VoiceArgs {
@@ -92,7 +96,7 @@ impl VoiceArgs {
 }
 
 /// Checks that the channel lies inside the recorded band.
-fn check_in_band(offset_hz: f64, bw_hz: f64, sample_rate: f64) -> Result<()> {
+pub(crate) fn check_in_band(offset_hz: f64, bw_hz: f64, sample_rate: f64) -> Result<()> {
     if offset_hz.abs() + bw_hz / 2.0 >= sample_rate / 2.0 {
         bail!(
             "the channel at {:+.0} Hz from center (width {:.0} Hz) falls outside the \
@@ -106,7 +110,7 @@ fn check_in_band(offset_hz: f64, bw_hz: f64, sample_rate: f64) -> Result<()> {
 }
 
 /// Passes the whole recording through the VFOs, delivering the audio block by block.
-fn run(
+pub(crate) fn run(
     reader: &mut Reader,
     vfos: &mut [Vfo],
     mut sink: impl FnMut(usize, &Vfo, &[f32]) -> Result<()>,
@@ -135,6 +139,7 @@ pub fn demod(
     stereo: bool,
     voice: &VoiceArgs,
 ) -> Result<()> {
+    let nr = &voice.nr;
     if !(voice.nb_width.is_finite() && voice.nb_width > 0.0) {
         bail!("--nb-width must be > 0");
     }
@@ -152,6 +157,8 @@ pub fn demod(
     let mut names = Vec::new();
     // For stereo channels: processed blocks and blocks with the pilot present.
     let mut stereo_stats = Vec::new();
+    // Noise reduction of each channel (never in wfm).
+    let mut reducers = Vec::new();
     for spec in specs {
         let (freq, mode, bw) = parse_vfo(spec, deviation_hz)?;
         let mut cfg = VfoConfig::new(freq - center, mode);
@@ -173,14 +180,25 @@ pub fn demod(
         if stereo {
             vfo.enable_stereo();
         }
+        let limiter = vfo.voice().limiter;
         vfos.push(vfo);
         stereo_stats.push(stereo.then_some((0u64, 0u64)));
+        reducers.push(
+            nr.config()
+                .filter(|_| mode != Mode::Wfm)
+                .map(|c| AlignedNr::new(c, limiter)),
+        );
     }
 
     let started = Instant::now();
     let mut frames = Vec::new();
     run(&mut reader, &mut vfos, |i, vfo, audio| {
         let Some((blocks, locked)) = &mut stereo_stats[i] else {
+            if let Some(nr) = &mut reducers[i] {
+                frames.clear();
+                nr.process(audio, &mut frames);
+                return Ok(writers[i].write(&frames)?);
+            }
             return Ok(writers[i].write(audio)?);
         };
         *blocks += 1;
@@ -195,9 +213,18 @@ pub fn demod(
     let elapsed = started.elapsed().as_secs_f64();
     let duration = reader.total_samples() as f64 / fs;
 
-    for ((((file, freq, mode, bw), writer), vfo), stereo) in
-        names.iter().zip(writers).zip(&vfos).zip(&stereo_stats)
+    for (((((file, freq, mode, bw), mut writer), vfo), stereo), reducer) in names
+        .iter()
+        .zip(writers)
+        .zip(&vfos)
+        .zip(&stereo_stats)
+        .zip(&mut reducers)
     {
+        if let Some(nr) = reducer {
+            frames.clear();
+            nr.finish(&mut frames);
+            writer.write(&frames)?;
+        }
         let clipped = writer.clipped_samples();
         writer.finish()?;
         println!(
@@ -221,6 +248,15 @@ pub fn demod(
                 100.0 * vfo.blanked_fraction()
             );
         }
+        match reducer {
+            Some(nr) => println!(
+                "  noise reduction: {}, mean level change {:+.1} dB",
+                nr.config().describe(),
+                nr.attenuation_db()
+            ),
+            None if nr.config().is_some() => println!("  noise reduction: off in wfm"),
+            None => {}
+        }
         if clipped > 0 {
             println!("  WARNING {clipped} audio samples clipped");
         }
@@ -235,7 +271,7 @@ pub fn demod(
     Ok(())
 }
 
-fn recording_stem(path: &Path) -> String {
+pub(crate) fn recording_stem(path: &Path) -> String {
     let (meta, _) = heterodyne_core::sigmf::recording_paths(path);
     meta.file_stem()
         .and_then(|s| s.to_str())
@@ -280,9 +316,85 @@ pub fn check(path: &Path, min_sinad: f64, wav_dir: Option<&Path>, max_ber: f64) 
     }
 
     // One VFO for each declared signal, all active together on the same stream.
-    let mut vfos = Vec::new();
-    let mut tones = Vec::new();
-    for (sig, t) in &analog {
+    let channels = analog_channels(&analog, fs)?;
+    let mut vfos: Vec<Vfo> = channels.iter().map(|c| Vfo::new(fs, c.config)).collect();
+    let tones: Vec<Vec<f64>> = channels.iter().map(|c| c.tones.clone()).collect();
+    let keying: Vec<_> = channels.iter().map(|c| c.keying).collect();
+
+    let mut audio = vec![Vec::new(); vfos.len()];
+    run(&mut reader, &mut vfos, |i, _, a| {
+        audio[i].extend_from_slice(a);
+        Ok(())
+    })?;
+
+    if let Some(dir) = wav_dir {
+        std::fs::create_dir_all(dir)?;
+        for ((_, t), a) in analog.iter().zip(&audio) {
+            let mut w =
+                WavWriter::create(&dir.join(format!("{}.wav", t.label)), AUDIO_RATE as u32)?;
+            w.write(a)?;
+            w.finish()?;
+        }
+    }
+
+    println!(
+        "{:<22} {:<7} {:>9} {:>9}  result",
+        "signal", "mode", "SNR in", "SINAD"
+    );
+    let mut failed = 0;
+    for ((((_, t), a), tones), keying) in analog.iter().zip(&audio).zip(&tones).zip(&keying) {
+        // Window in which the signal is present, minus the filter and AGC transients; for
+        // keyed tones only while they are on.
+        let window = measure_window(t, *keying, fs, 0.5, 0.0, a.len());
+        if window.on.len() <= AUDIO_RATE as usize / 10 {
+            println!(
+                "{:<22} {:<7} signal too short for the measurement",
+                t.label, t.modulation
+            );
+            failed += 1;
+            continue;
+        }
+        let sinad = tone_fit_at(a, &window.on, AUDIO_RATE, tones).sinad_db();
+        let ok = sinad >= min_sinad;
+        failed += usize::from(!ok);
+        println!(
+            "{:<22} {:<7} {:>9} {:>6.1} dB  {}",
+            t.label,
+            t.modulation,
+            t.snr_db.map_or("-".to_string(), |s| format!("{s:.1} dB")),
+            sinad,
+            if ok { "ok" } else { "BELOW THRESHOLD" }
+        );
+    }
+    if failed > 0 {
+        bail!("{failed} signals below the {min_sinad:.0} dB threshold");
+    }
+    if digital_failed > 0 {
+        bail!("{digital_failed} digital signal checks failed");
+    }
+    Ok(())
+}
+
+/// An analog signal of a simulated recording, with the channel that receives it.
+pub(crate) struct AnalogChannel {
+    pub config: VfoConfig,
+    /// Tones of the modulation (the CTCSS included): the rest of the audio is noise.
+    pub tones: Vec<f64>,
+    /// Keying of the tones, `[on, off]` in seconds.
+    pub keying: Option<[f64; 2]>,
+}
+
+/// Channels for the analog signals of a simulated recording (the digital ones excluded).
+pub(crate) fn analog_channels(
+    analog: &[(&heterodyne_sim::Signal, &SignalTruth)],
+    fs: f64,
+) -> Result<Vec<AnalogChannel>> {
+    let mut channels = Vec::new();
+    for (sig, t) in analog {
+        let keying = match &sig.modulation {
+            Modulation::Am { keying_s, .. } | Modulation::Nfm { keying_s, .. } => *keying_s,
+            _ => None,
+        };
         let (mode, bw, expect) = match &sig.modulation {
             Modulation::Nfm {
                 deviation_hz,
@@ -320,66 +432,60 @@ pub fn check(path: &Path, min_sinad: f64, wav_dir: Option<&Path>, max_ber: f64) 
         let mut cfg = VfoConfig::new(sig.offset_hz, mode);
         cfg.bandwidth_hz = Some(bw);
         check_in_band(cfg.offset_hz, bw, fs)?;
-        vfos.push(Vfo::new(fs, cfg));
-        tones.push(expect);
+        channels.push(AnalogChannel {
+            config: cfg,
+            tones: expect,
+            keying,
+        });
     }
+    Ok(channels)
+}
 
-    let mut audio = vec![Vec::new(); vfos.len()];
-    run(&mut reader, &mut vfos, |i, _, a| {
-        audio[i].extend_from_slice(a);
-        Ok(())
-    })?;
+/// Audio samples to measure a signal on.
+pub(crate) struct Window {
+    /// Samples with the tones on (all of them for steady tones).
+    pub on: Vec<usize>,
+    /// Samples in the pauses of keyed tones (empty for steady tones).
+    pub pauses: Vec<usize>,
+}
 
-    if let Some(dir) = wav_dir {
-        std::fs::create_dir_all(dir)?;
-        for ((_, t), a) in analog.iter().zip(&audio) {
-            let mut w =
-                WavWriter::create(&dir.join(format!("{}.wav", t.label)), AUDIO_RATE as u32)?;
-            w.write(a)?;
-            w.finish()?;
+/// Margin kept from the edges of keyed tones: ramps, filters and AGC.
+const KEYING_MARGIN_S: f64 = 0.04;
+
+/// Audio samples where the signal is present, minus `settle_s` at the start and a tenth of a
+/// second at the end (filter, AGC and noise estimate transients). For keyed tones, split into
+/// tones on and pauses; `delay_s` is the delay of the audio chain (the squelch tail).
+pub(crate) fn measure_window(
+    t: &SignalTruth,
+    keying: Option<[f64; 2]>,
+    fs: f64,
+    settle_s: f64,
+    delay_s: f64,
+    len: usize,
+) -> Window {
+    let to_audio = |n: u64| (n as f64 * AUDIO_RATE / fs) as usize;
+    let settle = (settle_s * AUDIO_RATE) as usize;
+    let from = (to_audio(t.sample_start) + settle).min(len);
+    let to = to_audio(t.sample_start + t.sample_count)
+        .saturating_sub((0.1 * AUDIO_RATE) as usize)
+        .min(len);
+    let Some([on, off]) = keying else {
+        return Window {
+            on: (from..to.max(from)).collect(),
+            pauses: Vec::new(),
+        };
+    };
+    let start_s = t.sample_start as f64 / fs + delay_s;
+    let (mut tones, mut pauses) = (Vec::new(), Vec::new());
+    for i in from..to.max(from) {
+        let tau = (i as f64 / AUDIO_RATE - start_s).rem_euclid(on + off);
+        if (KEYING_MARGIN_S..on - KEYING_MARGIN_S).contains(&tau) {
+            tones.push(i);
+        } else if (on + KEYING_MARGIN_S..on + off - KEYING_MARGIN_S).contains(&tau) {
+            pauses.push(i);
         }
     }
-
-    println!(
-        "{:<22} {:<7} {:>9} {:>9}  result",
-        "signal", "mode", "SNR in", "SINAD"
-    );
-    let mut failed = 0;
-    for (((_, t), a), tones) in analog.iter().zip(&audio).zip(&tones) {
-        // Window in which the signal is present, minus the filter and AGC transients.
-        let to_audio = |n: u64| (n as f64 * AUDIO_RATE / fs) as usize;
-        let settle = (0.5 * AUDIO_RATE) as usize;
-        let from = (to_audio(t.sample_start) + settle).min(a.len());
-        let to = to_audio(t.sample_start + t.sample_count)
-            .saturating_sub(settle / 5)
-            .min(a.len());
-        if to <= from + AUDIO_RATE as usize / 10 {
-            println!(
-                "{:<22} {:<7} signal too short for the measurement",
-                t.label, t.modulation
-            );
-            failed += 1;
-            continue;
-        }
-        let sinad = tone_fit(&a[from..to], AUDIO_RATE, tones).sinad_db();
-        let ok = sinad >= min_sinad;
-        failed += usize::from(!ok);
-        println!(
-            "{:<22} {:<7} {:>9} {:>6.1} dB  {}",
-            t.label,
-            t.modulation,
-            t.snr_db.map_or("-".to_string(), |s| format!("{s:.1} dB")),
-            sinad,
-            if ok { "ok" } else { "BELOW THRESHOLD" }
-        );
-    }
-    if failed > 0 {
-        bail!("{failed} signals below the {min_sinad:.0} dB threshold");
-    }
-    if digital_failed > 0 {
-        bail!("{digital_failed} digital signal checks failed");
-    }
-    Ok(())
+    Window { on: tones, pauses }
 }
 
 pub fn bench() -> Result<()> {

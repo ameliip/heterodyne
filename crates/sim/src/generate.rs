@@ -22,6 +22,8 @@ pub const BLOCK_SIZE: usize = 65_536;
 
 /// Duration of the attack and release ramp of burst signals, to avoid splatter.
 const RAMP_S: f64 = 0.002;
+/// Raised-cosine ramps of the keyed tones.
+const KEYING_RAMP_S: f64 = 0.005;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenStats {
@@ -42,6 +44,8 @@ struct SignalState<'a> {
     rad_per_hz: f64,
     tone_phase: Vec<f64>,
     tone_step: Vec<f64>,
+    /// Keying of the tones, `[on, off]` in seconds.
+    keying: Option<[f64; 2]>,
     /// NFM sub-audio tone: phase, step in radians per sample, deviation in Hz.
     ctcss: Option<(f64, f64, f64)>,
     /// AFSK tone phase in radians (APRS only).
@@ -103,6 +107,15 @@ impl<'a> SignalState<'a> {
             rad_per_hz,
             tone_phase: vec![0.0; tones.len()],
             tone_step: tones.iter().map(|f| f * rad_per_hz).collect(),
+            keying: match signal.modulation {
+                Modulation::Am {
+                    keying_s: Some(k), ..
+                }
+                | Modulation::Nfm {
+                    keying_s: Some(k), ..
+                } => Some(k),
+                _ => None,
+            },
             ctcss: match signal.modulation {
                 Modulation::Nfm {
                     deviation_hz,
@@ -264,13 +277,17 @@ impl<'a> SignalState<'a> {
     }
 
     /// Normalized modulating signal in [-1, 1]; advances the tone phases.
-    fn modulating(&mut self) -> f64 {
+    fn modulating(&mut self, n: u64) -> f64 {
         let mut m = 0.0;
         for (ph, step) in self.tone_phase.iter_mut().zip(&self.tone_step) {
             m += ph.sin();
             *ph = (*ph + step) % TAU;
         }
-        m / self.tone_phase.len().max(1) as f64
+        let gate = match self.keying {
+            Some(k) => keying_gate(k, (n - self.start) as f64 / self.sample_rate),
+            None => 1.0,
+        };
+        gate * m / self.tone_phase.len().max(1) as f64
     }
 
     fn add_to(&mut self, block: &mut [Cf32], block_start: u64) {
@@ -309,10 +326,10 @@ impl<'a> SignalState<'a> {
                 match self.signal.modulation {
                     Modulation::Carrier => (1.0, self.signal.offset_hz),
                     Modulation::Am { depth, .. } => {
-                        (1.0 + depth * self.modulating(), self.signal.offset_hz)
+                        (1.0 + depth * self.modulating(n), self.signal.offset_hz)
                     }
                     Modulation::Nfm { deviation_hz, .. } => {
-                        let mut freq = self.signal.offset_hz + deviation_hz * self.modulating();
+                        let mut freq = self.signal.offset_hz + deviation_hz * self.modulating(n);
                         if let Some((phase, step, deviation)) = &mut self.ctcss {
                             freq += *deviation * phase.sin();
                             *phase = (*phase + *step) % TAU;
@@ -544,4 +561,19 @@ where
         total_samples: total,
         peak_amplitude: peak,
     })
+}
+
+/// Gain of keyed tones at `t` seconds from the start of the signal: 1 during the first
+/// `on` seconds of every `on + off`, 0 in the rest, with raised-cosine ramps inside `on`.
+pub(crate) fn keying_gate([on, off]: [f64; 2], t: f64) -> f64 {
+    let tau = t % (on + off);
+    if tau >= on {
+        return 0.0;
+    }
+    let edge = tau.min(on - tau);
+    if edge >= KEYING_RAMP_S {
+        1.0
+    } else {
+        0.5 - 0.5 * (std::f64::consts::PI * edge / KEYING_RAMP_S).cos()
+    }
 }

@@ -98,6 +98,7 @@ fn nfm_has_declared_offset_and_deviation_at_constant_envelope() {
         tones_hz: vec![1000.0],
         ctcss_hz: None,
         ctcss_level: None,
+        keying_s: None,
     };
     let x = render(&scenario(vec![signal(-20_000.0, -6.0, m)], None));
     assert!((mean_power_db(&x) + 6.0).abs() < 0.01, "constant envelope");
@@ -133,6 +134,7 @@ fn am_carrier_and_sidebands_match_theory() {
     let m = Modulation::Am {
         depth: 0.5,
         tones_hz: vec![1000.0],
+        keying_s: None,
     };
     let x = render(&scenario(vec![signal(10_000.0, -10.0, m)], None));
     assert!((tone_power_db(&x, 10_000.0) + 10.0).abs() < 0.01, "carrier");
@@ -181,6 +183,7 @@ fn rejects_signals_outside_the_band() {
         tones_hz: vec![3000.0],
         ctcss_hz: None,
         ctcss_level: None,
+        keying_s: None,
     };
     let sc = scenario(vec![signal(45_000.0, -10.0, m)], None);
     let err = generate(&sc, |_| Ok::<(), ScenarioError>(())).unwrap_err();
@@ -353,6 +356,7 @@ fn nfm_ctcss_adds_a_sub_audio_tone_at_15_percent_of_the_deviation() {
         tones_hz: vec![1000.0],
         ctcss_hz: Some(88.5),
         ctcss_level: None,
+        keying_s: None,
     };
     assert_eq!(m.occupied_bw_hz(), 2.0 * (2500.0 * 1.15 + 1000.0));
     let x = render(&scenario(vec![signal(-20_000.0, -6.0, m)], None));
@@ -371,6 +375,7 @@ fn nfm_ctcss_adds_a_sub_audio_tone_at_15_percent_of_the_deviation() {
             tones_hz: vec![1000.0],
             ctcss_hz: hz,
             ctcss_level: level,
+            keying_s: None,
         };
         let sc = scenario(vec![signal(0.0, -6.0, m)], None);
         assert!(sc.validate().is_err());
@@ -422,4 +427,40 @@ fn impulse_noise_has_the_declared_rate_level_and_width() {
         width_us: 100.0,
     });
     assert!(sc.validate().is_err());
+}
+
+#[test]
+fn keyed_tones_pause_while_the_carrier_stays() {
+    // Tones 300 ms on, 200 ms off: deviation only while on, constant envelope always.
+    let m = Modulation::Nfm {
+        deviation_hz: 2500.0,
+        tones_hz: vec![1000.0],
+        ctcss_hz: None,
+        ctcss_level: None,
+        keying_s: Some([0.3, 0.2]),
+    };
+    let sc = scenario(vec![signal(0.0, -6.0, m)], None);
+    let x = render(&sc);
+    assert!((mean_power_db(&x) + 6.0).abs() < 0.01, "constant envelope");
+    let f = inst_freq(&x);
+    let fs = sc.sample_rate;
+    let peak = |from: f64, to: f64| {
+        f[(from * fs) as usize..(to * fs) as usize]
+            .iter()
+            .fold(0.0f64, |m, v| m.max(v.abs()))
+    };
+    assert!(peak(0.05, 0.25) > 2400.0, "on: {}", peak(0.05, 0.25));
+    assert!(peak(0.31, 0.49) < 1.0, "off: {}", peak(0.31, 0.49));
+    assert!(peak(0.55, 0.75) > 2400.0, "on again");
+
+    let bad = Modulation::Am {
+        depth: 0.5,
+        tones_hz: vec![800.0],
+        keying_s: Some([0.01, 0.2]),
+    };
+    assert!(
+        scenario(vec![signal(0.0, -6.0, bad)], None)
+            .validate()
+            .is_err()
+    );
 }

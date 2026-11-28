@@ -10,6 +10,7 @@ mod edacs;
 mod flex;
 mod fsk;
 mod ism;
+mod nr;
 mod pocsag;
 mod rds;
 mod record;
@@ -117,6 +118,41 @@ enum Command {
         /// By default it is on in nfm, am, usb, lsb and cw, always off in wfm
         #[arg(long, conflicts_with_all = ["hpf", "lpf", "deemph", "nb"])]
         no_voice_filter: bool,
+        /// Noise reduction of the voice: `spectral` (spectral subtraction, minimum
+        /// statistics, Wiener gain), `rnnoise` (neural network) or `off`. Never in wfm
+        /// [default: off]
+        #[arg(long, value_name = "off|spectral|rnnoise")]
+        nr: Option<nr::NrChoice>,
+        /// Largest attenuation of the noise reduction, in dB (3-40)
+        #[arg(long, value_name = "DB", default_value_t = heterodyne_dsp::denoise::NR_LEVEL_DB)]
+        nr_level: f64,
+    },
+    /// Write the same channels without noise reduction, with spectral subtraction and with
+    /// RNNoise (one 48 kHz WAV each, voice filters of the mode on) for an A/B listening test;
+    /// on a simulated recording also measure SINAD and the change of tones and noise
+    NrCompare {
+        /// Path of the SigMF recording
+        path: PathBuf,
+        /// Channel FREQUENCY:MODE[:WIDTH], repeatable. Absent: the analog signals of a
+        /// simulated recording
+        #[arg(long = "vfo", value_name = "FREQ:MODE[:BW]")]
+        vfos: Vec<String>,
+        /// Destination folder for the WAV files
+        #[arg(long, short, default_value = "out")]
+        out: PathBuf,
+        /// Squelch threshold in dBFS (absent = always open)
+        #[arg(long, allow_hyphen_values = true)]
+        squelch: Option<f64>,
+        /// NFM deviation that corresponds to audio full scale, in Hz (with --vfo)
+        #[arg(long, default_value_t = 5000.0)]
+        deviation: f64,
+        /// Largest attenuation of the noise reduction, in dB (3-40)
+        #[arg(long, value_name = "DB", default_value_t = heterodyne_dsp::denoise::NR_LEVEL_DB)]
+        nr_level: f64,
+        /// Seconds skipped at the start of each signal before measuring: the noise estimate
+        /// needs about 1.5 s
+        #[arg(long, value_name = "S", default_value_t = 2.0)]
+        settle: f64,
     },
     /// Check all the signals of a simulated recording: SINAD for analog ones, bit errors
     /// for digital ones
@@ -597,7 +633,10 @@ fn main() -> Result<()> {
             nb,
             nb_width,
             no_voice_filter,
+            nr,
+            nr_level,
         } => {
+            nr::check_level(nr_level)?;
             let voice = rx::VoiceArgs {
                 hpf,
                 lpf,
@@ -605,9 +644,22 @@ fn main() -> Result<()> {
                 nb,
                 nb_width,
                 off: no_voice_filter,
+                nr: nr::NrArgs {
+                    method: nr.and_then(|c| c.0),
+                    level_db: nr_level,
+                },
             };
             rx::demod(&path, &vfos, &out, squelch, deviation, stereo, &voice)
         }
+        Command::NrCompare {
+            path,
+            vfos,
+            out,
+            squelch,
+            deviation,
+            nr_level,
+            settle,
+        } => nr::compare(&path, &vfos, &out, squelch, deviation, nr_level, settle),
         Command::Check {
             path,
             min_sinad,

@@ -102,6 +102,10 @@ pub enum Modulation {
         depth: f64,
         /// Modulating tone frequencies in Hz (equal amplitudes, normalized sum to 1).
         tones_hz: Vec<f64>,
+        /// Tones keyed like syllables: `[on, off]` in seconds, with 5 ms ramps; the carrier
+        /// stays on. Absent = steady tones.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keying_s: Option<[f64; 2]>,
     },
     /// Narrowband FM.
     Nfm {
@@ -115,6 +119,9 @@ pub enum Modulation {
         /// CTCSS deviation as a fraction of `deviation_hz` (absent = 0.15).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ctcss_level: Option<f64>,
+        /// Voice tones keyed like syllables, as in `am`; the CTCSS stays steady.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keying_s: Option<[f64; 2]>,
     },
     /// Two-level phase-continuous FSK with sharp edges. The signal lasts as long as the data.
     Fsk {
@@ -1053,22 +1060,29 @@ impl Scenario {
             }
             match &s.modulation {
                 Modulation::Carrier => {}
-                Modulation::Am { depth, tones_hz } => {
+                Modulation::Am {
+                    depth,
+                    tones_hz,
+                    keying_s,
+                } => {
                     if !(0.0..=1.0).contains(depth) {
                         return bad(format!("{who}: depth must be between 0 and 1"));
                     }
                     check_tones(who, tones_hz)?;
+                    check_keying(who, keying_s)?;
                 }
                 Modulation::Nfm {
                     deviation_hz,
                     tones_hz,
                     ctcss_hz,
                     ctcss_level,
+                    keying_s,
                 } => {
                     if *deviation_hz <= 0.0 {
                         return bad(format!("{who}: deviation_hz must be > 0"));
                     }
                     check_tones(who, tones_hz)?;
+                    check_keying(who, keying_s)?;
                     if ctcss_hz.is_some_and(|f| !(f.is_finite() && f > 0.0 && f < 300.0)) {
                         return bad(format!("{who}: ctcss_hz must be between 0 and 300 Hz"));
                     }
@@ -1412,6 +1426,18 @@ impl Scenario {
         }
         Ok(())
     }
+}
+
+/// Keying of the tones: two durations above the 5 ms ramps.
+fn check_keying(who: &str, keying_s: &Option<[f64; 2]>) -> Result<(), ScenarioError> {
+    if let Some([on, off]) = keying_s
+        && !(on.is_finite() && off.is_finite() && *on >= 0.02 && *off >= 0.02)
+    {
+        return Err(ScenarioError::Invalid(format!(
+            "{who}: keying_s must be [on, off] with both at least 0.02 s"
+        )));
+    }
+    Ok(())
 }
 
 fn check_tones(who: &str, tones: &[f64]) -> Result<(), ScenarioError> {

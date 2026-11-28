@@ -18,6 +18,7 @@ const EDACS_TRUNK: &str = include_str!("../../../scenarios/edacs-trunk.toml");
 const ISM: &str = include_str!("../../../scenarios/ism.toml");
 const DMR: &str = include_str!("../../../scenarios/dmr.toml");
 const VOICE_FILTERS: &str = include_str!("../../../scenarios/voice-filters.toml");
+const VOICE_NR: &str = include_str!("../../../scenarios/voice-nr.toml");
 
 pub const PRESET_NAMES: &[&str] = &[
     "three-nfm",
@@ -36,6 +37,7 @@ pub const PRESET_NAMES: &[&str] = &[
     "ism",
     "dmr",
     "voice-filters",
+    "voice-nr",
 ];
 
 /// Returns the default scenario with that name.
@@ -57,6 +59,7 @@ pub fn preset(name: &str) -> Option<Scenario> {
         "ism" => ISM,
         "dmr" => DMR,
         "voice-filters" => VOICE_FILTERS,
+        "voice-nr" => VOICE_NR,
         _ => return None,
     };
     Some(Scenario::from_toml(text).expect("the embedded presets are valid"))

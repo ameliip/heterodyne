@@ -12,7 +12,7 @@
 - [Typical workflow: sim → decode](#typical-workflow-sim--decode)
 - Commands
   - Recordings: [sim](#sim) · [presets](#presets) · [info](#info) · [record](#record)
-  - Analog: [demod](#demod) · [check](#check)
+  - Analog: [demod](#demod) · [nr-compare](#nr-compare) · [check](#check)
   - Decoders: [rds](#rds) · [fsk](#fsk) · [pocsag](#pocsag) · [adsb](#adsb) · [aprs](#aprs) ·
     [acars](#acars) · [edacs](#edacs) · [flex](#flex) · [ism](#ism) · [dmr](#dmr) ·
     [tetra](#tetra)
@@ -144,6 +144,7 @@ edacs-trunk    EDACS: canale di controllo con grant e quattro portanti di traffi
 ism            Nexus, Prologue, Rubicson e un telecomando EV1527 a 433,92 MHz, in OOK
 dmr            DMR: ripetitore su due slot, terminale e modo diretto, con voce e dati
 voice-filters  NFM con CTCSS 88,5 Hz, AM con rumore impulsivo, NFM debole
+voice-nr       NFM e AM a sillabe (toni a intermittenza) su rumore, per la riduzione del rumore
 ```
 
 ```console
@@ -244,6 +245,8 @@ heterodyne demod [OPTIONS] --vfo <FREQ:MODE[:BW]> <PATH>
 | `--nb <DB\|off>` | dB | off | Noise blanker on the channel IQ: threshold above the mean power |
 | `--nb-width <US>` | µs | 50 | Samples blanked before and after each impulse |
 | `--no-voice-filter` | flag | off | Plain demodulator output: no voice processing at all |
+| `--nr <off\|spectral\|rnnoise>` | method | off | Noise reduction of the voice (never in `wfm`) |
+| `--nr-level <DB>` | dB, 3-40 | 15 | Largest attenuation of the noise reduction |
 
 **Voice processing.** In `nfm`, `am`, `usb`, `lsb` and `cw` the audio goes through a voice chain
 that never touches what the decoders read (multiplex, discriminator, wideband IQ):
@@ -261,6 +264,23 @@ that never touches what the decoders read (multiplex, discriminator, wideband IQ
 
 `wfm` never has voice processing. `--no-voice-filter` gives the plain demodulator output, as
 before the voice chain existed (and can clip).
+
+**Noise reduction** (`--nr`, off by default) works on the 48 kHz audio after the voice chain,
+and also with `--no-voice-filter`:
+
+- `spectral`: spectral subtraction with 32 ms windows at 50% overlap; the noise spectrum comes
+  from minimum statistics (Martin) over about 1.5 s, the gain is a Wiener gain with the
+  decision-directed a-priori SNR, never below `--nr-level` dB of attenuation (against the musical noise);
+- `rnnoise`: the RNNoise neural network (`nnnoiseless`, pure Rust), 10 ms frames, crossfaded
+  with the original at the level, so it never attenuates more than `--nr-level` either.
+
+The noise estimate follows minima: a sound that never pauses (a steady tone, a carrier beat) is
+taken for noise and attenuated too; speech pauses often enough. A sudden rise of the noise is
+followed in about 1.5 s. While the squelch is closed the estimate is kept, not reset. RNNoise is
+trained on speech: it distorts pure tones, so judge it by ear on real voice. The WAV keeps the
+timing of the other channels (the delay of 16 ms or 10 ms is removed), and the soft limiter of
+the voice chain is applied again after it, so the WAV is not clipped. Line
+`noise reduction:` gives the method, the level and the mean level change of the audio.
 
 ```console
 $ heterodyne demod out/three-nfm --vfo 145.425M:nfm --vfo 145.5125M:nfm:12.5k --deviation 2500
@@ -287,8 +307,63 @@ $ heterodyne demod out/voice-filters --vfo 145.025M:am --nb 10
 1 channels, 10.0 s of signal in 0.08 s (122x real time)
 ```
 
+```console
+$ heterodyne demod out/voice-nr --vfo 144.95M:nfm --deviation 2500 --nr spectral
+  144.950000 MHz  nfm  BW  12500 Hz  final level  -50.0 dBFS  out/voice-nr_144950000_nfm.wav
+  voice: high-pass 300 Hz, low-pass 3000 Hz, de-emphasis 750 us, AGC max +6 dB, limiter, squelch tail
+  noise reduction: spectral, max 15 dB, mean level change -0.3 dB
+1 channels, 10.0 s of signal in 0.17 s (60x real time)
+```
+
 The `voice-filters` preset is meant for these filters: `check` reports its AM (impulses) and
-weak NFM below the 20 dB threshold, because it measures the plain demodulator output.
+weak NFM below the 20 dB threshold, because it measures the plain demodulator output. The
+`voice-nr` preset is meant for the noise reduction: its tones pause like syllables.
+
+## nr-compare
+
+Writes the same channels three times, without noise reduction (`off`), with `spectral` and with
+`rnnoise`, for an A/B listening test: one 48 kHz WAV each, named
+`<recording>_<channel>_<method>.wav`, all aligned in time. The voice chain of the mode is on, as
+in `demod`. On a simulated recording, without `--vfo`, it takes the analog signals of the
+scenario and also measures them.
+
+```
+heterodyne nr-compare [OPTIONS] <PATH>
+```
+
+| Option | Type | Default | Meaning |
+|---|---|---|---|
+| `--vfo <FREQ:MODE[:BW]>` | repeatable | analog signals of a `sim` recording | Channel; required on a real recording |
+| `-o, --out <OUT>` | folder | `out` | WAV destination |
+| `--squelch <DBFS>` | dBFS | open | Squelch threshold |
+| `--deviation <HZ>` | Hz | 5000 | NFM deviation mapped to audio full scale (with `--vfo`) |
+| `--nr-level <DB>` | dB, 3-40 | 15 | Largest attenuation of the noise reduction |
+| `--settle <S>` | seconds | 2 | Start of each signal skipped by the measurement |
+
+Columns of a simulated recording: `SINAD` and `tones` while the tones are on; `noise` in the
+pauses of keyed tones (`keying_s` in the scenario), otherwise everything that is not the tones;
+`tones` and `noise` relative to `off`; `level` is the mean level change of the whole audio. On a
+real recording only `level` is shown. Steady tones never pause, so there the noise estimate takes
+them for noise: with `three-nfm` `spectral` lowers tones and noise by the same 15 dB.
+
+```console
+$ heterodyne nr-compare out/voice-nr
+signal                 method        SINAD     tones     noise     level
+nfm-sillabe            off         22.4 dB         -         -         -
+                       spectral    30.9 dB   -0.0 dB  -14.9 dB   -0.3 dB
+                       rnnoise      9.5 dB   -3.2 dB  -14.2 dB   -2.5 dB
+  out/voice-nr_nfm-sillabe_off.wav
+  out/voice-nr_nfm-sillabe_spectral.wav
+  out/voice-nr_nfm-sillabe_rnnoise.wav
+nfm-sillabe-debole     off         20.4 dB         -         -         -
+                       spectral    28.6 dB   -0.1 dB  -14.8 dB   -0.4 dB
+                       rnnoise     21.1 dB   -1.0 dB  -14.4 dB   -1.1 dB
+...
+am-sillabe             off          9.8 dB         -         -         -
+                       spectral    20.6 dB   -0.3 dB  -14.6 dB   -1.3 dB
+                       rnnoise      9.0 dB   -4.4 dB  -13.1 dB   -4.5 dB
+...
+```
 
 No preset contains WFM, so `wfm` and `--stereo` are not shown here.
 
@@ -306,6 +381,9 @@ heterodyne check [OPTIONS] <PATH>
 | `--min-sinad <DB>` | dB | 20 | Minimum SINAD for analog signals |
 | `--max-ber <F>` | fraction | 0.001 | Maximum bit error rate for digital signals |
 | `--wav <DIR>` | folder | — | Also save the demodulated audio (`<label>.wav`) |
+
+Keyed tones (`keying_s = [on, off]` in an `am` or `nfm` signal of the scenario, like the
+`voice-nr` preset) are measured only while they are on, 40 ms from each edge.
 
 ```console
 $ heterodyne check out/three-nfm

@@ -28,8 +28,27 @@ impl ToneFit {
 /// Splits `x` into DC, tones at the given frequencies and residual.
 ///
 /// Phase and amplitude of the tones are free, so delays and gains of the chain do not count.
-#[allow(clippy::needless_range_loop)]
 pub fn tone_fit(x: &[f32], sample_rate: f64, tones_hz: &[f64]) -> ToneFit {
+    fit(|| x.iter().copied().enumerate(), sample_rate, tones_hz)
+}
+
+/// Like [`tone_fit`] on the samples of `x` at the indices `at` only, with the tones keeping
+/// their phase across the gaps: for tones that pause (keyed tones), measured while they are
+/// on. Indices beyond the end of `x` are ignored.
+pub fn tone_fit_at(x: &[f32], at: &[usize], sample_rate: f64, tones_hz: &[f64]) -> ToneFit {
+    fit(
+        || at.iter().filter_map(|&n| x.get(n).map(|v| (n, *v))),
+        sample_rate,
+        tones_hz,
+    )
+}
+
+#[allow(clippy::needless_range_loop)]
+fn fit<I: Iterator<Item = (usize, f32)>>(
+    samples: impl Fn() -> I,
+    sample_rate: f64,
+    tones_hz: &[f64],
+) -> ToneFit {
     let dim = 1 + 2 * tones_hz.len();
     let basis = |n: usize, row: &mut [f64]| {
         row[0] = 1.0;
@@ -44,10 +63,10 @@ pub fn tone_fit(x: &[f32], sample_rate: f64, tones_hz: &[f64]) -> ToneFit {
     let mut ata = vec![vec![0.0f64; dim]; dim];
     let mut atx = vec![0.0f64; dim];
     let mut row = vec![0.0f64; dim];
-    for (n, v) in x.iter().enumerate() {
+    for (n, v) in samples() {
         basis(n, &mut row);
         for i in 0..dim {
-            atx[i] += row[i] * *v as f64;
+            atx[i] += row[i] * v as f64;
             for j in i..dim {
                 ata[i][j] += row[i] * row[j];
             }
@@ -61,17 +80,19 @@ pub fn tone_fit(x: &[f32], sample_rate: f64, tones_hz: &[f64]) -> ToneFit {
     let coef = solve(ata, atx);
 
     let mut residual = 0.0;
-    for (n, v) in x.iter().enumerate() {
+    let mut count = 0usize;
+    for (n, v) in samples() {
         basis(n, &mut row);
         let model: f64 = row.iter().zip(&coef).map(|(b, c)| b * c).sum();
-        residual += (*v as f64 - model).powi(2);
+        residual += (v as f64 - model).powi(2);
+        count += 1;
     }
     ToneFit {
         dc: coef[0],
         tone_power: (0..tones_hz.len())
             .map(|k| (coef[1 + 2 * k].powi(2) + coef[2 + 2 * k].powi(2)) / 2.0)
             .collect(),
-        residual_power: residual / x.len().max(1) as f64,
+        residual_power: residual / count.max(1) as f64,
     }
 }
 
@@ -130,5 +151,35 @@ mod tests {
         assert!((fit.tone_power[1] - 0.02).abs() < 1e-3);
         assert!((fit.residual_power - 1e-4).abs() < 2e-5);
         assert!((fit.sinad_db() - 35.3).abs() < 0.5);
+    }
+
+    #[test]
+    fn fits_keyed_tones_on_their_samples_only() {
+        let fs = 48_000.0;
+        // A tone present only in the first half of every 1000 samples, plus a small offset.
+        let on: Vec<usize> = (0..48_000).filter(|n| n % 1000 < 500).collect();
+        let x: Vec<f32> = (0..48_000)
+            .map(|n| {
+                let t = n as f64 / fs;
+                let tone = if n % 1000 < 500 {
+                    0.5 * (TAU * 1000.0 * t + 0.3).sin()
+                } else {
+                    0.0
+                };
+                (0.01 + tone) as f32
+            })
+            .collect();
+        let fit = tone_fit_at(&x, &on, fs, &[1000.0]);
+        assert!((fit.tone_power[0] - 0.125).abs() < 1e-6);
+        assert!(fit.residual_power < 1e-10);
+        // On all the samples the pauses count as distortion.
+        assert!(tone_fit(&x, fs, &[1000.0]).sinad_db() < 10.0);
+        // The same samples in order give the same result as tone_fit.
+        let all: Vec<usize> = (0..48_000).collect();
+        let (a, b) = (
+            tone_fit(&x, fs, &[1000.0]),
+            tone_fit_at(&x, &all, fs, &[1000.0]),
+        );
+        assert_eq!(a.residual_power, b.residual_power);
     }
 }

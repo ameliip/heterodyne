@@ -1,0 +1,28 @@
+# Voce simulata a sillabe per provare la riduzione del rumore (blocco FA3): i toni si
+# interrompono (300 ms sì, 200 ms no) mentre la portante resta, come le pause del parlato.
+name = "voice-nr"
+description = "NFM e AM a sillabe (toni a intermittenza) su rumore, per la riduzione del rumore"
+sample_rate = 250000.0
+center_freq = 145000000.0
+duration_s = 10.0
+seed = 4
+# Potenza totale sull'intera banda: in 12,5 kHz equivale a circa -63 dBFS.
+noise_dbfs = -50.0
+
+[[signals]]
+label = "nfm-sillabe"
+offset_hz = -50000.0
+level_dbfs = -50.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [700.0, 1600.0], keying_s = [0.3, 0.2] }
+
+[[signals]]
+label = "nfm-sillabe-debole"
+offset_hz = 25000.0
+level_dbfs = -54.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [500.0, 1200.0], keying_s = [0.3, 0.2] }
+
+[[signals]]
+label = "am-sillabe"
+offset_hz = 75000.0
+level_dbfs = -48.0
+modulation = { type = "am", depth = 0.6, tones_hz = [800.0, 1500.0], keying_s = [0.3, 0.2] }

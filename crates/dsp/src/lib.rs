@@ -8,6 +8,7 @@ pub mod agc;
 pub mod channelizer;
 pub mod ddc;
 pub mod demod;
+pub mod denoise;
 pub mod fir;
 pub mod measure;
 pub mod modem;
