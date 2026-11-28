@@ -52,9 +52,27 @@ pub struct Scenario {
     pub noise_dbfs: Option<f64>,
     #[serde(default)]
     pub datatype: DataType,
+    /// Impulsive noise (ignition, electric motors) added to the whole band. Absent = none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impulse_noise: Option<ImpulseNoise>,
     #[serde(default)]
     pub signals: Vec<Signal>,
 }
+
+/// Short wideband impulses at random instants (Poisson arrivals), each with a random phase.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ImpulseNoise {
+    /// Mean number of impulses per second.
+    pub rate_hz: f64,
+    /// Power of each impulse, in dBFS.
+    pub level_dbfs: f64,
+    /// Duration of each impulse, in µs (at least one sample).
+    pub width_us: f64,
+}
+
+/// CTCSS deviation as a fraction of the voice deviation, when not given.
+pub const CTCSS_DEFAULT_LEVEL: f64 = 0.15;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +109,12 @@ pub enum Modulation {
         deviation_hz: f64,
         /// Modulating tone frequencies in Hz (equal amplitudes, normalized sum to 1).
         tones_hz: Vec<f64>,
+        /// Sub-audio CTCSS tone in Hz, added to the voice tones. Absent = none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ctcss_hz: Option<f64>,
+        /// CTCSS deviation as a fraction of `deviation_hz` (absent = 0.15).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ctcss_level: Option<f64>,
     },
     /// Two-level phase-continuous FSK with sharp edges. The signal lasts as long as the data.
     Fsk {
@@ -921,7 +945,15 @@ impl Modulation {
         match self {
             Modulation::Carrier => 0.0,
             Modulation::Am { .. } => 2.0 * fmax,
-            Modulation::Nfm { deviation_hz, .. } => 2.0 * (deviation_hz + fmax),
+            Modulation::Nfm {
+                deviation_hz,
+                ctcss_hz,
+                ctcss_level,
+                ..
+            } => {
+                let ctcss = ctcss_hz.map_or(0.0, |_| ctcss_level.unwrap_or(CTCSS_DEFAULT_LEVEL));
+                2.0 * (deviation_hz * (1.0 + ctcss) + fmax)
+            }
             Modulation::Fsk {
                 deviation_hz, baud, ..
             }
@@ -995,6 +1027,21 @@ impl Scenario {
         if self.name.is_empty() || self.name.contains(['/', '\\', ':']) {
             return bad("name is empty or has characters not allowed in a file name".into());
         }
+        if let Some(imp) = &self.impulse_noise {
+            let ok = imp.rate_hz.is_finite()
+                && imp.rate_hz > 0.0
+                && imp.level_dbfs.is_finite()
+                && imp.width_us.is_finite()
+                && imp.width_us > 0.0
+                && imp.width_us * 1e-6 * imp.rate_hz < 0.5;
+            if !ok {
+                return bad(
+                    "impulse_noise: rate_hz and width_us must be > 0, with the impulses \
+                     covering less than half of the time"
+                        .into(),
+                );
+            }
+        }
         let nyquist = self.sample_rate / 2.0;
         for s in &self.signals {
             let who = &s.label;
@@ -1015,11 +1062,19 @@ impl Scenario {
                 Modulation::Nfm {
                     deviation_hz,
                     tones_hz,
+                    ctcss_hz,
+                    ctcss_level,
                 } => {
                     if *deviation_hz <= 0.0 {
                         return bad(format!("{who}: deviation_hz must be > 0"));
                     }
                     check_tones(who, tones_hz)?;
+                    if ctcss_hz.is_some_and(|f| !(f.is_finite() && f > 0.0 && f < 300.0)) {
+                        return bad(format!("{who}: ctcss_hz must be between 0 and 300 Hz"));
+                    }
+                    if ctcss_level.is_some_and(|l| !(l.is_finite() && (0.0..=1.0).contains(&l))) {
+                        return bad(format!("{who}: ctcss_level must be between 0 and 1"));
+                    }
                 }
                 Modulation::Fsk {
                     deviation_hz,

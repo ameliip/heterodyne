@@ -12,8 +12,8 @@ use crate::dmr::DmrWave;
 use crate::flex::flex_frame_symbols;
 use crate::rng::Rng;
 use crate::scenario::{
-    FskParams, Modulation, Scenario, ScenarioError, Signal, acars_bursts, flex_mode,
-    flex_signal_frames, mode_s_frames, ook_timeline,
+    CTCSS_DEFAULT_LEVEL, FskParams, ImpulseNoise, Modulation, Scenario, ScenarioError, Signal,
+    acars_bursts, flex_mode, flex_signal_frames, mode_s_frames, ook_timeline,
 };
 use crate::tetra::TetraWave;
 
@@ -42,6 +42,8 @@ struct SignalState<'a> {
     rad_per_hz: f64,
     tone_phase: Vec<f64>,
     tone_step: Vec<f64>,
+    /// NFM sub-audio tone: phase, step in radians per sample, deviation in Hz.
+    ctcss: Option<(f64, f64, f64)>,
     /// AFSK tone phase in radians (APRS only).
     afsk_phase: f64,
     /// Bits of a digital signal, modulator parameters and symbols per sample.
@@ -101,6 +103,19 @@ impl<'a> SignalState<'a> {
             rad_per_hz,
             tone_phase: vec![0.0; tones.len()],
             tone_step: tones.iter().map(|f| f * rad_per_hz).collect(),
+            ctcss: match signal.modulation {
+                Modulation::Nfm {
+                    deviation_hz,
+                    ctcss_hz: Some(hz),
+                    ctcss_level,
+                    ..
+                } => Some((
+                    0.0,
+                    hz * rad_per_hz,
+                    deviation_hz * ctcss_level.unwrap_or(CTCSS_DEFAULT_LEVEL),
+                )),
+                _ => None,
+            },
             afsk_phase: 0.0,
             bits: signal.modulation.bits(),
             fsk: signal.modulation.fsk_params(),
@@ -296,10 +311,14 @@ impl<'a> SignalState<'a> {
                     Modulation::Am { depth, .. } => {
                         (1.0 + depth * self.modulating(), self.signal.offset_hz)
                     }
-                    Modulation::Nfm { deviation_hz, .. } => (
-                        1.0,
-                        self.signal.offset_hz + deviation_hz * self.modulating(),
-                    ),
+                    Modulation::Nfm { deviation_hz, .. } => {
+                        let mut freq = self.signal.offset_hz + deviation_hz * self.modulating();
+                        if let Some((phase, step, deviation)) = &mut self.ctcss {
+                            freq += *deviation * phase.sin();
+                            *phase = (*phase + *step) % TAU;
+                        }
+                        (1.0, freq)
+                    }
                     Modulation::Adsb { .. } => (self.pulse_coverage(n), self.signal.offset_hz),
                     Modulation::Aprs { deviation_hz, .. } => {
                         // The audio is a phase-continuous tone that switches from 1200 to 2200 Hz
@@ -351,6 +370,54 @@ impl<'a> SignalState<'a> {
             out.re += (a * cos) as f32;
             out.im += (a * sin) as f32;
             self.phase = (self.phase + freq * self.rad_per_hz) % TAU;
+        }
+    }
+}
+
+/// Impulsive noise: Poisson arrivals, constant amplitude and random phase within each impulse.
+/// It has its own generator, so the Gaussian noise of the scenario does not change.
+struct Impulses {
+    rng: Rng,
+    amplitude: f32,
+    width: u64,
+    /// Mean spacing in samples.
+    mean_gap: f64,
+    /// Start of the next impulse, in samples from the beginning of the file.
+    next: u64,
+    phase: f32,
+}
+
+impl Impulses {
+    fn new(imp: &ImpulseNoise, sample_rate: f64, seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0x1A9_0153_5E00_0000);
+        let mean_gap = sample_rate / imp.rate_hz;
+        let next = (-rng.uniform().ln() * mean_gap) as u64;
+        let phase = (TAU * rng.uniform()) as f32;
+        Impulses {
+            rng,
+            amplitude: db_to_amplitude(imp.level_dbfs) as f32,
+            width: ((imp.width_us * 1e-6 * sample_rate).round() as u64).max(1),
+            mean_gap,
+            next,
+            phase,
+        }
+    }
+
+    fn add_to(&mut self, block: &mut [Cf32], block_start: u64) {
+        let block_end = block_start + block.len() as u64;
+        while self.next < block_end {
+            let impulse = Cf32::from_polar(self.amplitude, self.phase);
+            let from = self.next.max(block_start);
+            let to = (self.next + self.width).min(block_end);
+            for n in from..to {
+                block[(n - block_start) as usize] += impulse;
+            }
+            if self.next + self.width > block_end {
+                // It continues in the next block.
+                return;
+            }
+            self.next += self.width + (-self.rng.uniform().ln() * self.mean_gap) as u64;
+            self.phase = (TAU * self.rng.uniform()) as f32;
         }
     }
 }
@@ -440,6 +507,9 @@ where
     // Complex noise: the total power splits equally between I and Q.
     let noise_sigma = sc.noise_dbfs.map(|db| (db_to_power(db) / 2.0).sqrt());
     let mut rng = Rng::new(sc.seed);
+    let mut impulses = sc
+        .impulse_noise
+        .map(|imp| Impulses::new(&imp, sc.sample_rate, sc.seed));
 
     let mut block = vec![Cf32::default(); BLOCK_SIZE];
     let mut peak = 0f32;
@@ -460,6 +530,9 @@ where
         }
         for st in &mut states {
             st.add_to(block, done);
+        }
+        if let Some(imp) = &mut impulses {
+            imp.add_to(block, done);
         }
         for s in block.iter() {
             peak = peak.max(s.re.abs()).max(s.im.abs());

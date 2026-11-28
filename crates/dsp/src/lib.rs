@@ -16,8 +16,10 @@ pub mod resample;
 pub mod spectrum;
 pub mod stereo;
 pub mod vfo;
+pub mod voice;
 
 pub use vfo::{Mode, Vfo, VfoConfig};
+pub use voice::{NoiseBlankerConfig, VoiceConfig};
 
 /// Sample rate of the audio output by the VFOs.
 pub const AUDIO_RATE: f64 = 48_000.0;

@@ -9,7 +9,7 @@ use heterodyne_core::sigmf::Reader;
 use heterodyne_core::wav::WavWriter;
 use heterodyne_dsp::channelizer::Channelizer;
 use heterodyne_dsp::measure::tone_fit;
-use heterodyne_dsp::{AUDIO_RATE, Mode, Vfo, VfoConfig};
+use heterodyne_dsp::{AUDIO_RATE, Mode, NoiseBlankerConfig, Vfo, VfoConfig, VoiceConfig};
 use heterodyne_sim::{Modulation, Truth, truth_path};
 
 const BLOCK: usize = 65_536;
@@ -33,6 +33,62 @@ fn parse_vfo(spec: &str, deviation_hz: f64) -> Result<(f64, Mode, Option<f64>)> 
     };
     let bw = parts.get(2).map(|b| parse_freq(b)).transpose()?;
     Ok((freq, mode, bw))
+}
+
+/// Value of a voice option: a number or `off`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Setting(pub Option<f64>);
+
+impl std::str::FromStr for Setting {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("off") {
+            return Ok(Setting(None));
+        }
+        match s.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Ok(Setting(Some(v))),
+            _ => Err(format!("expected a positive number or `off`, got `{s}`")),
+        }
+    }
+}
+
+/// Voice options of `demod`: what is not given keeps the default of the mode.
+#[derive(Debug, Clone, Default)]
+pub struct VoiceArgs {
+    pub hpf: Option<Setting>,
+    pub lpf: Option<Setting>,
+    pub deemph: Option<Setting>,
+    pub nb: Option<Setting>,
+    pub nb_width: f64,
+    /// Everything off.
+    pub off: bool,
+}
+
+impl VoiceArgs {
+    /// Voice processing for a channel of this mode and width.
+    pub fn config(&self, mode: Mode, bandwidth_hz: f64) -> VoiceConfig {
+        if self.off || mode == Mode::Wfm {
+            return VoiceConfig::OFF;
+        }
+        let mut voice = VoiceConfig::for_mode(mode, bandwidth_hz);
+        if let Some(Setting(v)) = self.hpf {
+            voice.highpass_hz = v;
+        }
+        if let Some(Setting(v)) = self.lpf {
+            voice.lowpass_hz = v;
+        }
+        if let Some(Setting(v)) = self.deemph {
+            voice.deemphasis_us = v;
+        }
+        if let Some(Setting(v)) = self.nb {
+            voice.noise_blanker = v.map(|threshold_db| NoiseBlankerConfig {
+                threshold_db,
+                width_us: self.nb_width,
+            });
+        }
+        voice
+    }
 }
 
 /// Checks that the channel lies inside the recorded band.
@@ -77,7 +133,11 @@ pub fn demod(
     squelch: Option<f64>,
     deviation_hz: f64,
     stereo: bool,
+    voice: &VoiceArgs,
 ) -> Result<()> {
+    if !(voice.nb_width.is_finite() && voice.nb_width > 0.0) {
+        bail!("--nb-width must be > 0");
+    }
     let mut reader = Reader::open(path)?;
     let fs = reader.sample_rate();
     let center = reader
@@ -109,6 +169,7 @@ pub fn demod(
         writers.push(writer.with_context(|| format!("creating {}", file.display()))?);
         names.push((file, freq, mode, cfg.bandwidth_hz()));
         let mut vfo = Vfo::new(fs, cfg);
+        vfo.set_voice(voice.config(mode, cfg.bandwidth_hz()));
         if stereo {
             vfo.enable_stereo();
         }
@@ -151,6 +212,13 @@ pub fn demod(
             println!(
                 "  stereo: 19 kHz pilot present for {:.0}% of the time",
                 100.0 * *locked as f64 / (*blocks).max(1) as f64
+            );
+        }
+        println!("  voice: {}", vfo.voice().describe());
+        if vfo.voice().noise_blanker.is_some() {
+            println!(
+                "  noise blanker: {:.2}% of the samples blanked",
+                100.0 * vfo.blanked_fraction()
             );
         }
         if clipped > 0 {
@@ -219,12 +287,15 @@ pub fn check(path: &Path, min_sinad: f64, wav_dir: Option<&Path>, max_ber: f64) 
             Modulation::Nfm {
                 deviation_hz,
                 tones_hz,
+                ctcss_hz,
+                ..
             } => (
                 Mode::Nfm {
                     deviation_hz: *deviation_hz,
                 },
                 (1.25 * t.occupied_bw_hz).max(12_500.0),
-                tones_hz.clone(),
+                // The sub-audio tone is part of the signal, not distortion.
+                tones_hz.iter().copied().chain(*ctcss_hz).collect(),
             ),
             Modulation::Am { tones_hz, .. } => (
                 Mode::Am,
@@ -410,5 +481,43 @@ mod tests {
         assert!(parse_vfo("145.5M", 5000.0).is_err());
         assert_eq!(parse_vfo("101.1M:wfm", 5000.0).unwrap().1, Mode::Wfm);
         assert!(parse_vfo("145.5M:dsb", 5000.0).is_err());
+    }
+
+    #[test]
+    fn voice_options_override_the_mode_defaults() {
+        assert_eq!("off".parse::<Setting>().unwrap(), Setting(None));
+        assert_eq!("OFF".parse::<Setting>().unwrap(), Setting(None));
+        assert_eq!("250".parse::<Setting>().unwrap(), Setting(Some(250.0)));
+        assert!("0".parse::<Setting>().is_err());
+        assert!("abc".parse::<Setting>().is_err());
+
+        let nfm = Mode::Nfm {
+            deviation_hz: 2500.0,
+        };
+        let mut args = VoiceArgs {
+            nb_width: 50.0,
+            ..VoiceArgs::default()
+        };
+        assert_eq!(
+            args.config(nfm, 12_500.0),
+            VoiceConfig::for_mode(nfm, 12_500.0)
+        );
+        args.hpf = Some(Setting(Some(250.0)));
+        args.deemph = Some(Setting(None));
+        args.nb = Some(Setting(Some(12.0)));
+        let c = args.config(nfm, 12_500.0);
+        assert_eq!(c.highpass_hz, Some(250.0));
+        assert_eq!(c.lowpass_hz, Some(3000.0));
+        assert_eq!(c.deemphasis_us, None);
+        assert_eq!(
+            c.noise_blanker,
+            Some(NoiseBlankerConfig {
+                threshold_db: 12.0,
+                width_us: 50.0
+            })
+        );
+        assert!(args.config(Mode::Wfm, 200_000.0).is_off());
+        args.off = true;
+        assert!(args.config(nfm, 12_500.0).is_off());
     }
 }

@@ -1,0 +1,33 @@
+# Voce analogica per provare i filtri di ascolto (blocco FA1): CTCSS, impulsi, segnale debole.
+name = "voice-filters"
+description = "NFM con CTCSS 88,5 Hz, AM con rumore impulsivo, NFM debole"
+sample_rate = 250000.0
+center_freq = 145000000.0
+duration_s = 10.0
+seed = 3
+# Potenza totale sull'intera banda: in 12,5 kHz equivale a circa -63 dBFS.
+noise_dbfs = -50.0
+
+# Impulsi larghi su tutta la banda, come quelli di un'accensione o di un motore elettrico.
+[impulse_noise]
+rate_hz = 100.0
+level_dbfs = -15.0
+width_us = 20.0
+
+[[signals]]
+label = "nfm-ctcss"
+offset_hz = -50000.0
+level_dbfs = -30.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [1000.0], ctcss_hz = 88.5 }
+
+[[signals]]
+label = "am-impulsi"
+offset_hz = 25000.0
+level_dbfs = -40.0
+modulation = { type = "am", depth = 0.6, tones_hz = [800.0] }
+
+[[signals]]
+label = "nfm-debole"
+offset_hz = 75000.0
+level_dbfs = -52.0
+modulation = { type = "nfm", deviation_hz = 2500.0, tones_hz = [700.0, 1600.0] }

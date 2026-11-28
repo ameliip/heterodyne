@@ -143,6 +143,7 @@ edacs_4800     EDACS a 4800 baud in banda stretta: messaggi del canale di contro
 edacs-trunk    EDACS: canale di controllo con grant e quattro portanti di traffico NFM
 ism            Nexus, Prologue, Rubicson e un telecomando EV1527 a 433,92 MHz, in OOK
 dmr            DMR: ripetitore su due slot, terminale e modo diretto, con voce e dati
+voice-filters  NFM con CTCSS 88,5 Hz, AM con rumore impulsivo, NFM debole
 ```
 
 ```console
@@ -237,22 +238,57 @@ heterodyne demod [OPTIONS] --vfo <FREQ:MODE[:BW]> <PATH>
 | `--squelch <DBFS>` | dBFS | open | Squelch threshold |
 | `--deviation <HZ>` | Hz | 5000 | NFM deviation mapped to audio full scale |
 | `--stereo` | flag | off | Stereo decoding for `wfm` (two-channel WAV) |
+| `--hpf <HZ\|off>` | Hz | 300 nfm, 100 am | Voice high-pass, Butterworth 8th order |
+| `--lpf <HZ\|off>` | Hz | 3000 nfm; am: half the width, max 4500 | Voice low-pass, Butterworth 6th order |
+| `--deemph <US\|off>` | µs | 750 nfm | De-emphasis, unity gain at 1 kHz |
+| `--nb <DB\|off>` | dB | off | Noise blanker on the channel IQ: threshold above the mean power |
+| `--nb-width <US>` | µs | 50 | Samples blanked before and after each impulse |
+| `--no-voice-filter` | flag | off | Plain demodulator output: no voice processing at all |
+
+**Voice processing.** In `nfm`, `am`, `usb`, `lsb` and `cw` the audio goes through a voice chain
+that never touches what the decoders read (multiplex, discriminator, wideband IQ):
+
+- band-pass (`--hpf`, `--lpf`; off in `usb`, `lsb`, `cw`, where the channel filter is enough).
+  The high-pass removes the CTCSS tones; the highest ones, above 200 Hz, only by 12-25 dB;
+- NFM de-emphasis (`--deemph`);
+- noise blanker (`--nb`, off by default): samples more than the threshold above the mean power
+  (20 ms) are replaced, with `--nb-width` before and after, by the last good sample. It works
+  before the channel filter, where impulses are still short;
+- AGC on the mean power (tone peaks at -3 dBFS, at most +6 dB in `nfm`, +12 dB in `am`) and a
+  soft limiter: the WAV is never clipped;
+- squelch tail: the audio is delayed by 50 ms, so the noise burst heard while the squelch is
+  deciding to close is dropped; opening and closing fade in 5 ms, without clicks.
+
+`wfm` never has voice processing. `--no-voice-filter` gives the plain demodulator output, as
+before the voice chain existed (and can clip).
 
 ```console
 $ heterodyne demod out/three-nfm --vfo 145.425M:nfm --vfo 145.5125M:nfm:12.5k --deviation 2500
   145.425000 MHz  nfm  BW  12500 Hz  final level  -20.0 dBFS  out/three-nfm_145425000_nfm.wav
-  WARNING 24 audio samples clipped
+  voice: high-pass 300 Hz, low-pass 3000 Hz, de-emphasis 750 us, AGC max +6 dB, limiter, squelch tail
   145.512500 MHz  nfm  BW  12500 Hz  final level  -30.0 dBFS  out/three-nfm_145512500_nfm.wav
-  WARNING 34 audio samples clipped
-2 channels, 10.0 s of signal in 0.21 s (49x real time)
+  voice: high-pass 300 Hz, low-pass 3000 Hz, de-emphasis 750 us, AGC max +6 dB, limiter, squelch tail
+2 channels, 10.0 s of signal in 0.26 s (38x real time)
 ```
 
 ```console
-$ heterodyne demod out/mixed-analog --vfo 120.975M:am --squelch -60
+$ heterodyne demod out/mixed-analog --vfo 120.975M:am --squelch -60 --no-voice-filter
   120.975000 MHz  am   BW  10000 Hz  final level  -21.3 dBFS  out/mixed-analog_120975000_am.wav
+  voice: off
   WARNING 1910 audio samples clipped
 1 channels, 5.0 s of signal in 0.03 s (147x real time)
 ```
+
+```console
+$ heterodyne demod out/voice-filters --vfo 145.025M:am --nb 10
+  145.025000 MHz  am   BW  10000 Hz  final level  -39.5 dBFS  out/voice-filters_145025000_am.wav
+  voice: high-pass 100 Hz, low-pass 4500 Hz, noise blanker 10 dB 50 us, AGC max +12 dB, limiter, squelch tail
+  noise blanker: 1.37% of the samples blanked
+1 channels, 10.0 s of signal in 0.08 s (122x real time)
+```
+
+The `voice-filters` preset is meant for these filters: `check` reports its AM (impulses) and
+weak NFM below the 20 dB threshold, because it measures the plain demodulator output.
 
 No preset contains WFM, so `wfm` and `--stereo` are not shown here.
 

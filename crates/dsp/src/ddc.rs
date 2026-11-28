@@ -86,17 +86,29 @@ impl Ddc {
 
     /// Processes a block and queues the channel samples to `out`.
     pub fn process(&mut self, input: &[Cf32], out: &mut Vec<Cf32>) {
+        self.process_with(input, out, |x| x);
+    }
+
+    /// Like [`Ddc::process`], passing every sample through `between` after the decimation
+    /// and before the channel filter, where the band is still wider than the channel and a
+    /// short impulse has not yet been stretched by the selective filter.
+    pub fn process_with(
+        &mut self,
+        input: &[Cf32],
+        out: &mut Vec<Cf32>,
+        mut between: impl FnMut(Cf32) -> Cf32,
+    ) {
         match &mut self.decimator {
             Some(dec) => {
                 for x in input {
                     if let Some(y) = dec.push(*x * self.nco.next()) {
-                        out.push(self.channel.push(y));
+                        out.push(self.channel.push(between(y)));
                     }
                 }
             }
             None => {
                 for x in input {
-                    out.push(self.channel.push(*x * self.nco.next()));
+                    out.push(self.channel.push(between(*x * self.nco.next())));
                 }
             }
         }

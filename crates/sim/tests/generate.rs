@@ -6,8 +6,8 @@ use heterodyne_core::Cf32;
 use heterodyne_core::sigmf::{DataType, Reader};
 use heterodyne_core::units::power_to_db;
 use heterodyne_sim::{
-    Modulation, Scenario, ScenarioError, Signal, Truth, bits_to_hex, generate, hex_to_bits, preset,
-    write_recording,
+    ImpulseNoise, Modulation, Scenario, ScenarioError, Signal, Truth, bits_to_hex, generate,
+    hex_to_bits, preset, write_recording,
 };
 
 const FS: f64 = 100_000.0;
@@ -22,6 +22,7 @@ fn scenario(signals: Vec<Signal>, noise_dbfs: Option<f64>) -> Scenario {
         seed: 42,
         noise_dbfs,
         datatype: DataType::Cf32Le,
+        impulse_noise: None,
         signals,
     }
 }
@@ -95,6 +96,8 @@ fn nfm_has_declared_offset_and_deviation_at_constant_envelope() {
     let m = Modulation::Nfm {
         deviation_hz: 2500.0,
         tones_hz: vec![1000.0],
+        ctcss_hz: None,
+        ctcss_level: None,
     };
     let x = render(&scenario(vec![signal(-20_000.0, -6.0, m)], None));
     assert!((mean_power_db(&x) + 6.0).abs() < 0.01, "constant envelope");
@@ -176,6 +179,8 @@ fn rejects_signals_outside_the_band() {
     let m = Modulation::Nfm {
         deviation_hz: 5000.0,
         tones_hz: vec![3000.0],
+        ctcss_hz: None,
+        ctcss_level: None,
     };
     let sc = scenario(vec![signal(45_000.0, -10.0, m)], None);
     let err = generate(&sc, |_| Ok::<(), ScenarioError>(())).unwrap_err();
@@ -339,4 +344,82 @@ fn pocsag_is_fsk_with_the_standard_polarity_and_validates_its_messages() {
     assert!(bad(pocsag(vec![msg(9, Some("12A"), None)])));
     assert!(bad(pocsag(vec![msg(9, None, Some("è"))])));
     assert!(bad(pocsag(vec![msg(9, Some("1"), Some("a"))])));
+}
+
+#[test]
+fn nfm_ctcss_adds_a_sub_audio_tone_at_15_percent_of_the_deviation() {
+    let m = Modulation::Nfm {
+        deviation_hz: 2500.0,
+        tones_hz: vec![1000.0],
+        ctcss_hz: Some(88.5),
+        ctcss_level: None,
+    };
+    assert_eq!(m.occupied_bw_hz(), 2.0 * (2500.0 * 1.15 + 1000.0));
+    let x = render(&scenario(vec![signal(-20_000.0, -6.0, m)], None));
+    let demod: Vec<Cf32> = inst_freq(&x)
+        .iter()
+        .map(|v| Cf32::new((v + 20_000.0) as f32, 0.0))
+        .collect();
+    let amp = |f: f64| 2.0 * 10f64.powf(tone_power_db(&demod, f) / 20.0);
+    assert!((amp(1000.0) - 2500.0).abs() < 10.0, "voice {}", amp(1000.0));
+    assert!((amp(88.5) - 375.0).abs() < 5.0, "CTCSS {}", amp(88.5));
+
+    // Out-of-range values are refused.
+    for (hz, level) in [(Some(400.0), None), (Some(88.5), Some(1.5))] {
+        let m = Modulation::Nfm {
+            deviation_hz: 2500.0,
+            tones_hz: vec![1000.0],
+            ctcss_hz: hz,
+            ctcss_level: level,
+        };
+        let sc = scenario(vec![signal(0.0, -6.0, m)], None);
+        assert!(sc.validate().is_err());
+    }
+}
+
+#[test]
+fn impulse_noise_has_the_declared_rate_level_and_width() {
+    let mut sc = scenario(vec![], None);
+    sc.duration_s = 4.0;
+    sc.impulse_noise = Some(ImpulseNoise {
+        rate_hz: 50.0,
+        level_dbfs: -10.0,
+        width_us: 100.0,
+    });
+    let x = render(&sc);
+    // Runs of non-zero samples: 100 µs = 10 samples at 100 kS/s each.
+    let mut runs = Vec::new();
+    let mut len = 0;
+    for v in &x {
+        if v.norm() > 0.0 {
+            len += 1;
+        } else if len > 0 {
+            runs.push(len);
+            len = 0;
+        }
+    }
+    let count = runs.len() as f64;
+    assert!((count - 200.0).abs() < 45.0, "{count} impulses in 4 s");
+    // Two impulses can be adjacent; most are exactly one width long.
+    let single = runs.iter().filter(|r| **r == 10).count() as f64;
+    assert!(single / count > 0.95, "{single} of {count}");
+    let level = x.iter().map(|v| v.norm()).fold(0f32, f32::max);
+    assert!((20.0 * level.log10() + 10.0).abs() < 0.01, "level {level}");
+
+    // Same seed, same impulses; the Gaussian noise of the scenario does not change.
+    assert_eq!(x, render(&sc));
+    let mut noisy = sc.clone();
+    noisy.noise_dbfs = Some(-40.0);
+    let mut plain = noisy.clone();
+    plain.impulse_noise = None;
+    let (a, b) = (render(&noisy), render(&plain));
+    let same = a.iter().zip(&b).filter(|(p, q)| p == q).count();
+    assert!(same as f64 > 0.97 * a.len() as f64);
+
+    sc.impulse_noise = Some(ImpulseNoise {
+        rate_hz: 0.0,
+        level_dbfs: -10.0,
+        width_us: 100.0,
+    });
+    assert!(sc.validate().is_err());
 }

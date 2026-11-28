@@ -65,10 +65,11 @@ pub use provoice::{
 pub use scenario::provoice_infos;
 pub use scenario::provoice_signal_frames;
 pub use scenario::{
-    ACARS_OCCUPIED_BW_HZ, FskParams, Modulation, OOK_OCCUPIED_BW_HZ, Scenario, ScenarioError,
-    Signal, acars_bursts, bits_to_hex, dmr_signal_bursts, dmr_signal_calls, dmr_signal_short_lc,
-    dmr_signal_tx, flex_mode, flex_signal_frames, hex_to_bits, mode_s_frames, ook_timeline,
-    tetra_signal_bursts, tetra_signal_tx,
+    ACARS_OCCUPIED_BW_HZ, CTCSS_DEFAULT_LEVEL, FskParams, ImpulseNoise, Modulation,
+    OOK_OCCUPIED_BW_HZ, Scenario, ScenarioError, Signal, acars_bursts, bits_to_hex,
+    dmr_signal_bursts, dmr_signal_calls, dmr_signal_short_lc, dmr_signal_tx, flex_mode,
+    flex_signal_frames, hex_to_bits, mode_s_frames, ook_timeline, tetra_signal_bursts,
+    tetra_signal_tx,
 };
 pub use scenario::{edacs_signal_frames, edacs_signal_messages};
 pub use tetra::{

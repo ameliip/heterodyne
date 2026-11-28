@@ -92,6 +92,31 @@ enum Command {
         /// Decode the stereo of wfm channels: the WAV has two channels
         #[arg(long)]
         stereo: bool,
+        /// Voice high-pass cut-off in Hz (8th-order Butterworth), or `off`
+        /// [default: 300 in nfm, 100 in am, off in the other modes]
+        #[arg(long, value_name = "HZ|off")]
+        hpf: Option<rx::Setting>,
+        /// Voice low-pass cut-off in Hz (6th-order Butterworth), or `off`
+        /// [default: 3000 in nfm, half the channel width up to 4500 in am, off in the other
+        /// modes]
+        #[arg(long, value_name = "HZ|off")]
+        lpf: Option<rx::Setting>,
+        /// De-emphasis time constant in µs (unity gain at 1 kHz), or `off`
+        /// [default: 750 in nfm, off in the other modes]
+        #[arg(long, value_name = "US|off")]
+        deemph: Option<rx::Setting>,
+        /// Noise blanker on the channel IQ: threshold in dB above the mean power, or `off`
+        /// [default: off]
+        #[arg(long, value_name = "DB|off")]
+        nb: Option<rx::Setting>,
+        /// Samples blanked before and after each impulse, in µs
+        #[arg(long, value_name = "US", default_value_t = heterodyne_dsp::voice::NB_WIDTH_US)]
+        nb_width: f64,
+        /// Turn off all the voice processing (band-pass, de-emphasis, noise blanker, AGC at
+        /// -3 dBFS with soft limiter, squelch tail): the audio is the plain demodulator output.
+        /// By default it is on in nfm, am, usb, lsb and cw, always off in wfm
+        #[arg(long, conflicts_with_all = ["hpf", "lpf", "deemph", "nb"])]
+        no_voice_filter: bool,
     },
     /// Check all the signals of a simulated recording: SINAD for analog ones, bit errors
     /// for digital ones
@@ -566,7 +591,23 @@ fn main() -> Result<()> {
             squelch,
             deviation,
             stereo,
-        } => rx::demod(&path, &vfos, &out, squelch, deviation, stereo),
+            hpf,
+            lpf,
+            deemph,
+            nb,
+            nb_width,
+            no_voice_filter,
+        } => {
+            let voice = rx::VoiceArgs {
+                hpf,
+                lpf,
+                deemph,
+                nb,
+                nb_width,
+                off: no_voice_filter,
+            };
+            rx::demod(&path, &vfos, &out, squelch, deviation, stereo, &voice)
+        }
         Command::Check {
             path,
             min_sinad,
@@ -1028,6 +1069,12 @@ fn sim(sc: &Scenario, out: &std::path::Path) -> Result<()> {
             sc.seed
         ),
         None => println!("Noise      absent"),
+    }
+    if let Some(imp) = &sc.impulse_noise {
+        println!(
+            "Impulses   {:.0} per second at {:.1} dBFS, {:.0} us each",
+            imp.rate_hz, imp.level_dbfs, imp.width_us
+        );
     }
     println!("Signals");
     for s in &t.signals {

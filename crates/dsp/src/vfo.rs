@@ -13,6 +13,7 @@ use crate::fir::{Fir, lowpass_auto};
 use crate::nco::Nco;
 use crate::resample::Resampler;
 use crate::stereo::PilotLoop;
+use crate::voice::{NoiseBlanker, VoiceChain, VoiceConfig};
 
 /// Upper limit of the NFM audio band (voice).
 const NFM_AUDIO_HZ: f64 = 3_000.0;
@@ -166,6 +167,10 @@ pub struct Vfo {
     audio: Vec<f32>,
     /// FM discriminator output of the last block, if requested.
     mpx: Option<Vec<f32>>,
+    /// Voice processing of the audio to listen to; off unless set with [`Vfo::set_voice`].
+    voice: VoiceConfig,
+    chain: Option<VoiceChain>,
+    blanker: Option<NoiseBlanker>,
 }
 
 impl Vfo {
@@ -223,7 +228,41 @@ impl Vfo {
             channel: Vec::new(),
             audio: Vec::new(),
             mpx: None,
+            voice: VoiceConfig::OFF,
+            chain: None,
+            blanker: None,
         }
+    }
+
+    /// Sets the voice processing of the audio (band-pass, de-emphasis, noise blanker, AGC,
+    /// limiter, squelch tail). It changes only what [`Vfo::process`] returns: the multiplex
+    /// and the stereo difference stay as they are. In WFM it is always off. Setting the same
+    /// configuration again changes nothing; a different one restarts the voice filters.
+    pub fn set_voice(&mut self, voice: VoiceConfig) {
+        let voice = if self.config.mode == Mode::Wfm {
+            VoiceConfig::OFF
+        } else {
+            voice
+        };
+        if voice == self.voice {
+            return;
+        }
+        let rate = self.ddc.out_rate();
+        self.chain = (!voice.is_off()).then(|| VoiceChain::new(rate, &voice));
+        self.blanker = voice.noise_blanker.map(|nb| NoiseBlanker::new(rate, nb));
+        self.voice = voice;
+    }
+
+    /// Voice processing in use.
+    pub fn voice(&self) -> &VoiceConfig {
+        &self.voice
+    }
+
+    /// Fraction of the channel samples blanked by the noise blanker; zero when it is off.
+    pub fn blanked_fraction(&self) -> f64 {
+        self.blanker
+            .as_ref()
+            .map_or(0.0, NoiseBlanker::blanked_fraction)
     }
 
     /// Asks to keep, at every block, the FM discriminator output before the audio filters:
@@ -335,7 +374,12 @@ impl Vfo {
     /// With the squelch closed the audio is silence, so the time base stays continuous.
     pub fn process(&mut self, input: &[Cf32], out: &mut Vec<f32>) {
         self.channel.clear();
-        self.ddc.process(input, &mut self.channel);
+        match &mut self.blanker {
+            Some(nb) => self
+                .ddc
+                .process_with(input, &mut self.channel, |x| nb.process(x)),
+            None => self.ddc.process(input, &mut self.channel),
+        }
         self.audio.clear();
         if let Some(mpx) = &mut self.mpx {
             mpx.clear();
@@ -377,9 +421,17 @@ impl Vfo {
                 Detector::Am(demod) => demod.process(*x),
                 Detector::Product { bfo, agc } => agc.process((*x * bfo.next()).re),
             };
-            self.audio.push(if open { y } else { 0.0 });
+            self.audio.push(match &mut self.chain {
+                Some(chain) => chain.process(y, open),
+                None if open => y,
+                None => 0.0,
+            });
         }
+        let start = out.len();
         self.resampler.process(&self.audio, out);
+        if let Some(chain) = &self.chain {
+            chain.finish(&mut out[start..]);
+        }
         if let Detector::Fm {
             stereo: Some(stereo),
             ..
@@ -654,6 +706,161 @@ mod tests {
         tuned.process(&x, &mut back);
         let fit = tone_fit(&back[24_000..], AUDIO_RATE, &[700.0]);
         assert!(fit.sinad_db() > 50.0, "SINAD {}", fit.sinad_db());
+    }
+
+    /// NFM station at -20 kHz: a voice tone at `deviation`, plus an 88.5 Hz CTCSS tone at 15%
+    /// of the nominal 2.5 kHz deviation.
+    fn nfm_with_ctcss(voice_dev: f64, n: usize) -> Vec<Cf32> {
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / FS;
+                let phase = TAU * -20_000.0 * t
+                    - voice_dev / 1000.0 * (TAU * 1000.0 * t).cos()
+                    - 375.0 / 88.5 * (TAU * 88.5 * t).cos();
+                Cf32::from_polar(0.1, (phase % TAU) as f32)
+            })
+            .collect()
+    }
+
+    fn nfm_config() -> VfoConfig {
+        VfoConfig::new(
+            -20_000.0,
+            Mode::Nfm {
+                deviation_hz: 2_500.0,
+            },
+        )
+    }
+
+    fn run_voice(cfg: VfoConfig, voice: VoiceConfig, x: &[Cf32]) -> Vec<f32> {
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_voice(voice);
+        let mut out = Vec::new();
+        for chunk in x.chunks(4096) {
+            vfo.process(chunk, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn voice_filters_remove_the_ctcss_and_keep_the_voice() {
+        let x = nfm_with_ctcss(2_500.0, 500_000);
+        let cfg = nfm_config();
+        let ratio_db = |y: &[f32]| {
+            let fit = tone_fit(&y[48_000..], AUDIO_RATE, &[1000.0, 88.5]);
+            10.0 * (fit.tone_power[1] / fit.tone_power[0]).log10()
+        };
+        let plain = run(cfg, &x);
+        let filtered = run_voice(cfg, VoiceConfig::for_mode(cfg.mode, 12_500.0), &x);
+        assert_eq!(plain.len(), filtered.len(), "same time base");
+        let (before, after) = (ratio_db(&plain), ratio_db(&filtered));
+        assert!(before > -20.0, "CTCSS without the filter at {before:.1} dB");
+        assert!(after < before - 25.0, "CTCSS {before:.1} -> {after:.1} dB");
+        // The voice tone at nominal deviation comes out at -3 dBFS.
+        let fit = tone_fit(&filtered[48_000..], AUDIO_RATE, &[1000.0, 88.5]);
+        let amplitude = (2.0 * fit.tone_power[0]).sqrt();
+        assert!((amplitude - 0.708).abs() < 0.03, "voice at {amplitude}");
+        assert!(fit.sinad_db() > 40.0, "SINAD {}", fit.sinad_db());
+    }
+
+    #[test]
+    fn overdeviation_is_not_clipped_with_the_voice_filters() {
+        // Twice the nominal deviation: ±1 at the discriminator, beyond full scale once
+        // de-emphasized at low frequencies.
+        let x = nfm_with_ctcss(5_000.0, 250_000);
+        let cfg = nfm_config();
+        let plain = run(cfg, &x);
+        assert!(plain.iter().any(|v| v.abs() > 0.95), "close to full scale");
+        let y = run_voice(cfg, VoiceConfig::for_mode(cfg.mode, 12_500.0), &x);
+        assert!(y.iter().all(|v| v.abs() < 1.0));
+        let peak = y[24_000..].iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!((peak - 0.708).abs() < 0.05, "peak {peak}");
+    }
+
+    #[test]
+    fn squelch_tail_hides_the_noise_after_the_carrier_drops() {
+        // NFM carrier for 1 s, then only noise: the discriminator outputs loud noise until
+        // the squelch closes.
+        let mut state = 7u64;
+        let mut gauss = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32
+        };
+        let n = 375_000;
+        let carrier = nfm_with_ctcss(2_500.0, 250_000);
+        let x: Vec<Cf32> = (0..n)
+            .map(|i| {
+                let noise = Cf32::new(gauss(), gauss()) * 0.003;
+                carrier.get(i).copied().unwrap_or_default() + noise
+            })
+            .collect();
+        let mut cfg = nfm_config();
+        cfg.squelch_dbfs = Some(-45.0);
+        let energy_after_drop = |y: &[f32], delay_s: f64| {
+            let from = ((1.0 + delay_s) * AUDIO_RATE) as usize;
+            let tail = &y[from..];
+            let p = tail.iter().map(|v| (v * v) as f64).sum::<f64>() / tail.len() as f64;
+            10.0 * p.max(1e-30).log10()
+        };
+        let hard = run(cfg, &x);
+        let mut voice = VoiceConfig::for_mode(cfg.mode, 12_500.0);
+        let soft = run_voice(cfg, voice, &x);
+        assert!(
+            energy_after_drop(&hard, 0.0) > -40.0,
+            "noise burst without the tail"
+        );
+        let db = energy_after_drop(&soft, crate::voice::SQUELCH_TAIL_S);
+        assert!(db < -60.0, "energy after the closing {db:.1} dBFS");
+        // The fades leave no click: no step larger than the tone's own.
+        let (at, step) = soft
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .enumerate()
+            .fold((0, 0f32), |a, (i, d)| if d > a.1 { (i, d) } else { a });
+        assert!(step < 0.15, "largest step {step} at {at}");
+        // The tail alone does the job, without the other filters.
+        voice = VoiceConfig {
+            squelch_tail: true,
+            ..VoiceConfig::OFF
+        };
+        let tail_only = run_voice(cfg, voice, &x);
+        assert!(energy_after_drop(&tail_only, crate::voice::SQUELCH_TAIL_S) < -60.0);
+    }
+
+    #[test]
+    fn voice_settings_leave_wfm_and_the_decoder_taps_alone() {
+        let x = nfm_with_ctcss(2_500.0, 100_000);
+        let mut wfm = Vfo::new(FS, VfoConfig::new(-20_000.0, Mode::Wfm));
+        wfm.set_voice(VoiceConfig::for_mode(Mode::Am, 10_000.0));
+        assert!(wfm.voice().is_off());
+
+        // The discriminator tap is identical with and without the voice filters.
+        let cfg = nfm_config();
+        let (mut a, mut b) = (Vfo::new(FS, cfg), Vfo::new(FS, cfg));
+        let mut voice = VoiceConfig::for_mode(cfg.mode, 12_500.0);
+        voice.noise_blanker = None;
+        b.set_voice(voice);
+        a.enable_mpx();
+        b.enable_mpx();
+        let mut audio = Vec::new();
+        for chunk in x.chunks(4096) {
+            a.process(chunk, &mut audio);
+            b.process(chunk, &mut audio);
+            assert_eq!(a.mpx(), b.mpx());
+        }
+        // Back to off: once the resampler history is flushed the audio is again exactly
+        // the plain one.
+        b.set_voice(VoiceConfig::OFF);
+        assert!(b.voice().is_off());
+        let (mut ya, mut yb) = (Vec::new(), Vec::new());
+        for chunk in x.chunks(4096).take(3) {
+            ya.clear();
+            yb.clear();
+            a.process(chunk, &mut ya);
+            b.process(chunk, &mut yb);
+        }
+        assert_eq!(ya, yb);
     }
 
     #[test]
