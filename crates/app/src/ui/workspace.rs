@@ -33,6 +33,7 @@ use crate::ui::theme::{ACCENT, BACKGROUND, GREEN, GRID, OTHER_VFO, PANEL, TEXT, 
 use crate::ui::trunking::TrunkingView;
 use crate::ui::voice::VoiceView;
 use crate::ui::widgets::button;
+use crate::voice_settings::{NB_THRESHOLD_DEFAULT_DB, clamp_threshold, step_threshold};
 
 /// Maximum number of simultaneous VFOs.
 const MAX_VFOS: usize = 8;
@@ -277,6 +278,11 @@ pub(crate) struct VfoState {
     pub(crate) squelch_dbfs: Option<f64>,
     pub(crate) recording: bool,
     pub(crate) skip_silence: bool,
+    /// Voice band-pass and de-emphasis (NFM and AM).
+    pub(crate) voice_filter: bool,
+    /// Noise blanker on; the threshold is kept while it is off.
+    pub(crate) noise_blanker: bool,
+    pub(crate) nb_threshold_db: f64,
     /// POCSAG decoding on this VFO's channel.
     pub(crate) pocsag: bool,
     /// APRS decoding on this VFO's channel.
@@ -320,6 +326,11 @@ fn parse_lcn_table(text: &str) -> Result<Vec<(u8, f64)>, String> {
 }
 
 impl VfoState {
+    /// Noise blanker threshold for the engine; `None` while the blanker is off.
+    pub(crate) fn nb_threshold(&self) -> Option<f64> {
+        self.noise_blanker.then_some(self.nb_threshold_db)
+    }
+
     pub(crate) fn bandwidth_hz(&self) -> f64 {
         self.kind.bandwidths().0[self.bandwidth_index]
     }
@@ -531,6 +542,8 @@ impl Workspace {
             listen: true,
             record: false,
             skip_silence: state.skip_silence,
+            voice_filter: state.voice_filter,
+            noise_blanker: state.nb_threshold(),
             pocsag: state.pocsag,
             aprs: state.aprs,
             acars: state.acars,
@@ -551,6 +564,9 @@ impl Workspace {
             squelch_dbfs: Some(-50.0),
             recording: false,
             skip_silence: false,
+            voice_filter: true,
+            noise_blanker: false,
+            nb_threshold_db: NB_THRESHOLD_DEFAULT_DB,
             pocsag: false,
             aprs: false,
             acars: false,
@@ -587,6 +603,11 @@ impl Workspace {
             state.offset_hz = radio.vfo_offset_hz;
         }
         state.skip_silence = radio.skip_silence;
+        state.voice_filter = radio.voice_filter.unwrap_or(true);
+        state.noise_blanker = radio.noise_blanker;
+        if let Some(db) = radio.nb_threshold_db {
+            state.nb_threshold_db = clamp_threshold(db);
+        }
         state
     }
 
@@ -956,6 +977,9 @@ impl Workspace {
                 squelch_dbfs: vfo.squelch_dbfs,
                 volume: self.volume,
                 skip_silence: vfo.skip_silence,
+                voice_filter: Some(vfo.voice_filter),
+                noise_blanker: vfo.noise_blanker,
+                nb_threshold_db: Some(vfo.nb_threshold_db),
             },
             edacs: EdacsConfig {
                 lcn_table: self.edacs_table_text.clone(),
@@ -1218,6 +1242,8 @@ impl Workspace {
                 listen: index == self.active,
                 record: vfo.recording,
                 skip_silence: vfo.skip_silence,
+                voice_filter: vfo.voice_filter,
+                noise_blanker: vfo.nb_threshold(),
                 pocsag: vfo.pocsag,
                 aprs: vfo.aprs,
                 acars: vfo.acars,
@@ -1266,6 +1292,30 @@ impl Workspace {
 
     pub(crate) fn toggle_skip_silence(&mut self) {
         self.vfos[self.active].skip_silence = !self.vfos[self.active].skip_silence;
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Turns the voice band-pass and de-emphasis of the active VFO on or off, without
+    /// restarting it: the audio goes on without a hole.
+    pub(crate) fn toggle_voice_filter(&mut self) {
+        self.vfos[self.active].voice_filter = !self.vfos[self.active].voice_filter;
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Turns the noise blanker of the active VFO on or off.
+    pub(crate) fn toggle_noise_blanker(&mut self) {
+        self.vfos[self.active].noise_blanker = !self.vfos[self.active].noise_blanker;
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Moves the noise blanker threshold of the active VFO by `delta` dB; it applies in
+    /// place while the blanker runs.
+    pub(crate) fn step_nb_threshold(&mut self, delta: f64) {
+        let vfo = &mut self.vfos[self.active];
+        vfo.nb_threshold_db = step_threshold(vfo.nb_threshold_db, delta);
         self.schedule_save();
         self.send_vfo();
     }

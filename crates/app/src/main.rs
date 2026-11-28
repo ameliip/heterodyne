@@ -33,6 +33,7 @@ mod scope;
 mod tetra;
 mod tetra_run;
 mod ui;
+mod voice_settings;
 mod waterfall;
 
 use anyhow::{Result, anyhow, bail};

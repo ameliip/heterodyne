@@ -21,6 +21,7 @@ use crate::scope::{ViewRange, format_mhz, ticks};
 use crate::ui::theme::{ACCENT, BACKGROUND, GRID, OTHER_VFO, PANEL, TEXT, TEXT_DIM, TRACE};
 use crate::ui::widgets::{button, freq_spinner, slider};
 use crate::ui::workspace::{ModeKind, SourceKind, Workspace};
+use crate::voice_settings::{NB_THRESHOLD_STEP_DB, blanker_applies, filter_applies};
 use crate::waterfall::Waterfall;
 
 /// Waterfall rows kept in memory.
@@ -268,6 +269,7 @@ fn cards(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
         .child(tuning_card(ws, cx).flex_shrink_0())
         .child(vfo_card(ws, cx).flex_shrink_0())
         .child(gain_card(ws, cx).flex_shrink_0())
+        .child(voice_card(ws, cx).flex_shrink_0())
         .child(recording_card(ws, cx).flex_shrink_0())
         .child(decoders_card(ws, cx).flex_shrink_0())
         .child(bookmarks_card(ws, cx).flex_shrink_0());
@@ -775,6 +777,92 @@ fn gain_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                     false,
                 )
                 .mt(px(8.0)),
+            ),
+    )
+}
+
+/// Card 4b: voice processing of the active VFO, for listening and recording: band-pass and
+/// de-emphasis, noise blanker with its threshold. They change without restarting the VFO.
+fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
+    let vfo = &ws.vfos[ws.active];
+    let mode = vfo.config().mode;
+    let filter_on = filter_applies(mode);
+    let nb_on = blanker_applies(mode);
+    let threshold = format!("{:.0} dB", vfo.nb_threshold_db);
+    let blanked = ws
+        .status
+        .get(&vfo.id)
+        .and_then(|s| s.blanked_pct)
+        .map_or("-".to_string(), |pct| format!("{pct:.2}%"));
+
+    card(
+        "Voice",
+        div()
+            .flex_col()
+            .justify_center()
+            .child(
+                div().flex().justify_start().child(
+                    Switch::new("vfo-voice-filter")
+                        .label("Voice filter")
+                        .checked(vfo.voice_filter && filter_on)
+                        .disabled(!filter_on)
+                        .with_size(Size::Small)
+                        .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                            if view.vfos[view.active].voice_filter != *checked {
+                                view.toggle_voice_filter();
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mt(px(8.0))
+                    .child(
+                        Switch::new("vfo-noise-blanker")
+                            .label("NB")
+                            .checked(vfo.noise_blanker && nb_on)
+                            .disabled(!nb_on)
+                            .with_size(Size::Small)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                if view.vfos[view.active].noise_blanker != *checked {
+                                    view.toggle_noise_blanker();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(button(
+                        "nb-threshold-minus",
+                        "-",
+                        false,
+                        cx.listener(|view, _: &ClickEvent, _, cx| {
+                            view.step_nb_threshold(-NB_THRESHOLD_STEP_DB);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(48.0)).flex().justify_center().child(threshold))
+                    .child(button(
+                        "nb-threshold-plus",
+                        "+",
+                        false,
+                        cx.listener(|view, _: &ClickEvent, _, cx| {
+                            view.step_nb_threshold(NB_THRESHOLD_STEP_DB);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .mt(px(8.0))
+                    .child(div().text_color(rgb(TEXT_DIM)).child("Blanked"))
+                    .child(div().text_color(rgb(TEXT_DIM)).child(blanked)),
             ),
     )
 }

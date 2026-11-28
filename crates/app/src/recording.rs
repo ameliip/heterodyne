@@ -38,12 +38,30 @@ pub fn iq_file_stem(unix_seconds: u64, center_hz: f64) -> String {
     format!("{}_{:.0}Hz_iq", timestamp_utc(unix_seconds), center_hz)
 }
 
+/// Blocks still written once the squelch has closed, the closing one included. Without the
+/// squelch tail the audio stops at the closing: one block. With it the audio is delayed by
+/// 50 ms but muted at the closing with a 5 ms fade, which may cross into the next block: two.
+pub fn hold_blocks(squelch_tail: bool) -> u32 {
+    1 + u32::from(squelch_tail)
+}
+
 /// Decides whether a block of audio goes into the file.
 ///
-/// With "skip silence" enabled, audio is written only while the squelch is open; the block
-/// right after closing is kept, so the end of the transmission is not truncated.
-pub fn should_write(skip_silence: bool, open_now: bool, open_before: bool) -> bool {
-    !skip_silence || open_now || open_before
+/// `closed_blocks` counts the consecutive blocks that ended with the squelch closed, this one
+/// included (0 if it is open now). With "skip silence" enabled, audio is written while the
+/// squelch is open and for [`hold_blocks`] after it closes, so the end of the transmission is
+/// not truncated.
+pub fn should_write(skip_silence: bool, closed_blocks: u32, hold: u32) -> bool {
+    !skip_silence || closed_blocks <= hold
+}
+
+/// `closed_blocks` after a block that ended with the squelch `open` or not.
+pub fn next_closed_blocks(closed_blocks: u32, open: bool) -> u32 {
+    if open {
+        0
+    } else {
+        closed_blocks.saturating_add(1)
+    }
 }
 
 #[cfg(test)]
@@ -66,15 +84,34 @@ mod tests {
         );
     }
 
+    /// Blocks written for a sequence of squelch states, starting from a VFO never opened.
+    fn written(skip: bool, tail: bool, states: &[bool]) -> Vec<bool> {
+        let mut closed = u32::MAX;
+        states
+            .iter()
+            .map(|&open| {
+                closed = next_closed_blocks(closed, open);
+                should_write(skip, closed, hold_blocks(tail))
+            })
+            .collect()
+    }
+
     #[test]
     fn silence_is_skipped_only_on_request() {
+        let states = [false, true, true, false, false, false];
         // Without the option, audio is always written.
-        assert!(should_write(false, false, false));
-        // With the option: transmission running, transmission tail, silence.
-        assert!(should_write(true, true, false));
-        assert!(should_write(true, true, true));
-        assert!(should_write(true, false, true));
-        assert!(!should_write(true, false, false));
+        assert_eq!(written(false, false, &states), [true; 6]);
+        // With the option: silence, transmission, the block of the closing, silence.
+        assert_eq!(
+            written(true, false, &states),
+            [false, true, true, true, false, false]
+        );
+        // With the squelch tail one more block, where the fade-out may end.
+        assert_eq!(
+            written(true, true, &states),
+            [false, true, true, true, true, false]
+        );
+        assert_eq!(next_closed_blocks(u32::MAX, false), u32::MAX);
     }
 
     #[test]

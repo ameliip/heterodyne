@@ -65,6 +65,13 @@ pub struct RadioConfig {
     pub squelch_dbfs: Option<f64>,
     pub volume: f32,
     pub skip_silence: bool,
+    /// Voice band-pass and de-emphasis; missing = on (the default for NFM and AM).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_filter: Option<bool>,
+    pub noise_blanker: bool,
+    /// Noise blanker threshold in dB; missing = default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_threshold_db: Option<f64>,
 }
 
 /// EDACS trunk tracker settings.
@@ -210,6 +217,9 @@ mod tests {
                 squelch_dbfs: Some(-55.0),
                 volume: 0.35,
                 skip_silence: true,
+                voice_filter: Some(false),
+                noise_blanker: true,
+                nb_threshold_db: Some(14.0),
             },
             edacs: EdacsConfig {
                 lcn_table: "1=866.025, 2=866.0375".to_string(),

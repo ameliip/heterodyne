@@ -381,6 +381,12 @@ impl NoiseBlanker {
         }
     }
 
+    /// Changes the threshold in place: the mean power, the delay line and the counters stay,
+    /// so the IQ has no discontinuity.
+    pub fn set_threshold_db(&mut self, threshold_db: f64) {
+        self.threshold = 10f64.powf(threshold_db / 10.0) as f32;
+    }
+
     /// Delay introduced on the IQ, in samples.
     pub fn delay_samples(&self) -> usize {
         self.delay.len()
@@ -574,6 +580,35 @@ impl VoiceChain {
             tail: config.squelch_tail.then(|| SquelchTail::new(sample_rate)),
             limiter: config.limiter,
         }
+    }
+
+    /// Moves from `old` to `new` keeping the parts whose settings do not change: above all the
+    /// squelch tail, whose 50 ms of delayed audio would otherwise be lost or replaced by
+    /// silence. A filter switched on starts from rest (a short transient), one switched off
+    /// simply stops.
+    pub fn reconfigure(&mut self, sample_rate: f64, old: &VoiceConfig, new: &VoiceConfig) {
+        if old.deemphasis_us != new.deemphasis_us {
+            self.deemphasis = new
+                .deemphasis_us
+                .map(|us| VoiceDeemphasis::new(sample_rate, us * 1e-6));
+        }
+        if old.highpass_hz != new.highpass_hz {
+            self.highpass = new
+                .highpass_hz
+                .map(|hz| BiquadCascade::butterworth_highpass(HIGHPASS_ORDER, sample_rate, hz));
+        }
+        if old.lowpass_hz != new.lowpass_hz {
+            self.lowpass = new
+                .lowpass_hz
+                .map(|hz| BiquadCascade::butterworth_lowpass(LOWPASS_ORDER, sample_rate, hz));
+        }
+        if old.agc_max_gain_db != new.agc_max_gain_db {
+            self.agc = new.agc_max_gain_db.map(|db| VoiceAgc::new(sample_rate, db));
+        }
+        if old.squelch_tail != new.squelch_tail {
+            self.tail = new.squelch_tail.then(|| SquelchTail::new(sample_rate));
+        }
+        self.limiter = new.limiter;
     }
 
     /// One demodulated sample and the squelch state; returns the sample to resample.

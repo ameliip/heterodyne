@@ -237,7 +237,9 @@ impl Vfo {
     /// Sets the voice processing of the audio (band-pass, de-emphasis, noise blanker, AGC,
     /// limiter, squelch tail). It changes only what [`Vfo::process`] returns: the multiplex
     /// and the stereo difference stay as they are. In WFM it is always off. Setting the same
-    /// configuration again changes nothing; a different one restarts the voice filters.
+    /// configuration again changes nothing. A different one keeps what does not change: the
+    /// squelch tail (the audio has no hole), the AGC and the noise blanker, whose threshold
+    /// changes in place; only the filters switched on start from rest.
     pub fn set_voice(&mut self, voice: VoiceConfig) {
         let voice = if self.config.mode == Mode::Wfm {
             VoiceConfig::OFF
@@ -248,8 +250,23 @@ impl Vfo {
             return;
         }
         let rate = self.ddc.out_rate();
-        self.chain = (!voice.is_off()).then(|| VoiceChain::new(rate, &voice));
-        self.blanker = voice.noise_blanker.map(|nb| NoiseBlanker::new(rate, nb));
+        self.chain = match self.chain.take() {
+            _ if voice.is_off() => None,
+            Some(mut chain) => {
+                chain.reconfigure(rate, &self.voice, &voice);
+                Some(chain)
+            }
+            None => Some(VoiceChain::new(rate, &voice)),
+        };
+        let old_width = self.voice.noise_blanker.map(|nb| nb.width_us);
+        self.blanker = match (self.blanker.take(), voice.noise_blanker) {
+            (_, None) => None,
+            (Some(mut blanker), Some(nb)) if old_width == Some(nb.width_us) => {
+                blanker.set_threshold_db(nb.threshold_db);
+                Some(blanker)
+            }
+            (_, Some(nb)) => Some(NoiseBlanker::new(rate, nb)),
+        };
         self.voice = voice;
     }
 
@@ -877,5 +894,136 @@ mod tests {
         assert!(!vfo.reconfigure(wider));
         assert!(!vfo.reconfigure(VfoConfig::new(0.0, Mode::Am)));
         assert_eq!(*vfo.config(), base);
+    }
+
+    /// 25 ms of wideband samples: the block the app engine processes at a time.
+    const BLOCK: usize = (FS / 40.0) as usize;
+
+    /// Longest run of consecutive samples quieter than `floor`.
+    fn longest_quiet_run(y: &[f32], floor: f32) -> usize {
+        let (mut best, mut run) = (0, 0);
+        for v in y {
+            run = if v.abs() < floor { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        best
+    }
+
+    #[test]
+    fn changing_the_voice_settings_leaves_no_hole_in_the_audio() {
+        let x = nfm_with_ctcss(2_500.0, 500_000);
+        let cfg = nfm_config();
+        let on = VoiceConfig::for_mode(cfg.mode, 12_500.0);
+        let filter_off = VoiceConfig {
+            highpass_hz: None,
+            lowpass_hz: None,
+            deemphasis_us: None,
+            ..on
+        };
+        let nb = |threshold_db| VoiceConfig {
+            noise_blanker: Some(crate::voice::NoiseBlankerConfig {
+                threshold_db,
+                ..Default::default()
+            }),
+            ..on
+        };
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_voice(on);
+        let mut out = Vec::new();
+        for (index, chunk) in x.chunks(BLOCK).enumerate() {
+            match index {
+                20 => vfo.set_voice(filter_off),
+                30 => vfo.set_voice(on),
+                40 => vfo.set_voice(nb(10.0)),
+                50 => vfo.set_voice(nb(15.0)),
+                60 => vfo.set_voice(on),
+                _ => {}
+            }
+            vfo.process(chunk, &mut out);
+        }
+        assert_eq!(*vfo.voice(), on);
+        // Restarting the squelch tail would put 50 ms of silence (2400 samples) in the audio.
+        let run = longest_quiet_run(&out[9_600..], 1e-3);
+        assert!(run < 8, "{run} quiet samples in a row");
+    }
+
+    #[test]
+    fn the_noise_blanker_threshold_changes_in_place() {
+        let cfg = nfm_config();
+        let mut x = nfm_with_ctcss(2_500.0, 100_000);
+        for i in (1_000..x.len()).step_by(2_500) {
+            x[i] *= 30.0;
+        }
+        let with_nb = |threshold_db, width_us| VoiceConfig {
+            noise_blanker: Some(crate::voice::NoiseBlankerConfig {
+                threshold_db,
+                width_us,
+            }),
+            ..VoiceConfig::for_mode(cfg.mode, 12_500.0)
+        };
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_voice(with_nb(10.0, 50.0));
+        let mut out = Vec::new();
+        for chunk in x.chunks(BLOCK) {
+            vfo.process(chunk, &mut out);
+        }
+        let blanked = vfo.blanked_fraction();
+        assert!(blanked > 0.0);
+        // Same blanker: its counters are still there.
+        vfo.set_voice(with_nb(14.0, 50.0));
+        assert_eq!(vfo.blanked_fraction(), blanked);
+        // Another window needs another delay line: a new blanker.
+        vfo.set_voice(with_nb(14.0, 80.0));
+        assert_eq!(vfo.blanked_fraction(), 0.0);
+        vfo.set_voice(VoiceConfig::for_mode(cfg.mode, 12_500.0));
+        assert_eq!(vfo.blanked_fraction(), 0.0);
+    }
+
+    #[test]
+    fn audio_ends_within_one_block_after_the_squelch_closes() {
+        // What "skip silence" relies on: the squelch tail delays the opening, not the closing.
+        // After closing only the 5 ms fade remains, at most in the next 25 ms block.
+        let mut state = 11u64;
+        let mut gauss = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32
+        };
+        let carrier = nfm_with_ctcss(2_500.0, 250_000);
+        let x: Vec<Cf32> = (0..500_000)
+            .map(|i| {
+                let noise = Cf32::new(gauss(), gauss()) * 0.003;
+                carrier.get(i).copied().unwrap_or_default() + noise
+            })
+            .collect();
+        let mut cfg = nfm_config();
+        cfg.squelch_dbfs = Some(-45.0);
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_voice(VoiceConfig::for_mode(cfg.mode, 12_500.0));
+        let mut blocks = Vec::new();
+        for chunk in x.chunks(BLOCK) {
+            let mut out = Vec::new();
+            vfo.process(chunk, &mut out);
+            blocks.push((vfo.squelch_open(), out));
+        }
+        let opened = blocks.iter().position(|(open, _)| *open).expect("opens");
+        let closed = opened
+            + blocks[opened..]
+                .iter()
+                .position(|(open, _)| !*open)
+                .expect("closes");
+        assert!(
+            blocks[closed..].iter().all(|(open, _)| !*open),
+            "stays closed"
+        );
+        let peak = |from: usize, to: usize| {
+            blocks[from..to]
+                .iter()
+                .flat_map(|(_, out)| out)
+                .fold(0f32, |a, v| a.max(v.abs()))
+        };
+        assert!(peak(closed - 4, closed) > 0.3, "voice before the closing");
+        assert!(peak(closed + 2, blocks.len()) < 1e-6, "silence afterwards");
     }
 }
