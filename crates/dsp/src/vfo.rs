@@ -9,8 +9,10 @@ use crate::AUDIO_RATE;
 use crate::agc::{Agc, Squelch};
 use crate::ddc::Ddc;
 use crate::demod::{AmDemod, Deemphasis, FmDemod};
+use crate::denoise::NrConfig;
 use crate::fir::{Fir, lowpass_auto};
 use crate::nco::Nco;
+use crate::nr_stage::NrStage;
 use crate::resample::Resampler;
 use crate::stereo::PilotLoop;
 use crate::voice::{NoiseBlanker, VoiceChain, VoiceConfig};
@@ -171,6 +173,10 @@ pub struct Vfo {
     voice: VoiceConfig,
     chain: Option<VoiceChain>,
     blanker: Option<NoiseBlanker>,
+    /// Noise reduction of the 48 kHz audio, before the limiter; absent until
+    /// [`Vfo::set_noise_reduction`] is called (then it stays, to keep its history).
+    nr: Option<NrStage>,
+    nr_in: Vec<f32>,
 }
 
 impl Vfo {
@@ -231,7 +237,43 @@ impl Vfo {
             voice: VoiceConfig::OFF,
             chain: None,
             blanker: None,
+            nr: None,
+            nr_in: Vec::new(),
         }
+    }
+
+    /// Sets the noise reduction of the audio (`None` = off). It works on the 48 kHz audio
+    /// before the limiter of the voice processing, so the peaks it raises are limited too.
+    /// The level changes in place, keeping the noise estimate; a new method is crossfaded in
+    /// without a hole (see [`NrStage`]). In WFM it is always off. Until the first call the
+    /// audio is exactly as without it.
+    pub fn set_noise_reduction(&mut self, config: Option<NrConfig>) {
+        if self.config.mode == Mode::Wfm {
+            self.nr = None;
+            return;
+        }
+        match &mut self.nr {
+            Some(stage) => stage.set(config),
+            None => self.nr = Some(NrStage::new(AUDIO_RATE, config)),
+        }
+    }
+
+    /// Noise reduction in use.
+    pub fn noise_reduction(&self) -> Option<NrConfig> {
+        self.nr.as_ref().and_then(NrStage::config)
+    }
+
+    /// How much later than without noise reduction the audio can still carry sound after the
+    /// squelch closes, in seconds; 0 when off.
+    pub fn noise_reduction_lag_s(&self) -> f64 {
+        self.nr
+            .as_ref()
+            .map_or(0.0, |nr| nr.lag_samples() as f64 / AUDIO_RATE)
+    }
+
+    /// Mean change of level from the noise reduction, in dB; `None` when off.
+    pub fn noise_reduction_db(&self) -> Option<f64> {
+        self.nr.as_ref().and_then(NrStage::attenuation_db)
     }
 
     /// Sets the voice processing of the audio (band-pass, de-emphasis, noise blanker, AGC,
@@ -446,6 +488,12 @@ impl Vfo {
         }
         let start = out.len();
         self.resampler.process(&self.audio, out);
+        if let Some(nr) = &mut self.nr {
+            self.nr_in.clear();
+            self.nr_in.extend_from_slice(&out[start..]);
+            out.truncate(start);
+            nr.process(&self.nr_in, out);
+        }
         if let Some(chain) = &self.chain {
             chain.finish(&mut out[start..]);
         }
@@ -1025,5 +1073,178 @@ mod tests {
         };
         assert!(peak(closed - 4, closed) > 0.3, "voice before the closing");
         assert!(peak(closed + 2, blocks.len()) < 1e-6, "silence afterwards");
+    }
+
+    /// Complex white noise, deterministic.
+    fn complex_noise(n: usize, rms: f32, seed: u64) -> Vec<Cf32> {
+        let mut state = seed.max(1);
+        let mut uni = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) as f32
+        };
+        (0..n)
+            .map(|_| Cf32::new(uni(), uni()) * (rms * 12f32.sqrt() / 2f32.sqrt()))
+            .collect()
+    }
+
+    /// AM station at -20 kHz, deeply modulated by two tones keyed like syllables, in noise.
+    fn am_syllables(n: usize, depth: f64) -> Vec<Cf32> {
+        let noise = complex_noise(n, 0.004, 7);
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / FS;
+                let on = (t / 0.5).fract() < 0.6;
+                let m = if on {
+                    depth * 0.5 * ((TAU * 800.0 * t).sin() + (TAU * 1500.0 * t).sin())
+                } else {
+                    0.0
+                };
+                let phase = (-TAU * 20_000.0 * t) % TAU;
+                Cf32::from_polar((0.05 * (1.0 + m)) as f32, phase as f32) + noise[i]
+            })
+            .collect()
+    }
+
+    fn am_config() -> VfoConfig {
+        let mut cfg = VfoConfig::new(-20_000.0, Mode::Am);
+        cfg.bandwidth_hz = Some(10_000.0);
+        cfg
+    }
+
+    fn nr(method: crate::denoise::NrMethod) -> Option<NrConfig> {
+        Some(NrConfig {
+            method,
+            level_db: 15.0,
+        })
+    }
+
+    #[test]
+    fn noise_reduction_goes_before_the_limiter() {
+        use crate::denoise::NrMethod;
+        let cfg = am_config();
+        let x = am_syllables(750_000, 1.0);
+        for method in [NrMethod::Spectral, NrMethod::Rnnoise] {
+            let mut vfo = Vfo::new(FS, cfg);
+            vfo.set_voice(VoiceConfig::for_mode(cfg.mode, 10_000.0));
+            vfo.set_noise_reduction(nr(method));
+            assert_eq!(vfo.noise_reduction(), nr(method));
+            let mut y = Vec::new();
+            for chunk in x.chunks(BLOCK) {
+                vfo.process(chunk, &mut y);
+            }
+            // The limiter never reaches full scale: nothing is clipped at 16 bits.
+            let peak = y.iter().fold(0f32, |a, v| a.max(v.abs()));
+            assert!(peak < 0.9998, "{method:?}: peak {peak}");
+            assert!(peak > 0.5, "{method:?}: audio there, peak {peak}");
+            assert!(vfo.noise_reduction_db().is_some());
+        }
+    }
+
+    #[test]
+    fn noise_reduction_stays_off_in_wfm_and_until_asked() {
+        let mut wfm = Vfo::new(FS, VfoConfig::new(0.0, Mode::Wfm));
+        wfm.set_noise_reduction(nr(crate::denoise::NrMethod::Spectral));
+        assert_eq!(wfm.noise_reduction(), None);
+        assert_eq!(wfm.noise_reduction_lag_s(), 0.0);
+        // Asked off: the audio is the same as never asked.
+        let cfg = am_config();
+        let x = am_syllables(100_000, 0.8);
+        let mut a = Vfo::new(FS, cfg);
+        let mut b = Vfo::new(FS, cfg);
+        let voice = VoiceConfig::for_mode(cfg.mode, 10_000.0);
+        a.set_voice(voice);
+        b.set_voice(voice);
+        b.set_noise_reduction(None);
+        let (mut ya, mut yb) = (Vec::new(), Vec::new());
+        for chunk in x.chunks(BLOCK) {
+            a.process(chunk, &mut ya);
+            b.process(chunk, &mut yb);
+        }
+        assert_eq!(ya, yb);
+    }
+
+    #[test]
+    fn switching_noise_reduction_in_the_vfo_leaves_no_hole() {
+        use crate::denoise::NrMethod;
+        // A steady AM tone, squelch open: any hole would be a quiet run.
+        let cfg = am_config();
+        let noise = complex_noise(1_000_000, 0.002, 3);
+        let x: Vec<Cf32> = (0..1_000_000)
+            .map(|i| {
+                let t = i as f64 / FS;
+                let m = 0.6 * (TAU * 700.0 * t).sin();
+                let phase = (-TAU * 20_000.0 * t) % TAU;
+                Cf32::from_polar((0.05 * (1.0 + m)) as f32, phase as f32) + noise[i]
+            })
+            .collect();
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_voice(VoiceConfig::for_mode(cfg.mode, 10_000.0));
+        vfo.set_noise_reduction(None);
+        let mut out = Vec::new();
+        for (i, chunk) in x.chunks(BLOCK).enumerate() {
+            match i {
+                30 => vfo.set_noise_reduction(nr(NrMethod::Spectral)),
+                50 => vfo.set_noise_reduction(Some(NrConfig {
+                    method: NrMethod::Spectral,
+                    level_db: 30.0,
+                })),
+                70 => vfo.set_noise_reduction(nr(NrMethod::Rnnoise)),
+                90 => vfo.set_noise_reduction(None),
+                110 => vfo.set_noise_reduction(nr(NrMethod::Rnnoise)),
+                130 => vfo.set_noise_reduction(nr(NrMethod::Spectral)),
+                _ => {}
+            }
+            vfo.process(chunk, &mut out);
+        }
+        let run = longest_quiet_run(&out[24_000..], 1e-3);
+        assert!(run < 8, "{run} quiet samples in a row");
+    }
+
+    #[test]
+    fn audio_ends_within_the_lag_with_noise_reduction() {
+        use crate::denoise::NrMethod;
+        // The rule of "skip silence": after the closing block, the fade of the squelch tail
+        // (5 ms) and the lag of the noise reduction, in 25 ms blocks, rounded up.
+        let carrier = nfm_with_ctcss(2_500.0, 250_000);
+        let noise = complex_noise(500_000, 0.0017, 11);
+        let x: Vec<Cf32> = (0..500_000)
+            .map(|i| carrier.get(i).copied().unwrap_or_default() + noise[i])
+            .collect();
+        let mut cfg = nfm_config();
+        cfg.squelch_dbfs = Some(-45.0);
+        for (method, lag_s, after) in [
+            (NrMethod::Spectral, 0.048, 4),
+            (NrMethod::Rnnoise, 0.020, 3),
+        ] {
+            let mut vfo = Vfo::new(FS, cfg);
+            vfo.set_voice(VoiceConfig::for_mode(cfg.mode, 12_500.0));
+            vfo.set_noise_reduction(nr(method));
+            assert!((vfo.noise_reduction_lag_s() - lag_s).abs() < 1e-9);
+            let mut blocks = Vec::new();
+            for chunk in x.chunks(BLOCK) {
+                let mut out = Vec::new();
+                vfo.process(chunk, &mut out);
+                blocks.push((vfo.squelch_open(), out));
+            }
+            let opened = blocks.iter().position(|(open, _)| *open).expect("opens");
+            let closed = opened
+                + blocks[opened..]
+                    .iter()
+                    .position(|(open, _)| !*open)
+                    .expect("closes");
+            let peak = |from: usize, to: usize| {
+                blocks[from..to]
+                    .iter()
+                    .flat_map(|(_, out)| out)
+                    .fold(0f32, |a, v| a.max(v.abs()))
+            };
+            assert!(peak(closed - 4, closed) > 0.1, "{method:?}: voice before");
+            assert!(
+                peak(closed + after, blocks.len()) < 1e-6,
+                "{method:?}: silence from block {after} after the closing"
+            );
+        }
     }
 }

@@ -21,7 +21,9 @@ use crate::scope::{ViewRange, format_mhz, ticks};
 use crate::ui::theme::{ACCENT, BACKGROUND, GRID, OTHER_VFO, PANEL, TEXT, TEXT_DIM, TRACE};
 use crate::ui::widgets::{button, freq_spinner, slider};
 use crate::ui::workspace::{ModeKind, SourceKind, Workspace};
-use crate::voice_settings::{NB_THRESHOLD_STEP_DB, blanker_applies, filter_applies};
+use crate::voice_settings::{
+    NB_THRESHOLD_STEP_DB, NR_LEVEL_STEP_DB, NrChoice, blanker_applies, filter_applies, nr_applies,
+};
 use crate::waterfall::Waterfall;
 
 /// Waterfall rows kept in memory.
@@ -782,7 +784,9 @@ fn gain_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
 }
 
 /// Card 4b: voice processing of the active VFO, for listening and recording: band-pass and
-/// de-emphasis, noise blanker with its threshold. They change without restarting the VFO.
+/// de-emphasis, noise blanker with its threshold, noise reduction (off, spectral subtraction
+/// or RNNoise) with its level. They change without restarting the VFO and without a hole in
+/// the audio. Nothing of it works in WFM.
 fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     let vfo = &ws.vfos[ws.active];
     let mode = vfo.config().mode;
@@ -794,6 +798,37 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
         .get(&vfo.id)
         .and_then(|s| s.blanked_pct)
         .map_or("-".to_string(), |pct| format!("{pct:.2}%"));
+    let nr_on = nr_applies(mode);
+    let nr_choice = vfo.nr;
+    let nr_level = format!("{:.0} dB", vfo.nr_level_db);
+    let nr_change = ws
+        .status
+        .get(&vfo.id)
+        .and_then(|s| s.nr_db)
+        .map_or("-".to_string(), |db| format!("{db:+.1} dB"));
+    let nr_button = |choice: NrChoice, cx: &mut Context<Workspace>| {
+        let id = match choice {
+            NrChoice::Off => "vfo-nr-off",
+            NrChoice::Spectral => "vfo-nr-spectral",
+            NrChoice::Rnnoise => "vfo-nr-rnnoise",
+        };
+        button(
+            id,
+            choice.label(),
+            nr_on && nr_choice == choice,
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                if nr_applies(view.vfos[view.active].config().mode) {
+                    view.set_nr(choice);
+                }
+                cx.notify();
+            }),
+        )
+    };
+    let nr_buttons: Vec<_> = NrChoice::ALL
+        .into_iter()
+        .map(|choice| nr_button(choice, cx))
+        .collect();
+    let nr_label_color = if nr_on { TEXT } else { TEXT_DIM };
 
     card(
         "Voice",
@@ -858,11 +893,57 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap_1()
+                    .mt(px(8.0))
+                    .child(div().text_color(rgb(nr_label_color)).child("NR"))
+                    .child(div().flex_1())
+                    .children(nr_buttons),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mt(px(8.0))
+                    .child(div().text_color(rgb(nr_label_color)).child("Level"))
+                    .child(div().flex_1())
+                    .child(button(
+                        "nr-level-minus",
+                        "-",
+                        false,
+                        cx.listener(|view, _: &ClickEvent, _, cx| {
+                            view.step_nr_level(-NR_LEVEL_STEP_DB);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().w(px(48.0)).flex().justify_center().child(nr_level))
+                    .child(button(
+                        "nr-level-plus",
+                        "+",
+                        false,
+                        cx.listener(|view, _: &ClickEvent, _, cx| {
+                            view.step_nr_level(NR_LEVEL_STEP_DB);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
                     .justify_between()
                     .text_xs()
                     .mt(px(8.0))
                     .child(div().text_color(rgb(TEXT_DIM)).child("Blanked"))
                     .child(div().text_color(rgb(TEXT_DIM)).child(blanked)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(rgb(TEXT_DIM)).child("NR level change"))
+                    .child(div().text_color(rgb(TEXT_DIM)).child(nr_change)),
             ),
     )
 }

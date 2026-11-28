@@ -13,12 +13,14 @@ pub mod fir;
 pub mod measure;
 pub mod modem;
 pub mod nco;
+pub mod nr_stage;
 pub mod resample;
 pub mod spectrum;
 pub mod stereo;
 pub mod vfo;
 pub mod voice;
 
+pub use denoise::{NrConfig, NrMethod};
 pub use vfo::{Mode, Vfo, VfoConfig};
 pub use voice::{NoiseBlankerConfig, VoiceConfig};
 

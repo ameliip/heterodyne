@@ -33,7 +33,10 @@ use crate::ui::theme::{ACCENT, BACKGROUND, GREEN, GRID, OTHER_VFO, PANEL, TEXT, 
 use crate::ui::trunking::TrunkingView;
 use crate::ui::voice::VoiceView;
 use crate::ui::widgets::button;
-use crate::voice_settings::{NB_THRESHOLD_DEFAULT_DB, clamp_threshold, step_threshold};
+use crate::voice_settings::{
+    NB_THRESHOLD_DEFAULT_DB, NR_LEVEL_DEFAULT_DB, NrChoice, clamp_nr_level, clamp_threshold,
+    nr_config, step_nr_level, step_threshold,
+};
 
 /// Maximum number of simultaneous VFOs.
 const MAX_VFOS: usize = 8;
@@ -283,6 +286,9 @@ pub(crate) struct VfoState {
     /// Noise blanker on; the threshold is kept while it is off.
     pub(crate) noise_blanker: bool,
     pub(crate) nb_threshold_db: f64,
+    /// Noise reduction method; the level is kept while it is off.
+    pub(crate) nr: NrChoice,
+    pub(crate) nr_level_db: f64,
     /// POCSAG decoding on this VFO's channel.
     pub(crate) pocsag: bool,
     /// APRS decoding on this VFO's channel.
@@ -329,6 +335,11 @@ impl VfoState {
     /// Noise blanker threshold for the engine; `None` while the blanker is off.
     pub(crate) fn nb_threshold(&self) -> Option<f64> {
         self.noise_blanker.then_some(self.nb_threshold_db)
+    }
+
+    /// Noise reduction for the engine; `None` while off and in WFM.
+    pub(crate) fn nr_config(&self) -> Option<heterodyne_dsp::NrConfig> {
+        nr_config(&self.config(), self.nr, self.nr_level_db)
     }
 
     pub(crate) fn bandwidth_hz(&self) -> f64 {
@@ -544,6 +555,7 @@ impl Workspace {
             skip_silence: state.skip_silence,
             voice_filter: state.voice_filter,
             noise_blanker: state.nb_threshold(),
+            noise_reduction: state.nr_config(),
             pocsag: state.pocsag,
             aprs: state.aprs,
             acars: state.acars,
@@ -567,6 +579,8 @@ impl Workspace {
             voice_filter: true,
             noise_blanker: false,
             nb_threshold_db: NB_THRESHOLD_DEFAULT_DB,
+            nr: NrChoice::Off,
+            nr_level_db: NR_LEVEL_DEFAULT_DB,
             pocsag: false,
             aprs: false,
             acars: false,
@@ -607,6 +621,12 @@ impl Workspace {
         state.noise_blanker = radio.noise_blanker;
         if let Some(db) = radio.nb_threshold_db {
             state.nb_threshold_db = clamp_threshold(db);
+        }
+        if let Some(name) = &radio.noise_reduction {
+            state.nr = NrChoice::from_config(name).unwrap_or_default();
+        }
+        if let Some(db) = radio.nr_level_db {
+            state.nr_level_db = clamp_nr_level(db);
         }
         state
     }
@@ -980,6 +1000,8 @@ impl Workspace {
                 voice_filter: Some(vfo.voice_filter),
                 noise_blanker: vfo.noise_blanker,
                 nb_threshold_db: Some(vfo.nb_threshold_db),
+                noise_reduction: Some(vfo.nr.config_name().to_string()),
+                nr_level_db: Some(vfo.nr_level_db),
             },
             edacs: EdacsConfig {
                 lcn_table: self.edacs_table_text.clone(),
@@ -1244,6 +1266,7 @@ impl Workspace {
                 skip_silence: vfo.skip_silence,
                 voice_filter: vfo.voice_filter,
                 noise_blanker: vfo.nb_threshold(),
+                noise_reduction: vfo.nr_config(),
                 pocsag: vfo.pocsag,
                 aprs: vfo.aprs,
                 acars: vfo.acars,
@@ -1316,6 +1339,26 @@ impl Workspace {
     pub(crate) fn step_nb_threshold(&mut self, delta: f64) {
         let vfo = &mut self.vfos[self.active];
         vfo.nb_threshold_db = step_threshold(vfo.nb_threshold_db, delta);
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Chooses the noise reduction of the active VFO (off, spectral subtraction, RNNoise):
+    /// the engine crossfades from the old method to the new one, without a hole.
+    pub(crate) fn set_nr(&mut self, choice: NrChoice) {
+        if self.vfos[self.active].nr == choice {
+            return;
+        }
+        self.vfos[self.active].nr = choice;
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Moves the noise reduction level of the active VFO by `delta` dB; it applies in place
+    /// while the noise reduction runs, keeping its noise estimate.
+    pub(crate) fn step_nr_level(&mut self, delta: f64) {
+        let vfo = &mut self.vfos[self.active];
+        vfo.nr_level_db = step_nr_level(vfo.nr_level_db, delta);
         self.schedule_save();
         self.send_vfo();
     }

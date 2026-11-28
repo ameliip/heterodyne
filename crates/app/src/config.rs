@@ -72,6 +72,12 @@ pub struct RadioConfig {
     /// Noise blanker threshold in dB; missing = default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nb_threshold_db: Option<f64>,
+    /// Noise reduction: `off`, `spectral` or `rnnoise`; missing or unknown = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_reduction: Option<String>,
+    /// Noise reduction level in dB; missing = default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_level_db: Option<f64>,
 }
 
 /// EDACS trunk tracker settings.
@@ -220,6 +226,8 @@ mod tests {
                 voice_filter: Some(false),
                 noise_blanker: true,
                 nb_threshold_db: Some(14.0),
+                noise_reduction: Some("spectral".to_string()),
+                nr_level_db: Some(22.0),
             },
             edacs: EdacsConfig {
                 lcn_table: "1=866.025, 2=866.0375".to_string(),
@@ -269,5 +277,16 @@ mod tests {
         let text = "station_lat = 12.0\nstation_lon = 12.0\n";
         let parsed: AppConfig = toml::from_str(text).expect("parse the legacy config");
         assert_eq!(parsed.station(), Some((12.0, 12.0)));
+    }
+
+    #[test]
+    fn a_file_without_noise_reduction_leaves_it_off() {
+        let text = "[radio]\nmode = \"NFM\"\nnoise_blanker = true\n";
+        let parsed = AppConfig::parse(text);
+        assert_eq!(parsed.radio.noise_reduction, None);
+        assert_eq!(parsed.radio.nr_level_db, None);
+        // And nothing is written for it while it has never been set.
+        let text = toml::to_string_pretty(&parsed).expect("serialize");
+        assert!(!text.contains("noise_reduction") && !text.contains("nr_level_db"));
     }
 }

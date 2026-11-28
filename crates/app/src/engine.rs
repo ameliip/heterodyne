@@ -17,7 +17,7 @@ use heterodyne_core::wav::WavWriter;
 use heterodyne_decoders::pocsag::{Content, ContentMode, PocsagReceiver, Received};
 use heterodyne_decoders::rds::RdsDecoder;
 use heterodyne_dsp::spectrum::Spectrum;
-use heterodyne_dsp::{AUDIO_RATE, Mode, Vfo, VfoConfig, VoiceConfig};
+use heterodyne_dsp::{AUDIO_RATE, Mode, NrConfig, Vfo, VfoConfig, VoiceConfig};
 use heterodyne_source::rtl_tcp::{DEFAULT_SAMPLE_RATE, R820T_GAINS_DB};
 use heterodyne_source::{
     FULL_FREQ_RANGE_HZ, FileOptions, Gain, Source, SourceInfo, SourceSpec, Tuning, open, read_full,
@@ -42,7 +42,7 @@ use crate::recording::{
 };
 use crate::tetra::{TetraStatus, TrunkReport};
 use crate::tetra_run::{TetraRun, sync_tetra};
-use crate::voice_settings::voice_config;
+use crate::voice_settings::{audio_after_close_s, voice_config};
 
 /// Number of bins in each spectrum row.
 pub const FFT_SIZE: usize = 2048;
@@ -68,6 +68,9 @@ pub struct VfoSpec {
     pub voice_filter: bool,
     /// Noise blanker threshold in dB above the mean power; `None` = off.
     pub noise_blanker: Option<f64>,
+    /// Noise reduction of the audio, for listening and recording; `None` = off (always off
+    /// in WFM).
+    pub noise_reduction: Option<NrConfig>,
     /// Decodes POCSAG (512, 1200 and 2400 baud) on the VFO channel.
     pub pocsag: bool,
     /// Decodes APRS (AFSK at 1200 baud) on the VFO channel.
@@ -150,6 +153,8 @@ pub struct VfoStatus {
     pub rds: Option<RdsStatus>,
     /// Percentage of the channel samples blanked so far, while the noise blanker is on.
     pub blanked_pct: Option<f32>,
+    /// Mean change of level from the noise reduction, in dB, while it is on.
+    pub nr_db: Option<f32>,
     /// The FM station is broadcasting in stereo (19 kHz pilot present).
     pub stereo: bool,
     /// TETRA cell status, when the VFO decodes it.
@@ -294,11 +299,19 @@ fn spec_voice(spec: &VfoSpec) -> VoiceConfig {
     voice_config(&spec.config, spec.voice_filter, spec.noise_blanker)
 }
 
-/// A VFO ready to work, with its voice processing; in WFM with stereo and with its RDS
-/// decoder.
-fn build_vfo(sample_rate: f64, config: VfoConfig, voice: VoiceConfig) -> (Vfo, Option<RdsDecoder>) {
+/// A VFO ready to work, with its voice processing and noise reduction; in WFM with stereo
+/// and with its RDS decoder.
+fn build_vfo(
+    sample_rate: f64,
+    config: VfoConfig,
+    voice: VoiceConfig,
+    nr: Option<NrConfig>,
+) -> (Vfo, Option<RdsDecoder>) {
     let mut vfo = Vfo::new(sample_rate, config);
     vfo.set_voice(voice);
+    // Called even when off: the VFO keeps the last second of audio, so that switching the
+    // noise reduction on later is crossfaded without a hole.
+    vfo.set_noise_reduction(nr);
     let rds = (config.mode == Mode::Wfm).then(|| {
         vfo.enable_mpx();
         vfo.enable_stereo();
@@ -309,7 +322,12 @@ fn build_vfo(sample_rate: f64, config: VfoConfig, voice: VoiceConfig) -> (Vfo, O
 
 impl Slot {
     fn new(spec: VfoSpec, sample_rate: f64) -> Slot {
-        let (vfo, rds) = build_vfo(sample_rate, spec.config, spec_voice(&spec));
+        let (vfo, rds) = build_vfo(
+            sample_rate,
+            spec.config,
+            spec_voice(&spec),
+            spec.noise_reduction,
+        );
         Slot {
             spec,
             vfo,
@@ -333,7 +351,9 @@ impl Slot {
     /// Applies a new VFO configuration. Squelch and offset change in place, so filters and
     /// demodulator keep their state and the audio has no click; a new mode or bandwidth
     /// needs a new VFO, built with the voice processing of the spec. The voice settings
-    /// change in place too (squelch tail kept, no hole in the audio). Moving to another
+    /// change in place too (squelch tail kept, no hole in the audio), and so does the noise
+    /// reduction (the level keeps the noise estimate, a new method is crossfaded in). Moving
+    /// to another
     /// channel forgets the RDS station, changing only the squelch keeps it.
     fn set_config(&mut self, sample_rate: f64, spec: &VfoSpec) {
         let config = spec.config;
@@ -344,8 +364,9 @@ impl Slot {
                 self.restart_rds();
             }
             self.vfo.set_voice(voice);
+            self.vfo.set_noise_reduction(spec.noise_reduction);
         } else {
-            (self.vfo, self.rds) = build_vfo(sample_rate, config, voice);
+            (self.vfo, self.rds) = build_vfo(sample_rate, config, voice, spec.noise_reduction);
         }
     }
 
@@ -1479,10 +1500,14 @@ impl Worker {
                 }
                 slot.closed_blocks =
                     next_closed_blocks(slot.closed_blocks, slot.vfo.squelch_open());
+                // The squelch tail and the noise reduction keep sound in the audio for a while
+                // after the closing: "skip silence" writes that much more.
+                let after_close_s =
+                    audio_after_close_s(slot.vfo.voice(), slot.vfo.noise_reduction_lag_s());
                 let write = should_write(
                     slot.spec.skip_silence,
                     slot.closed_blocks,
-                    hold_blocks(slot.vfo.voice().squelch_tail),
+                    hold_blocks(after_close_s, block.len() as f64 / fs),
                 );
                 if write && let Some(writer) = &mut slot.writer {
                     let samples = if slot.writer_stereo {
@@ -1628,6 +1653,7 @@ impl Worker {
                             .noise_blanker
                             .is_some()
                             .then(|| (100.0 * slot.vfo.blanked_fraction()) as f32),
+                        nr_db: slot.vfo.noise_reduction_db().map(|db| db as f32),
                         stereo: slot.vfo.stereo_locked(),
                         tetra: slot.tetra.as_ref().map(TetraRun::status),
                         edacs: slot.edacs.as_ref().map(EdacsRun::status),
@@ -1779,6 +1805,7 @@ mod tests {
             skip_silence: false,
             voice_filter: true,
             noise_blanker: None,
+            noise_reduction: None,
             pocsag: false,
             aprs: false,
             acars: false,
@@ -1822,6 +1849,15 @@ mod tests {
             Some(12.0)
         );
 
+        // So does the noise reduction.
+        let nr = |method, level_db| Some(NrConfig { method, level_db });
+        spec.noise_reduction = nr(heterodyne_dsp::NrMethod::Spectral, 15.0);
+        slot.set_config(fs, &spec);
+        assert_eq!(slot.vfo.noise_reduction(), spec.noise_reduction);
+        spec.noise_reduction = nr(heterodyne_dsp::NrMethod::Spectral, 25.0);
+        slot.set_config(fs, &spec);
+        assert_eq!(slot.vfo.noise_reduction(), spec.noise_reduction);
+
         // A new bandwidth needs a new chain, which gets the voice settings again.
         config.bandwidth_hz = Some(25_000.0);
         spec.config = config;
@@ -1829,11 +1865,13 @@ mod tests {
         assert_eq!(slot.vfo.config().bandwidth_hz, Some(25_000.0));
         assert_eq!(*slot.vfo.voice(), spec_voice(&spec));
         assert!(slot.vfo.voice().noise_blanker.is_some());
+        assert_eq!(slot.vfo.noise_reduction(), spec.noise_reduction);
 
         // WFM has no voice processing at all.
         spec.config = VfoConfig::new(0.0, Mode::Wfm);
         slot.set_config(fs, &spec);
         assert!(slot.vfo.voice().is_off());
+        assert_eq!(slot.vfo.noise_reduction(), None);
     }
 
     #[test]

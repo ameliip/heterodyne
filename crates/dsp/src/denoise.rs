@@ -158,6 +158,16 @@ impl NoiseReducer {
         }
     }
 
+    /// Longest time, in samples, between the last sample with sound fed in and the last
+    /// sample with sound coming out, counted in input samples: the delay, the wait for a
+    /// frame to complete and (spectral subtraction) the overlapping frame that spreads it.
+    pub fn lag_samples(&self) -> usize {
+        match &self.engine {
+            Engine::Spectral(s) => 3 * s.hop,
+            Engine::Rnnoise(_) => 2 * RNNOISE_FRAME,
+        }
+    }
+
     /// Mean change of level over the frames with sound, in dB (negative = quieter).
     pub fn attenuation_db(&self) -> f64 {
         if self.energy_in <= 0.0 {

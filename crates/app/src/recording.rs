@@ -38,11 +38,20 @@ pub fn iq_file_stem(unix_seconds: u64, center_hz: f64) -> String {
     format!("{}_{:.0}Hz_iq", timestamp_utc(unix_seconds), center_hz)
 }
 
-/// Blocks still written once the squelch has closed, the closing one included. Without the
-/// squelch tail the audio stops at the closing: one block. With it the audio is delayed by
-/// 50 ms but muted at the closing with a 5 ms fade, which may cross into the next block: two.
-pub fn hold_blocks(squelch_tail: bool) -> u32 {
-    1 + u32::from(squelch_tail)
+/// Margin for the resampler and the rounding, in seconds.
+const HOLD_MARGIN_S: f64 = 0.005;
+
+/// Blocks still written once the squelch has closed, the closing one included.
+/// `after_close_s` is how long the audio can still carry sound after the closing: nothing
+/// without the squelch tail (one block); the 5 ms fade with it (the audio is delayed by
+/// 50 ms but muted at the closing), which may cross into the next block (two); plus the lag
+/// of the noise reduction, which delays the closing too (spectral subtraction up to 48 ms:
+/// four blocks of 25 ms; RNNoise up to 20 ms: three).
+pub fn hold_blocks(after_close_s: f64, block_s: f64) -> u32 {
+    if after_close_s <= 0.0 || block_s <= 0.0 {
+        return 1;
+    }
+    1 + ((after_close_s + HOLD_MARGIN_S) / block_s).ceil() as u32
 }
 
 /// Decides whether a block of audio goes into the file.
@@ -85,33 +94,56 @@ mod tests {
     }
 
     /// Blocks written for a sequence of squelch states, starting from a VFO never opened.
-    fn written(skip: bool, tail: bool, states: &[bool]) -> Vec<bool> {
+    fn written(skip: bool, after_close_s: f64, states: &[bool]) -> Vec<bool> {
         let mut closed = u32::MAX;
         states
             .iter()
             .map(|&open| {
                 closed = next_closed_blocks(closed, open);
-                should_write(skip, closed, hold_blocks(tail))
+                should_write(skip, closed, hold_blocks(after_close_s, BLOCK_S))
             })
             .collect()
     }
 
+    /// Blocks of the app: 40 per second.
+    const BLOCK_S: f64 = 0.025;
+
     #[test]
     fn silence_is_skipped_only_on_request() {
-        let states = [false, true, true, false, false, false];
+        let states = [false, true, true, false, false, false, false, false];
         // Without the option, audio is always written.
-        assert_eq!(written(false, false, &states), [true; 6]);
+        assert_eq!(written(false, 0.0, &states), [true; 8]);
         // With the option: silence, transmission, the block of the closing, silence.
         assert_eq!(
-            written(true, false, &states),
-            [false, true, true, true, false, false]
+            written(true, 0.0, &states),
+            [false, true, true, true, false, false, false, false]
         );
-        // With the squelch tail one more block, where the fade-out may end.
+        // With the squelch tail (5 ms fade) one more block, where the fade-out may end.
         assert_eq!(
-            written(true, true, &states),
-            [false, true, true, true, true, false]
+            written(true, 0.005, &states),
+            [false, true, true, true, true, false, false, false]
+        );
+        // With RNNoise (lag 20 ms) one more, with spectral subtraction (48 ms) two more.
+        assert_eq!(
+            written(true, 0.025, &states),
+            [false, true, true, true, true, true, false, false]
+        );
+        assert_eq!(
+            written(true, 0.053, &states),
+            [false, true, true, true, true, true, true, false]
         );
         assert_eq!(next_closed_blocks(u32::MAX, false), u32::MAX);
+    }
+
+    #[test]
+    fn the_blocks_held_follow_the_audio_after_the_closing() {
+        assert_eq!(hold_blocks(0.0, BLOCK_S), 1);
+        assert_eq!(hold_blocks(0.005, BLOCK_S), 2);
+        assert_eq!(hold_blocks(0.025, BLOCK_S), 3);
+        assert_eq!(hold_blocks(0.053, BLOCK_S), 4);
+        // Shorter blocks hold more of them.
+        assert_eq!(hold_blocks(0.053, 0.010), 7);
+        assert_eq!(hold_blocks(0.053, 0.0), 1);
     }
 
     #[test]
