@@ -18,6 +18,10 @@
 
 use std::fmt;
 
+pub use super::lip::{
+    Altitude, LipElement, LipMessage, LocationReport, LocationSystem, TimeOfPosition,
+};
+use super::lip::{Lip, lip, location_system};
 use super::reader::Reader;
 
 /// Protocol discriminators.
@@ -342,6 +346,59 @@ impl fmt::Display for GroupIdentity {
     }
 }
 
+/// Group identity location accept (16.10.23), element 5 of the D-LOCATION UPDATE ACCEPT:
+/// accept/reject (0 accepted), a reserved bit, the O-bit and the type 4 group identity
+/// downlink elements (16.10.22), as in tetra-bluestation (`group_identity_location_accept.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupLocationAccept {
+    pub accept: bool,
+    pub groups: Vec<GroupIdentity>,
+    /// All the elements after the O-bit (the group identity downlink included).
+    pub elements: Vec<Type3Element>,
+}
+
+impl GroupLocationAccept {
+    /// Reads the content of an element 5; `None` if it is too short.
+    pub fn read(e: &Type3Element) -> Option<GroupLocationAccept> {
+        let mut r = Reader::new(&e.payload);
+        let accept = !r.flag()?;
+        r.skip(1)?;
+        let mut g = GroupLocationAccept {
+            accept,
+            groups: Vec::new(),
+            elements: Vec::new(),
+        };
+        if r.flag()? {
+            g.elements = type3_list(&mut r, &MM_TYPE4);
+            g.groups = g
+                .elements
+                .iter()
+                .filter(|e| e.identifier == 7)
+                .flat_map(GroupIdentity::list)
+                .collect();
+        }
+        Some(g)
+    }
+}
+
+impl fmt::Display for GroupLocationAccept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "groups {}",
+            if self.accept { "accepted" } else { "rejected" }
+        )?;
+        let groups: Vec<String> = self.groups.iter().map(|g| g.to_string()).collect();
+        if !groups.is_empty() {
+            write!(f, ": {}", groups.join(", "))?;
+        }
+        for element in self.elements.iter().filter(|e| e.identifier != 7) {
+            write!(f, " + {}", element.summary())?;
+        }
+        Ok(())
+    }
+}
+
 /// D-LOCATION UPDATE ACCEPT (18.4.1.9).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocationUpdateAccept {
@@ -435,7 +492,11 @@ impl Mm {
                     parts.push(format!("SCCH 0x{scch:04X}"));
                 }
                 for element in &a.elements {
-                    parts.push(element.summary());
+                    parts.push(match element.identifier {
+                        5 => GroupLocationAccept::read(element)
+                            .map_or_else(|| element.summary(), |g| g.to_string()),
+                        _ => element.summary(),
+                    });
                 }
                 parts.join("  ")
             }
@@ -1018,21 +1079,6 @@ impl SdsCoding {
     }
 }
 
-/// Position of an SDS LIP (Location Information Protocol).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LocationReport {
-    pub latitude: f64,
-    pub longitude: f64,
-    /// Altitude field (12 bits: type and coded value), not converted to metres.
-    pub altitude: Option<u16>,
-    /// Speed in km/h, when the speed type expresses it.
-    pub speed_kmh: Option<f64>,
-    /// Direction in degrees (22.5° per step), in the short reports.
-    pub direction: Option<f64>,
-    pub time_elapsed: Option<u16>,
-    pub position_error: Option<u8>,
-}
-
 /// SDS-TL content.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SdsPayload {
@@ -1042,7 +1088,12 @@ pub enum SdsPayload {
         timestamp: Option<u32>,
         text: String,
     },
+    /// LIP location report (short or long).
     Location(LocationReport),
+    /// LIP PDU other than a report: requests, responses, acknowledgement.
+    LipMessage(LipMessage),
+    /// Location system (0x03, 0x83): NMEA sentences, RTCM or proprietary data.
+    LocationSystem(LocationSystem),
     /// SDS-TL delivery report or acknowledgement.
     Report {
         message_type: u8,
@@ -1141,6 +1192,8 @@ impl SdsTl {
                 format!("text \"{text}\" ({}){stamp}", coding.label())
             }
             SdsPayload::Location(l) => l.to_string(),
+            SdsPayload::LipMessage(m) => m.to_string(),
+            SdsPayload::LocationSystem(l) => l.to_string(),
             SdsPayload::Report {
                 reference, status, ..
             } => format!(
@@ -1156,37 +1209,18 @@ impl SdsTl {
     }
 }
 
-impl fmt::Display for LocationReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ns = if self.latitude < 0.0 { 'S' } else { 'N' };
-        let ew = if self.longitude < 0.0 { 'W' } else { 'E' };
-        write!(
-            f,
-            "position {:.4} {ns}  {:.4} {ew}",
-            self.latitude.abs(),
-            self.longitude.abs()
-        )?;
-        if let Some(altitude) = self.altitude {
-            // Altitude type and 11-bit coded value, as on the channel.
-            write!(f, "  altitude code {altitude}")?;
-        }
-        if let Some(speed) = self.speed_kmh {
-            write!(f, "  {speed:.0} km/h")?;
-        }
-        if let Some(direction) = self.direction {
-            write!(f, "  direction {direction:.0}°")?;
-        }
-        Ok(())
-    }
-}
-
 /// SDS content by protocol identifier (29.5.1): text messaging (simple 0x02 and 0x09,
-/// with SDS-TL 0x82 and 0x89) and LIP (0x0A). The simple location system (0x03, 0x83) is not
-/// LIP and stays uninterpreted.
+/// with SDS-TL 0x82 and 0x89), the location system (simple 0x03, with SDS-TL 0x83) and LIP
+/// (0x0A).
 fn payload(r: &mut Reader, protocol_id: u8) -> SdsPayload {
     match protocol_id {
         0x02 | 0x09 | 0x82 | 0x89 => text(r, protocol_id & 0x80 != 0).unwrap_or(SdsPayload::Binary),
-        0x0a => location(r).unwrap_or(SdsPayload::Binary),
+        0x03 | 0x83 => location_system(r).map_or(SdsPayload::Binary, SdsPayload::LocationSystem),
+        0x0a => match lip(r) {
+            Some(Lip::Report(l)) => SdsPayload::Location(l),
+            Some(Lip::Message(m)) => SdsPayload::LipMessage(m),
+            None => SdsPayload::Binary,
+        },
         _ => SdsPayload::Binary,
     }
 }
@@ -1292,122 +1326,6 @@ fn eight_bit(bits: &[u8]) -> String {
         .take_while(|&b| b != 0)
         .map(char::from)
         .collect()
-}
-
-/// "Plain" position or LIP (EN 300 392-2, 29.6): short or long report.
-fn location(r: &mut Reader) -> Option<SdsPayload> {
-    match r.take(2)? {
-        0 => short_location(r),
-        1 => long_location(r),
-        _ => None,
-    }
-}
-
-/// Short LIP: elapsed time, longitude, latitude, error, speed, direction.
-fn short_location(r: &mut Reader) -> Option<SdsPayload> {
-    let time_elapsed = r.take(2)? as u16;
-    let longitude = coordinate(r.take(25)?, 25);
-    let latitude = coordinate(r.take(24)?, 24);
-    let position_error = r.take(3)? as u8;
-    let speed = speed(r.take(7)?);
-    // 127: speed unknown.
-    let direction = r.take(4)? as f64 * 22.5;
-    r.flag()?;
-    Some(SdsPayload::Location(LocationReport {
-        latitude,
-        longitude,
-        altitude: None,
-        speed_kmh: speed,
-        direction: Some(direction),
-        time_elapsed: Some(time_elapsed),
-        position_error: Some(position_error),
-    }))
-}
-
-/// Long LIP (TS 100 392-18-1, 6.2.2): PDU type extension 3 (long location report), time,
-/// location shape, velocity.
-fn long_location(r: &mut Reader) -> Option<SdsPayload> {
-    if r.take(4)? != 3 {
-        return None;
-    }
-    let time_elapsed = match r.take(2)? {
-        0 => None,
-        1 => Some(r.take(2)? as u16),
-        // Time of position (day, hour, minute, second): not an elapsed time.
-        2 => {
-            r.skip(22)?;
-            None
-        }
-        _ => return None,
-    };
-    let shape = r.take(4)?;
-    // Bits after latitude and longitude, by shape (uncertainties, axes, angles, altitude).
-    let (altitude_at, position_error_at, extra) = match shape {
-        1 => (None, None, 0),
-        2 => (None, None, 6),
-        3 => (None, None, 6 + 6 + 8 + 3),
-        4 => (Some(0), None, 12),
-        5 => (Some(6), None, 6 + 12),
-        6 => (Some(6 + 6 + 8), None, 6 + 6 + 8 + 12 + 3),
-        7 => (Some(6), None, 6 + 12 + 3),
-        9 => (None, None, 16 + 16 + 8 + 8 + 3),
-        10 => (None, Some(0), 3),
-        _ => return None,
-    };
-    let longitude = coordinate(r.take(25)?, 25);
-    let latitude = coordinate(r.take(24)?, 24);
-    let mut extra_bits = Reader::new(r.rest().get(..extra)?);
-    r.skip(extra)?;
-    let altitude = altitude_at.and_then(|at| {
-        extra_bits.skip(at)?;
-        extra_bits.take(12).map(|v| v as u16)
-    });
-    let position_error = position_error_at.and_then(|_| extra_bits.take(3).map(|v| v as u8));
-    let speed = velocity(r)?;
-    Some(SdsPayload::Location(LocationReport {
-        latitude,
-        longitude,
-        altitude,
-        speed_kmh: speed,
-        direction: None,
-        time_elapsed,
-        position_error,
-    }))
-}
-
-/// LIP velocity: 3-bit type and data; the horizontal speed is always the first 7 bits.
-fn velocity(r: &mut Reader) -> Option<Option<f64>> {
-    let bits = match r.take(3)? {
-        0 => return Some(None),
-        1 => 7,
-        2 => 10,
-        3 | 5 => 15,
-        4 | 6 => 21,
-        _ => 32,
-    };
-    let value = r.take(bits)?;
-    Some(speed(value >> (bits - 7)))
-}
-
-/// TETRA speed value: linear km/h below 29, then a logarithmic scale; 127 is unknown.
-fn speed(value: u32) -> Option<f64> {
-    match value {
-        0..=28 => Some(f64::from(value)),
-        127 => None,
-        _ => Some(16.0 * 1.038f64.powi(value as i32 - 13)),
-    }
-}
-
-/// LIP coordinate: integer with the sign bit on top, 180° over half a turn.
-fn coordinate(value: u32, bits: u32) -> f64 {
-    let sign = 1u32 << (bits - 1);
-    let full = 1i64 << bits;
-    let v = if value & sign != 0 {
-        i64::from(value) - full
-    } else {
-        i64::from(value)
-    };
-    v as f64 * 180.0 / 16_777_216.0
 }
 
 /// Downlink CMCE PDU.
@@ -2516,11 +2434,10 @@ mod tests {
         };
         let tl = d.tl.as_ref().expect("LIP");
         assert_eq!((tl.protocol_id, tl.message_type), (0x0a, None));
-        let SdsPayload::Location(l) = tl.payload else {
+        let SdsPayload::Location(l) = &tl.payload else {
             panic!("{:?}", tl.payload)
         };
-        assert!((l.latitude - 45.0).abs() < 1e-6, "{}", l.latitude);
-        assert!((l.longitude - 90.0).abs() < 1e-6, "{}", l.longitude);
+        assert_eq!(l.position, Some((45.0, 90.0)));
         assert_eq!(l.position_error, Some(2));
         assert_eq!(l.speed_kmh, Some(0.0));
         assert_eq!(
@@ -2736,9 +2653,20 @@ mod tests {
         let tl = sds_tl(&[0x02, 0x81, b'o', b'k', b'!', b'?'], &[]);
         assert_eq!(tl.summary(), "text \"ok!?\" (8 bit)");
 
-        // Simple location system (0x83): not LIP.
-        let tl = sds_tl(&[0x83, 0x00, 0x01, 0x00, 0x24], &[(0, 80)]);
-        assert_eq!(tl.payload, SdsPayload::Binary);
+        // Location system with SDS-TL (0x83): not LIP; NMEA sentence after the coding
+        // scheme. Simple location system (0x03): no SDS-TL header.
+        let mut bytes = vec![0x83, 0x00, 0x01, 0x00];
+        bytes.extend(b"$GPGLL,1*4D\r\n");
+        let tl = sds_tl(&bytes, &[]);
+        assert_eq!(tl.message_reference, Some(1));
+        let SdsPayload::LocationSystem(ls) = &tl.payload else {
+            panic!("{:?}", tl.payload)
+        };
+        assert_eq!(ls.coding, 0);
+        assert_eq!(tl.summary(), "location system NMEA  $GPGLL,1*4D");
+        let tl = sds_tl(&[0x03, 0x01, 0xab, 0xcd], &[(0, 3)]);
+        assert_eq!(tl.message_type, None);
+        assert_eq!(tl.summary(), "location system RTCM SC-104 (2 bytes)");
 
         // Long location report: point with altitude, horizontal velocity 30 with
         // uncertainty (type 2).
@@ -2759,13 +2687,18 @@ mod tests {
                 (0, 10),
             ],
         );
-        let SdsPayload::Location(l) = tl.payload else {
+        let SdsPayload::Location(l) = &tl.payload else {
             panic!("{:?}", tl.payload)
         };
-        assert!((l.latitude - 45.0).abs() < 1e-6 && (l.longitude - 90.0).abs() < 1e-6);
+        assert_eq!(l.position, Some((45.0, 90.0)));
         assert_eq!(
             (l.altitude, l.speed_kmh, l.time_elapsed),
-            (Some(0x9c4), Some(28.0), Some(2))
+            (Some(Altitude { raw: 0x9c4 }), Some(28.0), Some(2))
+        );
+        assert_eq!(
+            tl.summary(),
+            "position 45.0000 N  90.0000 E  altitude 251 m (user reference)  28 km/h  \
+             reason 0 (powered on)"
         );
         // A point with a position error (shape 10).
         let tl = sds_tl(
@@ -2823,8 +2756,97 @@ mod tests {
         };
         assert_eq!(l.time_elapsed, None);
         // Another long PDU (immediate location report request): not a position.
-        let tl = sds_tl(&[0x0a], &[(1, 2), (1, 4), (0, 26)]);
+        let tl = sds_tl(&[0x0a], &[(1, 2), (1, 4), (0, 1), (3, 2)]);
+        assert_eq!(
+            tl.summary(),
+            "LIP immediate location report request  report type short"
+        );
+        // A reserved LIP PDU type stays uninterpreted.
+        let tl = sds_tl(&[0x0a], &[(2, 2), (0, 26)]);
         assert_eq!(tl.payload, SdsPayload::Binary);
+    }
+
+    /// D-LOCATION UPDATE ACCEPT (roaming) with only element 5, whose content is `payload`.
+    fn accept_with_element_5(payload: &[(u64, usize)]) -> String {
+        let mut content = Vec::new();
+        for &(v, n) in payload {
+            push(&mut content, v, n);
+        }
+        let mut b = Vec::new();
+        push(&mut b, 1, 3);
+        push(&mut b, 5, 4);
+        push(&mut b, 0, 3);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 5);
+        push(&mut b, 1, 1);
+        push(&mut b, 5, 4);
+        push(&mut b, content.len() as u64, 11);
+        b.extend(&content);
+        push(&mut b, 0, 1);
+        L3::parse(&b).unwrap().summary()
+    }
+
+    #[test]
+    fn group_identity_location_accept() {
+        // As on the network at 462.475 MHz (58 bits): accepted, one group identity
+        // downlink (attach, GSSI) and the closing M-bit.
+        let s = accept_with_element_5(&[
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (1, 1),
+            (7, 4),
+            (6 + 32, 11),
+            (1, 6),
+            (0, 1),
+            (0b01_010, 5),
+            (0, 2),
+            (2_000_123, 24),
+            (0, 1),
+        ]);
+        assert_eq!(
+            s,
+            "MM D-LOCATION UPDATE ACCEPT  roaming  groups accepted: GSSI 2000123 attach"
+        );
+        // Rejected, two repetitions (attach with extension, detach) and another element.
+        let s = accept_with_element_5(&[
+            (1, 1),
+            (0, 1),
+            (1, 1),
+            (1, 1),
+            (7, 4),
+            (6 + 56 + 29, 11),
+            (2, 6),
+            (0, 1),
+            (0, 5),
+            (1, 2),
+            (2_000_124, 24),
+            (222_101, 24),
+            (1, 1),
+            (0, 2),
+            (0, 2),
+            (2_000_125, 24),
+            (1, 1),
+            (15, 4),
+            (3, 11),
+            (0b101, 3),
+            (0, 1),
+        ]);
+        assert_eq!(
+            s,
+            "MM D-LOCATION UPDATE ACCEPT  roaming  groups rejected: GSSI 2000124 est 222101 \
+             attach, GSSI 2000125 detach + proprietary (type 15 rep 1 3 bits)"
+        );
+        // Accepted without the O-bit: no groups.
+        let s = accept_with_element_5(&[(0, 1), (0, 1), (0, 1)]);
+        assert_eq!(s, "MM D-LOCATION UPDATE ACCEPT  roaming  groups accepted");
+        // Too short to read: the element stays as identifier and length.
+        let s = accept_with_element_5(&[(0, 1), (0, 1)]);
+        assert_eq!(
+            s,
+            "MM D-LOCATION UPDATE ACCEPT  roaming  group identity location accept (type 5 rep 1 \
+             2 bits)"
+        );
     }
 
     #[test]

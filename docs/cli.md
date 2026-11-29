@@ -789,16 +789,30 @@ heterodyne tetra [OPTIONS] <SOURCE>
 ```
 
 Without any option it prints one line per call (`CALL`), per short data message (`SDS`,
-D-SDS-DATA: text, LIP position, SDS-TL report), per pre-coded status (`STATUS`, D-STATUS:
+D-SDS-DATA: text, LIP position, request or response, location system NMEA sentences, SDS-TL
+report), per pre-coded status (`STATUS`, D-STATUS:
 emergency, network/user status, SDS-TL short report) and per mobility management PDU (`MM`),
 then the summary with their count (`Messages   SDS n, STATUS n, MM n`). The text after the
 label is the same layer 3 text as the `--upper` line. Example lines (made-up values):
 
 ```
-  6.89982 s  slot    487  TN 1 FN 12 MN 11  SDS  D-SDS-DATA  from SSI 1000001  to SSI 2000001  type 4  position 45.0000 N  10.0000 E  5 km/h
+  6.89982 s  slot    487  TN 1 FN 12 MN 11  SDS  D-SDS-DATA  from SSI 1000001  to SSI 2000001  type 4  position 45.0000 N  10.0000 E  altitude 107 m  5 km/h  direction 101°  at day 23 10:05:14  reason 129 (maximum reporting interval exceeded)
+  7.10982 s  slot    500  TN 1 FN  9 MN 12  SDS  D-SDS-DATA  from SSI 1000003  to SSI 2000001  type 4  location system NMEA  $GPGLL,1*4D
   7.21649 s  slot    509  TN 1 FN  2 MN 12  STATUS  D-STATUS  from SSI 1000002  to SSI 2000001  status 0x8001 (network/user 32769)
-  8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)
+  8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)  groups accepted: GSSI 2000001 attach
 ```
+
+A LIP long location report shows the altitude in metres (`(user reference)` when it is not
+above the WGS84 ellipsoid), the horizontal and vertical speed, the direction of travel, the
+time of position (day of the month and UTC time), `ack requested`, the reason for sending (or
+`user data`) and the optional elements (message reference, result code, SDS type-1 value,
+status value; the others by name and length). The other LIP PDUs print their name, request or
+response and fields (`LIP basic location parameters response  result 0 (success)  reporting
+on, backlog off  minimum interval 300 s  report type short`). A location system message
+(protocol 0x03 or 0x83) prints its NMEA sentences, with `(checksum error)` after a sentence
+whose checksum does not match, or the coding scheme and length (RTCM SC-104, proprietary).
+In a D-LOCATION UPDATE ACCEPT the group identity location accept shows the outcome and the
+groups (`groups accepted: GSSI n attach`).
 
 A `CALL` line also counts the turns of speech (`turns ceased n wait n interrupt n`: D-TX
 CEASED, D-TX WAIT, D-TX INTERRUPT, shown when there is at least one) and ends with the

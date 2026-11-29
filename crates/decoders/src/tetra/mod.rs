@@ -24,6 +24,7 @@ mod burst;
 mod calls;
 pub mod coding;
 pub mod l3;
+pub mod lip;
 pub mod llc;
 mod mac;
 pub mod pdu;
