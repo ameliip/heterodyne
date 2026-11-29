@@ -3192,7 +3192,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "heterodyne-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-complex",
  "serde",
@@ -3241,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-decoders"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heterodyne-core",
  "heterodyne-dsp",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-dsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heterodyne-core",
  "nnnoiseless",
@@ -3260,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heterodyne-core",
  "serde",
@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-source"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heterodyne-core",
  "librtlsdr-rs",
@@ -3283,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "heterodyne-trunk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heterodyne-core",
  "heterodyne-decoders",
