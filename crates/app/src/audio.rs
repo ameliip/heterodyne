@@ -9,6 +9,7 @@ use heterodyne_dsp::AUDIO_RATE;
 use heterodyne_dsp::resample::Resampler;
 
 use crate::audio_queue::AudioQueue;
+use crate::mixer::AudioSink;
 use crate::rate_control::RateControl;
 
 struct Shared {
@@ -165,6 +166,12 @@ impl AudioOut {
             failed: self.failed(),
             ..self.report
         }
+    }
+}
+
+impl AudioSink for AudioOut {
+    fn push(&mut self, audio: &[f32], difference: &[f32]) {
+        AudioOut::push(self, audio, difference);
     }
 }
 

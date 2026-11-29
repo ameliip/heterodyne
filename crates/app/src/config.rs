@@ -78,6 +78,11 @@ pub struct RadioConfig {
     /// Noise reduction level in dB; missing = default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nr_level_db: Option<f64>,
+    /// Volume of the VFO in the mix, from 0 to 1 (the master is `volume`); missing = full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vfo_volume: Option<f32>,
+    /// The VFO is muted.
+    pub muted: bool,
 }
 
 /// EDACS trunk tracker settings.
@@ -228,6 +233,8 @@ mod tests {
                 nb_threshold_db: Some(14.0),
                 noise_reduction: Some("spectral".to_string()),
                 nr_level_db: Some(22.0),
+                vfo_volume: Some(0.6),
+                muted: true,
             },
             edacs: EdacsConfig {
                 lcn_table: "1=866.025, 2=866.0375".to_string(),
@@ -277,6 +284,13 @@ mod tests {
         let text = "station_lat = 12.0\nstation_lon = 12.0\n";
         let parsed: AppConfig = toml::from_str(text).expect("parse the legacy config");
         assert_eq!(parsed.station(), Some((12.0, 12.0)));
+    }
+
+    #[test]
+    fn a_file_without_vfo_volume_plays_at_full_volume_unmuted() {
+        let parsed = AppConfig::parse("[radio]\nmode = \"NFM\"\n");
+        assert_eq!(parsed.radio.vfo_volume, None);
+        assert!(!parsed.radio.muted);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Receive engine: runs on its own thread, sends ready spectrum rows to the UI,
-//! runs all VFOs on the same stream, plays the one being listened to and records those
+//! runs all VFOs on the same stream, mixes and plays those being listened to and records those
 //! that ask for it.
 //!
 //! Samples come from a [`Source`]: it sets the pace, whether a receiver or a
@@ -37,6 +37,7 @@ use crate::events::{Event, EventLog};
 use crate::flex_run::{FlexRun, sync_flex};
 use crate::iq_history::IqHistory;
 use crate::ism_run::{IsmRun, sync_ism};
+use crate::mixer::{MixInput, Mixer};
 use crate::recording::{
     audio_file_name, hold_blocks, iq_file_stem, next_closed_blocks, should_write,
 };
@@ -58,8 +59,13 @@ const AUDIO_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 pub struct VfoSpec {
     pub id: u32,
     pub config: VfoConfig,
-    /// Its audio goes to the audio device. At most one at a time.
+    /// Its audio goes to the audio device (it is not muted). Any number at a time: the mixer
+    /// sums them.
     pub listen: bool,
+    /// Linear volume of its audio in the mix, from 0 to 1 (before the master volume).
+    pub volume: f32,
+    /// It is the VFO selected in the UI: the trunking panels follow it.
+    pub selected: bool,
     /// Its audio is saved to a WAV file.
     pub record: bool,
     /// When recording, does not write stretches with the squelch closed.
@@ -108,8 +114,8 @@ pub enum Command {
     /// Receiver station position for local CPR decoding and the radar; `None`
     /// goes back to the automatic estimate from global fixes.
     StationPosition(Option<(f64, f64)>),
-    /// Changes hold, lockout and/or priority of a talkgroup in the trunk tracker of the
-    /// listening VFO. `None` leaves the value as it is.
+    /// Changes hold, lockout and/or priority of a talkgroup in the trunk tracker shown by the
+    /// trunking panels (see [`trunk_index`]). `None` leaves the value as it is.
     Trunk {
         call: u16,
         hold: Option<bool>,
@@ -195,9 +201,10 @@ pub struct Frame {
     /// ACARS aircraft table and counters, about once a second while a VFO
     /// has ACARS on.
     pub acars: Option<AcarsReport>,
-    /// Calls followed by the TETRA trunk tracker of the listening VFO, and the selected one.
+    /// Calls followed by the TETRA trunk tracker of the VFO the panels follow (see
+    /// [`trunk_index`]), and the selected call.
     pub trunk: Option<TrunkReport>,
-    /// System, LCN table and calls of the EDACS trunk tracker of the listening VFO.
+    /// System, LCN table and calls of the EDACS trunk tracker of the VFO the panels follow.
     pub edacs: Option<EdacsReport>,
     /// Information about the current source: name, sample rate, center and whether it is
     /// live. When idle the name is "no source".
@@ -292,6 +299,8 @@ struct Slot {
     recorded_samples: u64,
     /// Consecutive blocks that ended with the squelch closed (for "skip silence").
     closed_blocks: u32,
+    /// Queue of its audio towards the mixer, while it is listened to.
+    mix: MixInput,
 }
 
 /// Voice processing a VFO spec asks for.
@@ -345,6 +354,17 @@ impl Slot {
             writer_stereo: false,
             recorded_samples: 0,
             closed_blocks: u32::MAX,
+            mix: MixInput::default(),
+        }
+    }
+
+    /// Puts the block of audio in the queue towards the mixer if the VFO is listened to;
+    /// otherwise empties the queue, so a VFO taken off mute starts again without old audio.
+    fn queue_audio(&mut self, pcm: &[f32]) {
+        if self.spec.listen {
+            self.mix.feed(pcm, self.vfo.stereo_difference());
+        } else {
+            self.mix.reset();
         }
     }
 
@@ -990,6 +1010,33 @@ fn notice_frame(
     }
 }
 
+/// Index of the VFO whose trunk tracker the trunking panels show, among those `wants` accepts:
+/// the selected VFO if it is one of them, otherwise the first of them.
+pub fn trunk_index<'a>(
+    specs: impl IntoIterator<Item = &'a VfoSpec>,
+    wants: impl Fn(&VfoSpec) -> bool,
+) -> Option<usize> {
+    let mut first = None;
+    for (index, spec) in specs.into_iter().enumerate() {
+        if !wants(spec) {
+            continue;
+        }
+        if spec.selected {
+            return Some(index);
+        }
+        first.get_or_insert(index);
+    }
+    first
+}
+
+/// The mixer inputs: the queue and the volume of each VFO being listened to.
+fn listened(slots: &mut [Slot]) -> impl Iterator<Item = (&mut MixInput, f32)> {
+    slots
+        .iter_mut()
+        .filter(|slot| slot.spec.listen)
+        .map(|slot| (&mut slot.mix, slot.spec.volume))
+}
+
 impl Worker {
     fn run(mut self) {
         let mut fs = self.info.sample_rate;
@@ -1058,6 +1105,7 @@ impl Worker {
         let mut acars_report_at = Instant::now();
         let mut acars_pruned_at = 0.0;
         let mut pcm = Vec::new();
+        let mut mixer = Mixer::new();
         let mut iq: Option<IqRecording> = None;
         let mut capture = CallCapture::new(fs);
         // Two-channel interleaved audio, for stereo files.
@@ -1286,10 +1334,10 @@ impl Worker {
                         lockout,
                         priority,
                     } => {
-                        if let Some(slot) = slots
-                            .iter_mut()
-                            .find(|slot| slot.spec.listen && (slot.spec.tetra || slot.spec.edacs))
-                        {
+                        let followed = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| {
+                            spec.tetra || spec.edacs
+                        });
+                        if let Some(slot) = followed.and_then(|index| slots.get_mut(index)) {
                             if let Some(run) = slot.tetra.as_mut() {
                                 run.apply(call, hold, lockout, priority);
                             }
@@ -1417,6 +1465,8 @@ impl Worker {
             }
 
             let mut tetra_trigger = false;
+            // Audio samples per block: every VFO gives about as many, the first one decides.
+            let mut block_audio = None;
             for slot in &mut slots {
                 pcm.clear();
                 slot.vfo.process(&block, &mut pcm);
@@ -1493,11 +1543,8 @@ impl Worker {
                     run.audio(&mut pcm);
                     tetra_trigger |= run.take_followed();
                 }
-                if slot.spec.listen
-                    && let Some(out) = &mut audio
-                {
-                    out.push(&pcm, slot.vfo.stereo_difference());
-                }
+                block_audio.get_or_insert(pcm.len());
+                slot.queue_audio(&pcm);
                 slot.closed_blocks =
                     next_closed_blocks(slot.closed_blocks, slot.vfo.squelch_open());
                 // The squelch tail and the noise reduction keep sound in the audio for a while
@@ -1531,6 +1578,12 @@ impl Worker {
                         }
                     }
                 }
+            }
+
+            // One push per block with the sum of the VFOs being listened to (silence if all are
+            // muted, so the audio clock keeps running).
+            if let (Some(out), Some(n)) = (&mut audio, block_audio) {
+                mixer.play(n, listened(&mut slots), out);
             }
 
             capture.feed(
@@ -1614,14 +1667,10 @@ impl Worker {
                 }
                 None
             };
-            let trunk = slots
-                .iter()
-                .find(|slot| slot.spec.listen && slot.spec.tetra)
-                .and_then(|slot| slot.tetra.as_ref().map(TetraRun::report));
-            let edacs = slots
-                .iter()
-                .find(|slot| slot.spec.listen && slot.spec.edacs)
-                .and_then(|slot| slot.edacs.as_ref().map(EdacsRun::report));
+            let trunk = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| spec.tetra)
+                .and_then(|index| slots[index].tetra.as_ref().map(TetraRun::report));
+            let edacs = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| spec.edacs)
+                .and_then(|index| slots[index].edacs.as_ref().map(EdacsRun::report));
             // A failed audio stream (device unplugged) plays nothing: try to reopen it, at most
             // once every AUDIO_RETRY.
             if audio.as_ref().is_some_and(AudioOut::failed) && Instant::now() >= audio_retry_at {
@@ -1767,6 +1816,143 @@ mod tests {
         }
     }
 
+    /// An NFM VFO spec with the given audio and trunk settings.
+    fn mix_spec(id: u32, listen: bool, volume: f32, selected: bool) -> VfoSpec {
+        VfoSpec {
+            id,
+            config: VfoConfig::new(
+                0.0,
+                Mode::Nfm {
+                    deviation_hz: 2_500.0,
+                },
+            ),
+            listen,
+            volume,
+            selected,
+            record: false,
+            skip_silence: false,
+            voice_filter: false,
+            noise_blanker: None,
+            noise_reduction: None,
+            pocsag: false,
+            aprs: false,
+            acars: false,
+            flex: false,
+            ism: false,
+            tetra: false,
+            edacs: false,
+            selected_call: None,
+        }
+    }
+
+    /// Counts what reaches the audio device.
+    #[derive(Default)]
+    struct CountingSink {
+        pushes: Vec<(Vec<f32>, Vec<f32>)>,
+    }
+
+    impl crate::mixer::AudioSink for CountingSink {
+        fn push(&mut self, audio: &[f32], difference: &[f32]) {
+            self.pushes.push((audio.to_vec(), difference.to_vec()));
+        }
+    }
+
+    #[test]
+    fn the_mix_sums_the_listened_vfos_with_their_volume_once_per_block() {
+        let fs = 250_000.0;
+        let mut slots = vec![
+            Slot::new(mix_spec(1, true, 1.0, true), fs),
+            Slot::new(mix_spec(2, false, 1.0, false), fs),
+            Slot::new(mix_spec(3, true, 0.5, false), fs),
+        ];
+        let mut mixer = Mixer::new();
+        let mut sink = CountingSink::default();
+        let n = 480;
+        for block in 0..3 {
+            for slot in &mut slots {
+                slot.queue_audio(&vec![0.2; n]);
+            }
+            assert!(slots[1].mix.is_empty(), "a muted VFO queues nothing");
+            mixer.play(n, listened(&mut slots), &mut sink);
+            assert_eq!(sink.pushes.len(), block + 1, "one push per block");
+        }
+        // After the cushion: 0.2 + 0.5 × 0.2, the muted one left out; two VFOs, so mono.
+        let (audio, difference) = sink.pushes.last().unwrap();
+        assert_eq!(audio.len(), n);
+        assert!(
+            audio.iter().all(|&s| (s - 0.3).abs() < 1e-6),
+            "{:?}",
+            &audio[..4]
+        );
+        assert!(difference.is_empty());
+    }
+
+    #[test]
+    fn muting_a_vfo_empties_its_queue_and_unmuting_restarts_it() {
+        let mut slot = Slot::new(mix_spec(1, true, 1.0, true), 250_000.0);
+        slot.queue_audio(&[0.1; 100]);
+        assert_eq!(slot.mix.len(), crate::mixer::CUSHION + 100);
+        slot.spec.listen = false;
+        slot.queue_audio(&[0.1; 100]);
+        assert!(slot.mix.is_empty());
+        slot.spec.listen = true;
+        slot.queue_audio(&[0.1; 100]);
+        assert_eq!(slot.mix.len(), crate::mixer::CUSHION + 100);
+    }
+
+    #[test]
+    fn a_muted_vfo_does_not_turn_the_only_listened_one_to_mono() {
+        let mut slots = vec![
+            Slot::new(mix_spec(1, true, 1.0, true), 250_000.0),
+            Slot::new(mix_spec(2, false, 1.0, false), 250_000.0),
+        ];
+        assert_eq!(listened(&mut slots).count(), 1);
+        let mut mixer = Mixer::new();
+        let mut sink = CountingSink::default();
+        mixer.play(64, listened(&mut slots), &mut sink);
+        assert_eq!(sink.pushes[0].1.len(), 64, "stereo kept");
+    }
+
+    #[test]
+    fn all_muted_still_plays_a_block_of_silence() {
+        let mut slots = vec![Slot::new(mix_spec(1, false, 1.0, true), 250_000.0)];
+        let mut mixer = Mixer::new();
+        let mut sink = CountingSink::default();
+        slots[0].queue_audio(&[0.5; 64]);
+        mixer.play(64, listened(&mut slots), &mut sink);
+        assert_eq!(sink.pushes.len(), 1);
+        assert_eq!(sink.pushes[0].0, vec![0.0; 64]);
+    }
+
+    #[test]
+    fn the_trunking_panels_follow_the_selected_vfo() {
+        let tetra = |id, selected| VfoSpec {
+            tetra: true,
+            ..mix_spec(id, true, 1.0, selected)
+        };
+        let nfm = |id, selected| mix_spec(id, true, 1.0, selected);
+        let is_tetra = |spec: &VfoSpec| spec.tetra;
+        // The selected one, even when it is not the first.
+        let specs = [tetra(1, false), tetra(2, true)];
+        assert_eq!(trunk_index(&specs, is_tetra), Some(1));
+        // Listening does not matter: the selected one wins even when muted.
+        let specs = [
+            tetra(1, false),
+            VfoSpec {
+                listen: false,
+                ..tetra(2, true)
+            },
+        ];
+        assert_eq!(trunk_index(&specs, is_tetra), Some(1));
+        // A selected VFO without the decoder: the first one that has it.
+        let specs = [nfm(1, true), tetra(2, false), tetra(3, false)];
+        assert_eq!(trunk_index(&specs, is_tetra), Some(1));
+        // Nobody with the decoder.
+        let specs = [nfm(1, true), nfm(2, false)];
+        assert_eq!(trunk_index(&specs, is_tetra), None);
+        assert_eq!(trunk_index(&[], is_tetra), None);
+    }
+
     #[test]
     fn call_capture_keeps_a_pre_roll_only_while_armed() {
         let info = idle_info(145e6);
@@ -1801,6 +1987,8 @@ mod tests {
             id: 1,
             config,
             listen: true,
+            volume: 1.0,
+            selected: false,
             record: false,
             skip_silence: false,
             voice_filter: true,

@@ -27,6 +27,7 @@ mod flex_run;
 mod iq_history;
 mod ism;
 mod ism_run;
+mod mixer;
 mod rate_control;
 mod recording;
 mod scope;

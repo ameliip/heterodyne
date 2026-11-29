@@ -18,7 +18,9 @@ use crate::aprs::AprsReport;
 use crate::config::Bookmark;
 use crate::engine::{FFT_SIZE, recordings_dir};
 use crate::scope::{ViewRange, format_mhz, ticks};
-use crate::ui::theme::{ACCENT, BACKGROUND, GRID, OTHER_VFO, PANEL, TEXT, TEXT_DIM, TRACE};
+use crate::ui::theme::{
+    ACCENT, BACKGROUND, GRID, PANEL, TEXT, TEXT_DIM, TRACE, vfo_color, with_alpha,
+};
 use crate::ui::widgets::{button, freq_spinner, slider};
 use crate::ui::workspace::{ModeKind, SourceKind, Workspace};
 use crate::voice_settings::{
@@ -94,6 +96,8 @@ pub(crate) struct VfoMark {
     pub(crate) hi: f32,
     pub(crate) active: bool,
     pub(crate) recording: bool,
+    /// Color of the VFO (0xRRGGBB), the same as its pill.
+    pub(crate) color: u32,
 }
 
 /// State owned only by the Radio view: the scope buffers and the navigation/rate counters.
@@ -202,6 +206,7 @@ fn overlay(ws: &Workspace) -> (Overlay, f64, Vec<f64>) {
                 hi: frac(hi),
                 active: index == ws.active,
                 recording: vfo.recording,
+                color: vfo_color(index),
             }
         })
         .collect();
@@ -614,17 +619,19 @@ fn run_button(
     })
 }
 
-/// Card 3: VFO list controls and the two rows of mode buttons.
+/// Card 3: the two rows of mode buttons of the selected VFO (VFOs are added, selected and
+/// removed from their pills in the top bar).
 fn vfo_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
-    let counter = format!("{}/{}", ws.active + 1, ws.vfos.len());
-    card_with_header(
-        "VFOs",
-        Some(div().child(counter)),
+    card(
+        "Mode",
         div()
             .flex_col()
             .justify_center()
-            .child(vfo_row(cx))
-            .child(mode_row(ws, cx, [ModeKind::Wfm, ModeKind::Nfm, ModeKind::Am]).mt(px(6.0)))
+            .child(mode_row(
+                ws,
+                cx,
+                [ModeKind::Wfm, ModeKind::Nfm, ModeKind::Am],
+            ))
             .child(mode_row(ws, cx, [ModeKind::Usb, ModeKind::Lsb, ModeKind::Cw]).mt(px(6.0))),
     )
 }
@@ -685,39 +692,6 @@ fn tuning_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                 .mt_auto(),
             ),
     )
-}
-
-/// Add and remove controls: two equal buttons that share the row symmetrically.
-fn vfo_row(cx: &mut Context<Workspace>) -> Div {
-    div()
-        .flex()
-        .gap_2()
-        .child(
-            wide_button(
-                "vfo-add",
-                "Add VFO",
-                false,
-                cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.add_vfo();
-                    cx.notify();
-                }),
-            )
-            .flex_1()
-            .min_w(px(100.0)),
-        )
-        .child(
-            wide_button(
-                "vfo-remove",
-                "Remove VFO",
-                false,
-                cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.remove_vfo();
-                    cx.notify();
-                }),
-            )
-            .flex_1()
-            .min_w(px(100.0)),
-        )
 }
 
 /// Card 4: Gain (with Automatic Gain toggle above the row), Volume and Squelch sliders.
@@ -2027,8 +2001,12 @@ fn scope(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -
                 .left(px(mark.tuned * width + 4.0))
                 .top(px(2.0))
                 .text_xs()
-                .text_color(rgb(if mark.active { ACCENT } else { OTHER_VFO }))
-                .child(format!("{}", index + 1))
+                .text_color(rgb(mark.color))
+                .child(if mark.recording {
+                    format!("{} REC", index + 1)
+                } else {
+                    format!("{}", index + 1)
+                })
         })
         .collect();
 
@@ -2359,38 +2337,35 @@ fn vertical(bounds: Bounds<Pixels>, frac: f32, width: f32) -> Bounds<Pixels> {
     )
 }
 
-/// Draws the band and frequency of each VFO over `bounds`. The active one is red and goes on
-/// top of the others; whoever is recording has red edges.
-fn paint_vfos(bounds: Bounds<Pixels>, vfos: &[VfoMark], fill_band: bool, window: &mut Window) {
+/// Draws the band and frequency of each VFO over `bounds`, in the VFO color: a veil over the
+/// band (a little stronger for the selected VFO), two solid edges each with a thin dark outline
+/// on the outside, so they stand out on strong signals, and the tuning line. The selected VFO
+/// goes on top of the others.
+fn paint_vfos(bounds: Bounds<Pixels>, vfos: &[VfoMark], window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let outline = rgba(0x000000b0);
     let mut ordered: Vec<&VfoMark> = vfos.iter().collect();
     ordered.sort_by_key(|mark| mark.active);
     for mark in ordered {
         if mark.hi < 0.0 || mark.lo > 1.0 {
             continue;
         }
-        let edge_color = if mark.recording {
-            rgba(0xff5a4fcc)
-        } else {
-            rgba(0xffffff66)
-        };
-        if fill_band {
-            let lo = mark.lo.clamp(0.0, 1.0);
-            let hi = mark.hi.clamp(0.0, 1.0);
-            let mut band = vertical(bounds, lo, 0.0);
-            band.size.width = px((hi - lo) * f32::from(bounds.size.width));
-            let shade = if mark.active { 0xffffff22 } else { 0xffffff10 };
-            window.paint_quad(fill(band, rgba(shade)));
-        }
-        if !fill_band || mark.recording {
-            for edge in [mark.lo, mark.hi] {
-                if (0.0..=1.0).contains(&edge) {
-                    window.paint_quad(fill(vertical(bounds, edge, 1.0), edge_color));
-                }
+        let lo = mark.lo.clamp(0.0, 1.0);
+        let hi = mark.hi.clamp(0.0, 1.0);
+        let mut band = vertical(bounds, lo, 0.0);
+        band.size.width = px((hi - lo) * width);
+        let veil = if mark.active { 0x33 } else { 0x26 };
+        window.paint_quad(fill(band, with_alpha(mark.color, veil)));
+        let px_frac = 1.0 / width.max(1.0);
+        // Outline outside the band: left of the low edge, right of the high one.
+        for (edge, outside) in [(mark.lo, mark.lo - px_frac), (mark.hi, mark.hi + px_frac)] {
+            if (0.0..=1.0).contains(&edge) {
+                window.paint_quad(fill(vertical(bounds, outside, 1.0), outline));
+                window.paint_quad(fill(vertical(bounds, edge, 1.0), rgb(mark.color)));
             }
         }
         if (0.0..=1.0).contains(&mark.tuned) {
-            let color = if mark.active { ACCENT } else { OTHER_VFO };
-            window.paint_quad(fill(vertical(bounds, mark.tuned, 1.0), rgb(color)));
+            window.paint_quad(fill(vertical(bounds, mark.tuned, 1.0), rgb(mark.color)));
         }
     }
 }
@@ -2462,7 +2437,7 @@ fn paint_spectrum(bounds: Bounds<Pixels>, db: &[f32], overlay: &Overlay, window:
         window.paint_path(path, rgb(TRACE));
     }
 
-    paint_vfos(bounds, &overlay.vfos, true, window);
+    paint_vfos(bounds, &overlay.vfos, window);
 }
 
 /// Draws the visible portion of the waterfall and the VFOs over `bounds`.
@@ -2484,5 +2459,5 @@ fn paint_waterfall(
         ),
     );
     let _ = window.paint_image(bounds, image_bounds, Corners::default(), image, 0, false);
-    paint_vfos(bounds, &overlay.vfos, false, window);
+    paint_vfos(bounds, &overlay.vfos, window);
 }

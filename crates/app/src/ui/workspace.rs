@@ -28,9 +28,10 @@ use crate::events::Panel;
 use crate::scope::ViewRange;
 use crate::tetra::{ActivityFilter, TrunkReport};
 use crate::ui::aviation::AviationView;
-use crate::ui::radio::{MAX_DB, MIN_DB, RadioView, bookmark_manager_overlay};
-use crate::ui::theme::{ACCENT, BACKGROUND, GREEN, GRID, OTHER_VFO, PANEL, TEXT, TEXT_DIM};
+use crate::ui::radio::{RadioView, bookmark_manager_overlay};
+use crate::ui::theme::{BACKGROUND, GRID, PANEL, TEXT};
 use crate::ui::trunking::TrunkingView;
+use crate::ui::vfo_bar::{source_readout, vfo_pills};
 use crate::ui::voice::VoiceView;
 use crate::ui::widgets::button;
 use crate::voice_settings::{
@@ -39,7 +40,7 @@ use crate::voice_settings::{
 };
 
 /// Maximum number of simultaneous VFOs.
-const MAX_VFOS: usize = 8;
+pub(crate) const MAX_VFOS: usize = 8;
 /// Tuning step with the mouse, in Hz.
 const TUNE_STEP_HZ: f64 = 100.0;
 /// Quiet time before the settings are written after the last change, in milliseconds.
@@ -305,6 +306,88 @@ pub(crate) struct VfoState {
     pub(crate) edacs: bool,
     /// Call to listen to among those followed by the trunk tracker; `None` = automatic.
     pub(crate) selected_call: Option<u16>,
+    /// Volume of its audio in the mix, from 0 to 1 (before the master volume).
+    pub(crate) volume: f32,
+    /// Its audio is left out of the mix.
+    pub(crate) muted: bool,
+}
+
+/// Step of the VFO volume for one notch of the mouse wheel over its pill.
+pub(crate) const VFO_VOLUME_STEP: f32 = 0.05;
+
+/// The VFO list as the engine wants it: every VFO not muted is listened to, with its volume;
+/// `active` is the selected one, followed by the trunking panels.
+pub(crate) fn vfo_specs(vfos: &[VfoState], active: usize) -> Vec<VfoSpec> {
+    vfos.iter()
+        .enumerate()
+        .map(|(index, vfo)| VfoSpec {
+            id: vfo.id,
+            config: vfo.config(),
+            listen: !vfo.muted,
+            volume: vfo.volume,
+            selected: index == active,
+            record: vfo.recording,
+            skip_silence: vfo.skip_silence,
+            voice_filter: vfo.voice_filter,
+            noise_blanker: vfo.nb_threshold(),
+            noise_reduction: vfo.nr_config(),
+            pocsag: vfo.pocsag,
+            aprs: vfo.aprs,
+            acars: vfo.acars,
+            flex: vfo.flex,
+            ism: vfo.ism,
+            tetra: vfo.tetra,
+            edacs: vfo.edacs,
+            selected_call: vfo.selected_call,
+        })
+        .collect()
+}
+
+/// A new VFO with the settings of `from` (tuning, voice processing, volume and mute), the
+/// decoders and the recording off, at `offset_hz`.
+pub(crate) fn added_vfo(from: &VfoState, id: u32, offset_hz: f64) -> VfoState {
+    VfoState {
+        id,
+        offset_hz,
+        recording: false,
+        pocsag: false,
+        aprs: false,
+        acars: false,
+        flex: false,
+        ism: false,
+        tetra: false,
+        edacs: false,
+        selected_call: None,
+        ..*from
+    }
+}
+
+/// The `[radio]` section saved for `vfo`, with the center frequency and the master volume.
+fn radio_config(center_freq_hz: f64, master_volume: f32, vfo: &VfoState) -> RadioConfig {
+    RadioConfig {
+        center_freq_hz,
+        vfo_offset_hz: vfo.offset_hz,
+        mode: vfo.kind.label().to_string(),
+        bandwidth_index: vfo.bandwidth_index,
+        squelch_dbfs: vfo.squelch_dbfs,
+        volume: master_volume,
+        skip_silence: vfo.skip_silence,
+        voice_filter: Some(vfo.voice_filter),
+        noise_blanker: vfo.noise_blanker,
+        nb_threshold_db: Some(vfo.nb_threshold_db),
+        noise_reduction: Some(vfo.nr.config_name().to_string()),
+        nr_level_db: Some(vfo.nr_level_db),
+        vfo_volume: Some(vfo.volume),
+        muted: vfo.muted,
+    }
+}
+
+/// A VFO volume from the settings: missing or invalid = full volume.
+fn saved_vfo_volume(volume: Option<f32>) -> f32 {
+    match volume {
+        Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+        _ => 1.0,
+    }
 }
 
 /// Parses the LCN table text (`1=866.025, 2=866.0375`) into entries in MHz.
@@ -413,8 +496,10 @@ pub struct Workspace {
     #[allow(dead_code)] // No extra state yet: it all lives in the workspace reports.
     pub(crate) voice: VoiceView,
     pub(crate) vfos: Vec<VfoState>,
-    /// Index in `vfos` of the one being listened to and modified by the commands.
+    /// Index in `vfos` of the selected one: the panels show it and the commands modify it.
     pub(crate) active: usize,
+    /// VFO whose volume bar is being dragged, if any.
+    pub(crate) pill_drag: Option<usize>,
     next_id: u32,
     pub(crate) status: HashMap<u32, VfoStatus>,
     pub(crate) audio: Option<AudioReport>,
@@ -444,7 +529,8 @@ pub struct Workspace {
     pub(crate) aprs_report: Option<AprsReport>,
     /// Latest ACARS aircraft table arrived from the engine.
     pub(crate) acars_report: Option<AcarsReport>,
-    /// Latest calls followed by the TETRA trunk tracker of the listening VFO.
+    /// Latest calls followed by the TETRA trunk tracker of the selected VFO (or the first TETRA
+    /// one).
     pub(crate) trunk_report: Option<TrunkReport>,
     /// Which activity kinds the Activity Stream shows.
     pub(crate) activity_filter: ActivityFilter,
@@ -452,7 +538,7 @@ pub struct Workspace {
     pub(crate) activity_selected: Option<(u64, String)>,
     /// Keyboard focus of the Activity Stream, so Ctrl+C reaches it after a click on a row.
     pub(crate) activity_focus: FocusHandle,
-    /// Latest EDACS tracker state of the listening VFO.
+    /// Latest EDACS tracker state of the selected VFO (or the first EDACS one).
     pub(crate) edacs_report: Option<EdacsReport>,
     /// Text-editing state of the EDACS LCN table (`1=866.025, 2=866.0375, ...`).
     pub(crate) edacs_table_input: Entity<InputState>,
@@ -551,27 +637,10 @@ impl Workspace {
     pub fn initial_vfos() -> Vec<VfoSpec> {
         let config = AppConfig::load();
         let state = Self::initial_state_from(&config.radio);
-        vec![VfoSpec {
-            id: state.id,
-            config: state.config(),
-            listen: true,
-            record: false,
-            skip_silence: state.skip_silence,
-            voice_filter: state.voice_filter,
-            noise_blanker: state.nb_threshold(),
-            noise_reduction: state.nr_config(),
-            pocsag: state.pocsag,
-            aprs: state.aprs,
-            acars: state.acars,
-            flex: state.flex,
-            ism: state.ism,
-            tetra: state.tetra,
-            edacs: state.edacs,
-            selected_call: state.selected_call,
-        }]
+        vfo_specs(&[state], 0)
     }
 
-    fn initial_state() -> VfoState {
+    pub(crate) fn initial_state() -> VfoState {
         VfoState {
             id: 1,
             offset_hz: 0.0,
@@ -593,12 +662,14 @@ impl Workspace {
             tetra: false,
             edacs: false,
             selected_call: None,
+            volume: 1.0,
+            muted: false,
         }
     }
 
     /// Applies the saved radio settings to a fresh VFO; missing or invalid values keep the
     /// defaults.
-    fn initial_state_from(radio: &RadioConfig) -> VfoState {
+    pub(crate) fn initial_state_from(radio: &RadioConfig) -> VfoState {
         let mut state = Self::initial_state();
         if radio.mode.is_empty() {
             return state;
@@ -632,6 +703,8 @@ impl Workspace {
         if let Some(db) = radio.nr_level_db {
             state.nr_level_db = clamp_nr_level(db);
         }
+        state.volume = saved_vfo_volume(radio.vfo_volume);
+        state.muted = radio.muted;
         state
     }
 
@@ -900,6 +973,7 @@ impl Workspace {
             voice,
             vfos: vec![initial_vfo],
             active: 0,
+            pill_drag: None,
             next_id: 2,
             status: HashMap::new(),
             audio: None,
@@ -996,20 +1070,7 @@ impl Workspace {
                 agc: self.gain == Gain::Auto,
                 manual_gain_db: self.manual_gain,
             },
-            radio: RadioConfig {
-                center_freq_hz: self.center_freq,
-                vfo_offset_hz: vfo.offset_hz,
-                mode: vfo.kind.label().to_string(),
-                bandwidth_index: vfo.bandwidth_index,
-                squelch_dbfs: vfo.squelch_dbfs,
-                volume: self.volume,
-                skip_silence: vfo.skip_silence,
-                voice_filter: Some(vfo.voice_filter),
-                noise_blanker: vfo.noise_blanker,
-                nb_threshold_db: Some(vfo.nb_threshold_db),
-                noise_reduction: Some(vfo.nr.config_name().to_string()),
-                nr_level_db: Some(vfo.nr_level_db),
-            },
+            radio: radio_config(self.center_freq, self.volume, vfo),
             edacs: EdacsConfig {
                 lcn_table: self.edacs_table_text.clone(),
             },
@@ -1228,7 +1289,7 @@ impl Workspace {
                 self.acars_report = Some(report);
             }
             // The engine sends the trunk tracker state at every update: it is taken as is
-            // (nothing when the listening VFO is not TETRA).
+            // (nothing when no VFO decodes TETRA).
             self.trunk_report = frame.trunk;
             self.edacs_report = frame.edacs;
             // A stopped source leaves the engine idle: the error stays on screen until the next
@@ -1259,32 +1320,43 @@ impl Workspace {
         }
     }
 
-    /// Sends the engine the updated VFO list: the active one is the one being listened to.
+    /// Sends the engine the updated VFO list: every VFO not muted is listened to, the active
+    /// one is the selected one.
     fn send_vfo(&self) {
-        let specs = self
-            .vfos
-            .iter()
-            .enumerate()
-            .map(|(index, vfo)| VfoSpec {
-                id: vfo.id,
-                config: vfo.config(),
-                listen: index == self.active,
-                record: vfo.recording,
-                skip_silence: vfo.skip_silence,
-                voice_filter: vfo.voice_filter,
-                noise_blanker: vfo.nb_threshold(),
-                noise_reduction: vfo.nr_config(),
-                pocsag: vfo.pocsag,
-                aprs: vfo.aprs,
-                acars: vfo.acars,
-                flex: vfo.flex,
-                ism: vfo.ism,
-                tetra: vfo.tetra,
-                edacs: vfo.edacs,
-                selected_call: vfo.selected_call,
-            })
-            .collect();
+        let specs = vfo_specs(&self.vfos, self.active);
         let _ = self.engine.commands.send(Command::Vfos(specs));
+    }
+
+    /// Selects a VFO: the Tuning, Gain/Volume/Squelch, Voice and Decoders panels and the
+    /// trunking panels show it.
+    pub(crate) fn select_vfo(&mut self, index: usize) {
+        if index < self.vfos.len() && index != self.active {
+            self.active = index;
+            self.send_vfo();
+            self.schedule_save();
+        }
+    }
+
+    /// Mutes or unmutes a VFO.
+    pub(crate) fn toggle_mute(&mut self, index: usize) {
+        if let Some(vfo) = self.vfos.get_mut(index) {
+            vfo.muted = !vfo.muted;
+            self.send_vfo();
+            self.schedule_save();
+        }
+    }
+
+    /// Sets the volume of a VFO in the mix, clamped to 0..1.
+    pub(crate) fn set_vfo_volume(&mut self, index: usize, volume: f32) {
+        let Some(vfo) = self.vfos.get_mut(index) else {
+            return;
+        };
+        let volume = volume.clamp(0.0, 1.0);
+        if volume != vfo.volume {
+            vfo.volume = volume;
+            self.send_vfo();
+            self.schedule_save();
+        }
     }
 
     /// Adds a VFO at the center of the view, with the settings of the active one.
@@ -1292,18 +1364,8 @@ impl Workspace {
         if self.vfos.len() >= MAX_VFOS {
             return;
         }
-        let mut vfo = self.vfos[self.active];
-        vfo.id = self.next_id;
-        vfo.recording = false;
-        vfo.pocsag = false;
-        vfo.aprs = false;
-        vfo.acars = false;
-        vfo.flex = false;
-        vfo.ism = false;
-        vfo.tetra = false;
-        vfo.edacs = false;
-        vfo.selected_call = None;
-        vfo.offset_hz = self.radio.view_range.freq_at(0.5);
+        let offset = self.radio.view_range.freq_at(0.5);
+        let vfo = added_vfo(&self.vfos[self.active], self.next_id, offset);
         self.next_id += 1;
         self.vfos.push(vfo);
         self.active = self.vfos.len() - 1;
@@ -1854,19 +1916,6 @@ impl Workspace {
 
     fn status(&self) -> String {
         let info = &self.source_info;
-        let vfo = &self.vfos[self.active];
-        let live = self.status.get(&vfo.id);
-        let squelch = match (vfo.squelch_dbfs, live.is_some_and(|s| s.squelch_open)) {
-            (None, _) => "squelch off",
-            (Some(_), true) => "squelch open",
-            (Some(_), false) => "squelch closed",
-        };
-        // Only in WFM: says whether the station transmits in stereo.
-        let stereo = match (vfo.config().mode, live.is_some_and(|s| s.stereo)) {
-            (Mode::Wfm, true) => "   stereo",
-            (Mode::Wfm, false) => "   mono",
-            _ => "",
-        };
         let cursor = match self.radio.cursor_hz {
             Some(hz) => format!("{:.4} MHz", (self.center_freq + hz) / 1e6),
             None => "-".to_string(),
@@ -1913,15 +1962,10 @@ impl Workspace {
                 a.correction_ppm, a.underruns, a.dropped
             )
         });
+        // Source, S-meter and level are drawn by `source_readout`; number, level and squelch of
+        // each VFO are on its pill.
         format!(
-            "VFO {}/{}   {:.4} MHz   level {:.1} dBFS   {}{}   |   cursor {}   zoom {:.1}x   |   \
-             audio {}{}   |   {:.0} rows/s   {:.0} renders/s{}{}{}",
-            self.active + 1,
-            self.vfos.len(),
-            (self.center_freq + vfo.offset_hz) / 1e6,
-            live.map_or(MIN_DB, |s| s.level_dbfs),
-            squelch,
-            stereo,
+            "|   cursor {}   zoom {:.1}x   |   audio {}{}   |   {:.0} rows/s   {:.0} renders/s{}{}{}",
             cursor,
             self.radio.view_range.zoom_factor(),
             self.engine
@@ -1937,23 +1981,8 @@ impl Workspace {
         )
     }
 
-    /// Persistent top bar: source (with live/playback dot), S-meter and the view selector.
+    /// Persistent top bar: one pill per VFO (with "+" to add one) and the view selector.
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
-        let info = &self.source_info;
-        let level = self
-            .status
-            .get(&self.vfos[self.active].id)
-            .map_or(MIN_DB, |s| s.level_dbfs);
-        let frac = ((level - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0);
-        let fill_color = if frac < 0.5 {
-            GREEN
-        } else if frac < 0.75 {
-            OTHER_VFO
-        } else {
-            ACCENT
-        };
-        let dot = if info.live { GREEN } else { OTHER_VFO };
-
         let mut bar = div()
             .flex()
             .items_center()
@@ -1962,27 +1991,9 @@ impl Workspace {
             .py_1()
             .bg(rgb(PANEL))
             .border_b_1()
-            .border_color(rgb(GRID));
-
-        bar = bar
-            .child(div().text_color(rgb(dot)).child("●"))
-            .child(div().child(info.name.clone()));
-
-        bar = bar
-            .child(div().w(px(16.0)))
-            .child(div().text_color(rgb(TEXT_DIM)).child("S"))
-            .child(
-                div()
-                    .w(px(120.0))
-                    .h(px(8.0))
-                    .bg(rgb(GRID))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .child(div().h(px(8.0)).w(px(120.0 * frac)).bg(rgb(fill_color))),
-            )
-            .child(div().child(format!("{level:.1} dBFS")));
-
-        bar = bar.child(div().flex_1());
+            .border_color(rgb(GRID))
+            .child(vfo_pills(self, cx))
+            .child(div().flex_1());
 
         for view in AppView::ALL {
             bar = bar.child(button(
@@ -1998,15 +2009,25 @@ impl Workspace {
         bar
     }
 
-    /// Bottom status bar: the same readout that used to sit in the Radio view body.
+    /// Bottom status bar: source, S-meter and dBFS of the selected VFO on the left, then
+    /// cursor, zoom, audio and frame rates.
     fn status_bar(&self) -> Div {
         div()
+            .flex()
+            .items_center()
+            .gap_3()
             .px_3()
             .py_1()
             .bg(rgb(PANEL))
             .border_t_1()
             .border_color(rgb(GRID))
-            .child(self.status())
+            .child(source_readout(self))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.status()),
+            )
     }
 }
 
@@ -2047,7 +2068,82 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{manual_gain_default, snap_gain};
+    use super::{
+        VfoState, Workspace, added_vfo, manual_gain_default, radio_config, saved_vfo_volume,
+        snap_gain, vfo_specs,
+    };
+    use crate::config::RadioConfig;
+
+    fn vfo(id: u32, volume: f32, muted: bool) -> VfoState {
+        VfoState {
+            id,
+            volume,
+            muted,
+            ..Workspace::initial_state()
+        }
+    }
+
+    #[test]
+    fn every_vfo_not_muted_is_listened_to_with_its_volume() {
+        let vfos = [vfo(1, 1.0, false), vfo(2, 0.4, true), vfo(3, 0.7, false)];
+        let specs = vfo_specs(&vfos, 2);
+        let listen: Vec<bool> = specs.iter().map(|s| s.listen).collect();
+        assert_eq!(listen, [true, false, true]);
+        let volume: Vec<f32> = specs.iter().map(|s| s.volume).collect();
+        assert_eq!(volume, [1.0, 0.4, 0.7]);
+        let selected: Vec<bool> = specs.iter().map(|s| s.selected).collect();
+        assert_eq!(
+            selected,
+            [false, false, true],
+            "only the active one is selected"
+        );
+        assert_eq!(specs.iter().map(|s| s.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn add_vfo_copies_volume_and_mute_but_not_decoders_or_recording() {
+        let mut from = vfo(1, 0.35, true);
+        from.tetra = true;
+        from.recording = true;
+        from.selected_call = Some(7);
+        from.nr_level_db = 21.0;
+        let new = added_vfo(&from, 9, 12_500.0);
+        assert_eq!((new.id, new.offset_hz), (9, 12_500.0));
+        assert_eq!((new.volume, new.muted), (0.35, true));
+        assert_eq!(new.nr_level_db, 21.0);
+        assert!(!new.tetra && !new.recording);
+        assert_eq!(new.selected_call, None);
+    }
+
+    #[test]
+    fn volume_and_mute_come_back_from_the_settings() {
+        let radio = RadioConfig {
+            mode: "NFM".to_string(),
+            vfo_volume: Some(0.25),
+            muted: true,
+            ..RadioConfig::default()
+        };
+        let state = Workspace::initial_state_from(&radio);
+        assert_eq!((state.volume, state.muted), (0.25, true));
+        // A fresh file: full volume, not muted.
+        let state = Workspace::initial_state_from(&RadioConfig::default());
+        assert_eq!((state.volume, state.muted), (1.0, false));
+        assert_eq!(saved_vfo_volume(None), 1.0);
+        assert_eq!(saved_vfo_volume(Some(f32::NAN)), 1.0);
+        assert_eq!(saved_vfo_volume(Some(1.7)), 1.0);
+        assert_eq!(saved_vfo_volume(Some(-0.2)), 0.0);
+        // What is saved comes back the same.
+        let mut vfo = Workspace::initial_state();
+        vfo.volume = 0.4;
+        vfo.muted = true;
+        let saved = radio_config(145e6, 0.7, &vfo);
+        assert_eq!(
+            (saved.vfo_volume, saved.muted, saved.volume),
+            (Some(0.4), true, 0.7)
+        );
+        let back = Workspace::initial_state_from(&saved);
+        assert_eq!((back.volume, back.muted), (0.4, true));
+    }
 
     #[test]
     fn leaving_agc_restores_a_usable_gain() {
