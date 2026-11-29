@@ -124,6 +124,8 @@ pub fn sdu_line(s: &TmSdu, sysinfo: Option<&SysInfo>, bits: bool) -> String {
     let llc = match (&s.llc, s.encrypted()) {
         (Some(l), _) => l.summary(),
         (None, true) => "encrypted content".into(),
+        // A MAC-RESOURCE that only carries a slot grant has no TM-SDU.
+        (None, false) if s.bits.is_empty() => "no TM-SDU".into(),
         (None, false) => "LLC unreadable".into(),
     };
     let l3 =

@@ -128,7 +128,7 @@ pub fn sds_event(sds: &SdsData, freq_hz: f64, unix_s: u64) -> Event {
     let to = sds
         .destination
         .map_or_else(|| "-".to_string(), |p| p.to_string());
-    let (content, notes) = match (&sds.tl, sds.status()) {
+    let (content, notes) = match (&sds.tl, sds.user_data_16()) {
         (Some(tl), _) => {
             let notes = match tl.payload {
                 SdsPayload::Binary => format!("protocol 0x{:02X}", tl.protocol_id),
@@ -136,7 +136,7 @@ pub fn sds_event(sds: &SdsData, freq_hz: f64, unix_s: u64) -> Event {
             };
             (tl.summary(), notes)
         }
-        (None, Some(status)) => (format!("status 0x{status:04X}"), String::new()),
+        (None, Some(value)) => (format!("user data 0x{value:04X}"), String::new()),
         (None, None) => (String::new(), format!("{} bits", sds.data.len())),
     };
     Event {

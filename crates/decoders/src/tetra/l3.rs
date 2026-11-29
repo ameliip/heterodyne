@@ -168,7 +168,8 @@ const UPDATE_TYPE_NAMES: [&str; 8] = [
     "MS disabled",
 ];
 
-/// Type 3 element: identifier, repetition and content bits.
+/// Type 3 or type 4 element: identifier, number of repetitions (1 for a type 3 element) and
+/// content bits (for a type 4 element, without the 6-bit repetition count).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Type3Element {
     pub identifier: u8,
@@ -176,23 +177,44 @@ pub struct Type3Element {
     pub payload: Vec<u8>,
 }
 
+/// Names of the MM type 3/4 element identifiers (16.10.51).
 const TYPE3_NAMES: [&str; 16] = [
     "reserved",
-    "default group lifetime",
+    "default group attachment lifetime",
     "new registered area",
-    "group position request",
+    "security downlink",
     "group report response",
-    "group position accept",
-    "MS DM address",
-    "downlink group identity",
-    "uplink group identity",
-    "uplink authentication",
-    "downlink authentication",
+    "group identity location accept",
+    "DM-MS address",
+    "group identity downlink",
+    "group identity uplink",
+    "authentication uplink",
+    "authentication downlink",
+    "reserved 11",
+    "group identity security related information",
+    "cell type control",
+    "reserved 14",
+    "proprietary",
+];
+
+/// Names of the CMCE type 3 element identifiers (14.8.49).
+const CMCE_TYPE3_NAMES: [&str; 16] = [
+    "reserved",
+    "DTMF",
+    "external subscriber number",
+    "facility",
+    "poll response addresses",
+    "temporary address",
+    "DM-MS address",
+    "reserved 7",
+    "reserved 8",
+    "reserved 9",
+    "reserved 10",
     "reserved 11",
     "reserved 12",
     "reserved 13",
     "reserved 14",
-    "owner",
+    "proprietary",
 ];
 
 impl Type3Element {
@@ -201,9 +223,12 @@ impl Type3Element {
     }
 
     pub fn summary(&self) -> String {
+        self.summary_named(self.name())
+    }
+
+    fn summary_named(&self, name: &str) -> String {
         format!(
-            "{} (type {} rep {} {} bits)",
-            self.name(),
+            "{name} (type {} rep {} {} bits)",
             self.identifier,
             self.repeat,
             self.payload.len()
@@ -211,11 +236,22 @@ impl Type3Element {
     }
 }
 
-/// A type 3 element from the stream; `None` if missing or truncated.
-fn type3_element(r: &mut Reader) -> Option<Type3Element> {
+/// A type 3 or 4 element from the stream (14.8, 16.10): the M-bit (0 ends the list),
+/// identifier (4 bits), length (11 bits) and content; the identifiers in `type4` are type 4
+/// elements, whose length includes the 6-bit repetition count. `None` at the end of the list
+/// or if the element is truncated.
+fn type3_element(r: &mut Reader, type4: &[u8]) -> Option<Type3Element> {
+    if !r.flag()? {
+        return None;
+    }
     let identifier = r.take(4)? as u8;
-    let length = r.take(11)? as usize;
-    let repeat = r.take(6)? as u8;
+    let mut length = r.take(11)? as usize;
+    let repeat = if type4.contains(&identifier) {
+        length = length.checked_sub(6)?;
+        r.take(6)? as u8
+    } else {
+        1
+    };
     let payload = r.rest().get(..length)?.to_vec();
     r.skip(length)?;
     Some(Type3Element {
@@ -225,22 +261,25 @@ fn type3_element(r: &mut Reader) -> Option<Type3Element> {
     })
 }
 
-/// All the type 3 elements that remain.
-fn type3_list(r: &mut Reader) -> Vec<Type3Element> {
+/// The type 3 and 4 elements that follow (after an O-bit set to 1).
+fn type3_list(r: &mut Reader, type4: &[u8]) -> Vec<Type3Element> {
     let mut out = Vec::new();
-    while r.remaining() >= 21 {
-        let Some(element) = type3_element(r) else {
-            break;
-        };
+    while let Some(element) = type3_element(r, type4) {
         out.push(element);
     }
     out
 }
 
-/// Group identity in a type 3 element: GSSI (with extension) or VGSSI.
+/// Type 4 elements of the downlink MM PDUs (16.10): new registered area, group identity
+/// downlink, group identity security related information.
+const MM_TYPE4: [u8; 3] = [2, 7, 12];
+
+/// Group identity downlink (16.10.22), one of the repetitions of the type 4 element:
+/// attachment (lifetime and class of usage) or detachment, then GSSI (with extension) or
+/// VGSSI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupIdentity {
-    /// True for detach, false for attach.
+    /// True for attach, false for detach.
     pub attach: bool,
     pub gssi: u32,
     pub extension: Option<u32>,
@@ -248,14 +287,20 @@ pub struct GroupIdentity {
 }
 
 impl GroupIdentity {
-    fn parse(bits: &[u8]) -> Option<GroupIdentity> {
-        let mut r = Reader::new(bits);
+    fn read(r: &mut Reader) -> Option<GroupIdentity> {
         let attach = !r.flag()?;
+        // Attachment: lifetime (2) and class of usage (3); detachment: type (2).
+        r.skip(if attach { 5 } else { 2 })?;
         let (gssi, extension, vgssi) = match r.take(2)? {
             0 => (r.take(24)?, None, false),
             1 => (r.take(24)?, Some(r.take(24)?), false),
             2 => (r.take(24)?, None, true),
-            _ => return None,
+            _ => {
+                // GSSI, extension and VGSSI: the VGSSI is dropped.
+                let g = (r.take(24)?, Some(r.take(24)?), false);
+                r.skip(24)?;
+                g
+            }
         };
         Some(GroupIdentity {
             attach,
@@ -263,6 +308,14 @@ impl GroupIdentity {
             extension,
             vgssi,
         })
+    }
+
+    /// The repetitions of a group identity downlink element.
+    fn list(e: &Type3Element) -> Vec<GroupIdentity> {
+        let mut r = Reader::new(&e.payload);
+        (0..e.repeat)
+            .map_while(|_| GroupIdentity::read(&mut r))
+            .collect()
     }
 }
 
@@ -458,7 +511,7 @@ impl Mm {
             ),
             _ => Mm::Other {
                 pdu_type,
-                elements: type3_list(r),
+                elements: Vec::new(),
             },
         }
     }
@@ -479,11 +532,10 @@ fn accept(r: &mut Reader) -> Option<LocationUpdateAccept> {
         a.ssi = r.optional(24)?;
         a.address_extension = r.optional(24)?;
         a.subscriber_class = r.optional(16)?.map(|v| v as u16);
-        a.energy_saving_mode = r.optional(3)?.map(|v| v as u8);
-        a.scch_info = r.optional(14)?.map(|v| v as u16);
-        if r.flag()? {
-            a.elements = type3_list(r);
-        }
+        // Energy saving information (14 bits): the mode is in the first 3.
+        a.energy_saving_mode = r.optional(14)?.map(|v| (v >> 11) as u8);
+        a.scch_info = r.optional(6)?.map(|v| v as u16);
+        a.elements = type3_list(r, &MM_TYPE4);
     }
     Some(a)
 }
@@ -508,26 +560,27 @@ fn attach(r: &mut Reader) -> Option<AttachDetach> {
         elements: Vec::new(),
     };
     if r.flag()? {
-        a.elements = type3_list(r);
+        a.elements = type3_list(r, &MM_TYPE4);
         a.groups = a
             .elements
             .iter()
             .filter(|e| e.identifier == 7)
-            .filter_map(|e| GroupIdentity::parse(&e.payload))
+            .flat_map(GroupIdentity::list)
             .collect();
     }
     Some(a)
 }
 
 fn ack(r: &mut Reader) -> Option<AttachDetachAck> {
-    let accept = r.flag()?;
+    // Group identity accept/reject: 0 accepted.
+    let accept = !r.flag()?;
     r.skip(1)?;
     let mut a = AttachDetachAck {
         accept,
         elements: Vec::new(),
     };
     if r.flag()? {
-        a.elements = type3_list(r);
+        a.elements = type3_list(r, &MM_TYPE4);
     }
     Some(a)
 }
@@ -543,7 +596,11 @@ impl Facility {
         if self.elements.is_empty() {
             return "facility without elements".to_string();
         }
-        let list: Vec<String> = self.elements.iter().map(Type3Element::summary).collect();
+        let list: Vec<String> = self
+            .elements
+            .iter()
+            .map(|e| e.summary_named(CMCE_TYPE3_NAMES[usize::from(e.identifier & 15)]))
+            .collect();
         format!("facility {}", list.join(", "))
     }
 }
@@ -633,8 +690,9 @@ pub struct SdsData {
 }
 
 impl SdsData {
-    /// A status SDS: the 16 user-defined bits, when there is no SDS-TL header.
-    pub fn status(&self) -> Option<u16> {
+    /// The 16 bits of user-defined data 1 (short data type 1). It is not a pre-coded
+    /// status: that travels in a D-STATUS.
+    pub fn user_data_16(&self) -> Option<u16> {
         if self.data_type != 0 || self.data.len() < 16 {
             return None;
         }
@@ -672,6 +730,7 @@ impl SdsCoding {
 pub struct LocationReport {
     pub latitude: f64,
     pub longitude: f64,
+    /// Altitude field (12 bits: type and coded value), not converted to metres.
     pub altitude: Option<u16>,
     /// Speed in km/h, when the speed type expresses it.
     pub speed_kmh: Option<f64>,
@@ -733,10 +792,9 @@ impl SdsTl {
             forward: None,
             payload: SdsPayload::Binary,
         };
-        let base = protocol_id & 0x7f;
         if protocol_id & 0x80 == 0 {
             // Without an SDS-TL header the "plain" text or position remains.
-            tl.payload = payload(&mut r, base);
+            tl.payload = payload(&mut r, protocol_id);
             return Some(tl);
         }
         let message_type = r.take(4)? as u8;
@@ -752,11 +810,16 @@ impl SdsTl {
                     let kind = r.take(3)? as u8;
                     tl.forward = forward(&mut r, kind);
                 }
-                tl.payload = payload(&mut r, base);
+                tl.payload = payload(&mut r, protocol_id);
             }
             1 | 2 => {
+                // SDS-REPORT: acknowledgement required, 2 reserved, storage control; SDS-ACK
+                // has none of them. Then delivery status and message reference (29.4.2).
+                if message_type == 1 {
+                    r.skip(4)?;
+                }
+                let status = r.take(8).map(|v| v as u8);
                 tl.message_reference = Some(r.take(8)? as u8);
-                let status = r.take(2).map(|v| v as u8);
                 tl.payload = SdsPayload::Report {
                     message_type,
                     reference: tl.message_reference,
@@ -790,7 +853,7 @@ impl SdsTl {
             } => format!(
                 "reference {}{}",
                 reference.map_or_else(|| "-".to_string(), |r| r.to_string()),
-                status.map_or(String::new(), |s| format!("  outcome {s}"))
+                status.map_or(String::new(), |s| format!("  outcome 0x{s:02X}"))
             ),
             SdsPayload::Binary => {
                 format!("protocol 0x{:02X}, uninterpreted data", self.protocol_id)
@@ -811,7 +874,8 @@ impl fmt::Display for LocationReport {
             self.longitude.abs()
         )?;
         if let Some(altitude) = self.altitude {
-            write!(f, "  altitude {altitude} m")?;
+            // Altitude type and 11-bit coded value, as on the channel.
+            write!(f, "  altitude code {altitude}")?;
         }
         if let Some(speed) = self.speed_kmh {
             write!(f, "  {speed:.0} km/h")?;
@@ -823,11 +887,13 @@ impl fmt::Display for LocationReport {
     }
 }
 
-/// SDS-TL content without a header: "plain" text or position.
-fn payload(r: &mut Reader, base: u8) -> SdsPayload {
-    match base {
-        0x02 | 0x09 => text(r).unwrap_or(SdsPayload::Binary),
-        0x03 | 0x0a => location(r).unwrap_or(SdsPayload::Binary),
+/// SDS content by protocol identifier (29.5.1): text messaging (simple 0x02 and 0x09,
+/// with SDS-TL 0x82 and 0x89) and LIP (0x0A). The simple location system (0x03, 0x83) is not
+/// LIP and stays uninterpreted.
+fn payload(r: &mut Reader, protocol_id: u8) -> SdsPayload {
+    match protocol_id {
+        0x02 | 0x09 | 0x82 | 0x89 => text(r, protocol_id & 0x80 != 0).unwrap_or(SdsPayload::Binary),
+        0x0a => location(r).unwrap_or(SdsPayload::Binary),
         _ => SdsPayload::Binary,
     }
 }
@@ -842,9 +908,10 @@ fn forward(r: &mut Reader, kind: u8) -> Option<Party> {
     }
 }
 
-/// SDS-TL text: optional timestamp, coding (7 bit, UCS-2 or 8 bit), text.
-fn text(r: &mut Reader) -> Option<SdsPayload> {
-    let has_timestamp = r.flag()?;
+/// SDS text: timestamp flag (a fill bit in simple text messaging), coding (7 bit, UCS-2 or
+/// 8 bit), optional timestamp, text.
+fn text(r: &mut Reader, sds_tl: bool) -> Option<SdsPayload> {
+    let has_timestamp = r.flag()? && sds_tl;
     let coding_bits = r.take(7)? as u8;
     let timestamp = if has_timestamp { r.take(24) } else { None };
     let bits = r.rest();
@@ -924,13 +991,14 @@ fn ucs2(bits: &[u8]) -> String {
     out
 }
 
+/// 8-bit text: ISO 8859-1 (coding 1, Latin 1); the other 8-bit codings (other ISO 8859
+/// parts) are shown with the same table.
 fn eight_bit(bits: &[u8]) -> String {
-    let bytes: Vec<u8> = bits
-        .chunks_exact(8)
+    bits.chunks_exact(8)
         .map(|c| c.iter().fold(0u8, |a, &b| a << 1 | (b & 1)))
         .take_while(|&b| b != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+        .map(char::from)
+        .collect()
 }
 
 /// "Plain" position or LIP (EN 300 392-2, 29.6): short or long report.
@@ -949,52 +1017,59 @@ fn short_location(r: &mut Reader) -> Option<SdsPayload> {
     let latitude = coordinate(r.take(24)?, 24);
     let position_error = r.take(3)? as u8;
     let speed = speed(r.take(7)?);
+    // 127: speed unknown.
     let direction = r.take(4)? as f64 * 22.5;
     r.flag()?;
     Some(SdsPayload::Location(LocationReport {
         latitude,
         longitude,
         altitude: None,
-        speed_kmh: Some(speed),
+        speed_kmh: speed,
         direction: Some(direction),
         time_elapsed: Some(time_elapsed),
         position_error: Some(position_error),
     }))
 }
 
-/// Long LIP: time, position shape (point, circle, ellipse, arc), speed.
+/// Long LIP (TS 100 392-18-1, 6.2.2): PDU type extension 3 (long location report), time,
+/// location shape, velocity.
 fn long_location(r: &mut Reader) -> Option<SdsPayload> {
-    let extension = r.take(4)?;
-    if extension != 1 {
+    if r.take(4)? != 3 {
         return None;
     }
     let time_elapsed = match r.take(2)? {
         0 => None,
         1 => Some(r.take(2)? as u16),
-        2 => Some(r.take(22)? as u16),
-        _ => return None,
-    };
-    let shape = r.take(4)? as u8;
-    let (longitude, latitude, altitude, uncertainty, position_error) = match shape {
-        1 | 5 | 11 => {
-            let longitude = coordinate(r.take(25)?, 25);
-            let latitude = coordinate(r.take(24)?, 24);
-            let altitude = (shape == 5).then(|| r.take(12)).flatten().map(|v| v as u16);
-            let position_error = (shape == 11).then(|| r.take(3)).flatten().map(|v| v as u8);
-            (longitude, latitude, altitude, None, position_error)
-        }
-        2 | 6 | 7 => {
-            let longitude = coordinate(r.take(25)?, 25);
-            let latitude = coordinate(r.take(24)?, 24);
-            let uncertainty = Some(r.take(7)? as u8);
-            let altitude = (shape != 2).then(|| r.take(12)).flatten().map(|v| v as u16);
-            if shape == 7 {
-                r.take(3)?;
-            }
-            (longitude, latitude, altitude, uncertainty, None)
+        // Time of position (day, hour, minute, second): not an elapsed time.
+        2 => {
+            r.skip(22)?;
+            None
         }
         _ => return None,
     };
+    let shape = r.take(4)?;
+    // Bits after latitude and longitude, by shape (uncertainties, axes, angles, altitude).
+    let (altitude_at, position_error_at, extra) = match shape {
+        1 => (None, None, 0),
+        2 => (None, None, 6),
+        3 => (None, None, 6 + 6 + 8 + 3),
+        4 => (Some(0), None, 12),
+        5 => (Some(6), None, 6 + 12),
+        6 => (Some(6 + 6 + 8), None, 6 + 6 + 8 + 12 + 3),
+        7 => (Some(6), None, 6 + 12 + 3),
+        9 => (None, None, 16 + 16 + 8 + 8 + 3),
+        10 => (None, Some(0), 3),
+        _ => return None,
+    };
+    let longitude = coordinate(r.take(25)?, 25);
+    let latitude = coordinate(r.take(24)?, 24);
+    let mut extra_bits = Reader::new(r.rest().get(..extra)?);
+    r.skip(extra)?;
+    let altitude = altitude_at.and_then(|at| {
+        extra_bits.skip(at)?;
+        extra_bits.take(12).map(|v| v as u16)
+    });
+    let position_error = position_error_at.and_then(|_| extra_bits.take(3).map(|v| v as u8));
     let speed = velocity(r)?;
     Some(SdsPayload::Location(LocationReport {
         latitude,
@@ -1003,37 +1078,30 @@ fn long_location(r: &mut Reader) -> Option<SdsPayload> {
         speed_kmh: speed,
         direction: None,
         time_elapsed,
-        position_error: position_error.or(uncertainty),
+        position_error,
     }))
 }
 
-/// LIP speed: 3-bit type and variable-length value.
+/// LIP velocity: 3-bit type and data; the horizontal speed is always the first 7 bits.
 fn velocity(r: &mut Reader) -> Option<Option<f64>> {
-    let kind = r.take(3)? as usize;
-    let value = match kind {
+    let bits = match r.take(3)? {
         0 => return Some(None),
-        1 => r.take(7)?,
-        2 => r.take(10)?,
-        3 => r.take(15)?,
-        4 => r.take(21)?,
-        5 => r.take(15)?,
-        6 => r.take(21)?,
-        7 => (r.take(16)? << 16) | r.take(16)?,
-        _ => return None,
+        1 => 7,
+        2 => 10,
+        3 | 5 => 15,
+        4 | 6 => 21,
+        _ => 32,
     };
-    Some(Some(if kind == 1 {
-        speed(value)
-    } else {
-        f64::from(value)
-    }))
+    let value = r.take(bits)?;
+    Some(speed(value >> (bits - 7)))
 }
 
-/// TETRA speed value: linear km/h below 29, then a logarithmic scale.
-fn speed(value: u32) -> f64 {
-    if value < 29 {
-        f64::from(value)
-    } else {
-        16.0 * 1.038f64.powi(value as i32 - 13)
+/// TETRA speed value: linear km/h below 29, then a logarithmic scale; 127 is unknown.
+fn speed(value: u32) -> Option<f64> {
+    match value {
+        0..=28 => Some(f64::from(value)),
+        127 => None,
+        _ => Some(16.0 * 1.038f64.powi(value as i32 - 13)),
     }
 }
 
@@ -1088,14 +1156,15 @@ impl Cmce {
                 let permission = r.flag()?;
                 let priority = r.take(4)? as u8;
                 let (mut notification, mut temporary, mut calling) = (None, None, None);
+                let mut facility = Vec::new();
                 if r.flag()? {
                     notification = r.optional(6)?.map(|v| v as u8);
                     temporary = r.optional(24)?;
                     if r.flag()? {
                         calling = Some(Party::read(r)?);
                     }
+                    facility = type3_list(r, &[]);
                 }
-                let facility = type3_list(r);
                 Cmce::Setup(Setup {
                     call,
                     timeout,
@@ -1138,8 +1207,8 @@ impl Cmce {
                     c.service = r.optional(8)?.map(|v| BasicService(v as u8));
                     c.temporary = r.optional(24)?;
                     c.notification = r.optional(6)?.map(|v| v as u8);
+                    c.facility = type3_list(r, &[]);
                 }
-                c.facility = type3_list(r);
                 Cmce::Connect(c)
             }
             11 => {
@@ -1200,7 +1269,11 @@ impl Cmce {
                 }))
             }
             16 => Cmce::Facility(Facility {
-                elements: type3_list(r),
+                elements: if r.flag()? {
+                    type3_list(r, &[])
+                } else {
+                    Vec::new()
+                },
             }),
             t => Cmce::Other {
                 pdu_type: t,
@@ -1289,9 +1362,9 @@ impl Cmce {
             ),
             Cmce::SdsData(d) => {
                 let to = d.destination.map_or(String::new(), |p| format!("  to {p}"));
-                let detail = match (&d.tl, d.status()) {
+                let detail = match (&d.tl, d.user_data_16()) {
                     (Some(tl), _) => tl.summary(),
-                    (None, Some(status)) => format!("status 0x{status:04X}"),
+                    (None, Some(value)) => format!("user data 0x{value:04X}"),
                     (None, None) => format!("{} uninterpreted bits", d.data.len()),
                 };
                 format!(
@@ -1664,6 +1737,28 @@ mod tests {
         let Cmce::Setup(s) = c else { panic!() };
         assert!(s.service.group() && s.duplex && !s.hook);
         assert_eq!(s.timeout, 3);
+        // With a facility element after the calling party, and without the O-bit (then
+        // nothing follows the priority, whatever the bits look like).
+        let element = |b: &mut Vec<u8>| {
+            push(b, 1, 1);
+            push(b, 3, 4);
+            push(b, 8, 11);
+            push(b, 0x5a, 8);
+            push(b, 0, 1);
+        };
+        let mut f = b[..b.len() - 1].to_vec();
+        element(&mut f);
+        let Some(L3::Cmce(Cmce::Setup(s))) = L3::parse(&f) else {
+            panic!()
+        };
+        assert_eq!((s.calling, s.facility.len()), (Some(Party::Ssi(2001)), 1));
+        let mut f = b[..43].to_vec();
+        f.push(0);
+        element(&mut f);
+        let Some(L3::Cmce(Cmce::Setup(s))) = L3::parse(&f) else {
+            panic!()
+        };
+        assert_eq!((s.priority, s.calling, s.facility.len()), (5, None, 0));
 
         let mut b = Vec::new();
         push(&mut b, 2, 3);
@@ -1728,7 +1823,7 @@ mod tests {
             "D-SDS-DATA  from SSI 123456  type 4  text \"Hi\" (8 bit)"
         );
 
-        // A status SDS: 16 user-defined bits, without an SDS-TL header.
+        // User-defined data 1: 16 bits, without an SDS-TL header (not a status).
         let mut b = Vec::new();
         push(&mut b, 2, 3);
         push(&mut b, 15, 5);
@@ -1739,10 +1834,10 @@ mod tests {
         let L3::Cmce(Cmce::SdsData(d)) = L3::parse(&b).unwrap() else {
             panic!()
         };
-        assert_eq!(d.status(), Some(0x1234));
+        assert_eq!(d.user_data_16(), Some(0x1234));
         assert_eq!(
             Cmce::SdsData(d).summary(),
-            "D-SDS-DATA  from SSI 2002  type 1  status 0x1234"
+            "D-SDS-DATA  from SSI 2002  type 1  user data 0x1234"
         );
 
         // A short LIP: 45° N, 90° E, error 2, stationary.
@@ -1752,11 +1847,9 @@ mod tests {
         push(&mut b, 1, 2);
         push(&mut b, 13_916_602, 24);
         push(&mut b, 3, 2);
-        push(&mut b, 92, 11);
-        let bytes: [u8; 3] = [0x83, 0x00, 0x01];
-        for byte in bytes {
-            push(&mut b, u64::from(byte), 8);
-        }
+        push(&mut b, 76, 11);
+        // LIP (protocol 0x0A, without an SDS-TL header), short location report.
+        push(&mut b, 0x0a, 8);
         push(&mut b, 0, 2);
         push(&mut b, 0, 2);
         push(&mut b, 0x80_0000, 25);
@@ -1768,7 +1861,8 @@ mod tests {
         let L3::Cmce(Cmce::SdsData(d)) = L3::parse(&b).unwrap() else {
             panic!()
         };
-        let tl = d.tl.as_ref().expect("header SDS-TL");
+        let tl = d.tl.as_ref().expect("LIP");
+        assert_eq!((tl.protocol_id, tl.message_type), (0x0a, None));
         let SdsPayload::Location(l) = tl.payload else {
             panic!("{:?}", tl.payload)
         };
@@ -1787,6 +1881,142 @@ mod tests {
             L3::parse(&b).unwrap().summary(),
             "MM D-LOCATION UPDATE ACCEPT"
         );
+    }
+
+    /// The SDS-TL content of a D-SDS-DATA with length, from its bytes.
+    fn sds_tl(bytes: &[u8], tail: &[(u64, usize)]) -> SdsTl {
+        let mut data = Vec::new();
+        for &byte in bytes {
+            push(&mut data, u64::from(byte), 8);
+        }
+        for &(v, n) in tail {
+            push(&mut data, v, n);
+        }
+        let mut b = Vec::new();
+        push(&mut b, 2, 3);
+        push(&mut b, 15, 5);
+        push(&mut b, 1, 2);
+        push(&mut b, 1000, 24);
+        push(&mut b, 3, 2);
+        push(&mut b, data.len() as u64, 11);
+        b.extend(&data);
+        b.push(0);
+        let L3::Cmce(Cmce::SdsData(d)) = L3::parse(&b).unwrap() else {
+            panic!()
+        };
+        d.tl.expect("SDS-TL")
+    }
+
+    #[test]
+    fn sds_reports_text_codings_and_long_location() {
+        // SDS-REPORT: flags, delivery status 0x00, reference 0x2A (as tetra-bluestation
+        // writes it); SDS-ACK: delivery status 0x02, reference 7.
+        let tl = sds_tl(&[0x82, 0x10, 0x00, 0x2a], &[]);
+        assert_eq!(tl.summary(), "SDS report  reference 42  outcome 0x00");
+        let tl = sds_tl(&[0x82, 0x20, 0x27], &[(0, 4)]);
+        assert_eq!(
+            tl.summary(),
+            "SDS acknowledgement  reference 112  outcome 0x02"
+        );
+        let tl = sds_tl(&[0x82, 0x20, 0x20, 0x70], &[]);
+        assert_eq!(tl.message_reference, Some(0x07));
+
+        // Latin 1 text (coding 1) with an accented letter; simple text has no timestamp
+        // even with the first bit set.
+        let tl = sds_tl(&[0x82, 0x00, 0x05, 0x01, b'P', 0xe0], &[]);
+        assert_eq!(tl.summary(), "text \"Pà\" (8 bit)");
+        let tl = sds_tl(&[0x02, 0x81, b'o', b'k', b'!', b'?'], &[]);
+        assert_eq!(tl.summary(), "text \"ok!?\" (8 bit)");
+
+        // Simple location system (0x83): not LIP.
+        let tl = sds_tl(&[0x83, 0x00, 0x01, 0x00, 0x24], &[(0, 80)]);
+        assert_eq!(tl.payload, SdsPayload::Binary);
+
+        // Long location report: point with altitude, horizontal velocity 30 with
+        // uncertainty (type 2).
+        let tl = sds_tl(
+            &[0x0a],
+            &[
+                (1, 2),
+                (3, 4),
+                (1, 2),
+                (2, 2),
+                (4, 4),
+                (0x80_0000, 25),
+                (0x40_0000, 24),
+                (0x9c4, 12),
+                (2, 3),
+                (28, 7),
+                (5, 3),
+                (0, 10),
+            ],
+        );
+        let SdsPayload::Location(l) = tl.payload else {
+            panic!("{:?}", tl.payload)
+        };
+        assert!((l.latitude - 45.0).abs() < 1e-6 && (l.longitude - 90.0).abs() < 1e-6);
+        assert_eq!(
+            (l.altitude, l.speed_kmh, l.time_elapsed),
+            (Some(0x9c4), Some(28.0), Some(2))
+        );
+        // A point with a position error (shape 10).
+        let tl = sds_tl(
+            &[0x0a],
+            &[
+                (1, 2),
+                (3, 4),
+                (0, 2),
+                (10, 4),
+                (0, 25),
+                (0, 24),
+                (5, 3),
+                (0, 3),
+                (0, 10),
+            ],
+        );
+        let SdsPayload::Location(l) = tl.payload else {
+            panic!("{:?}", tl.payload)
+        };
+        assert_eq!((l.position_error, l.speed_kmh), (Some(5), None));
+        // Unknown speed (127) in a short report.
+        let tl = sds_tl(
+            &[0x0a],
+            &[
+                (0, 2),
+                (0, 2),
+                (0, 25),
+                (0, 24),
+                (0, 3),
+                (127, 7),
+                (0, 4),
+                (0, 1),
+            ],
+        );
+        let SdsPayload::Location(l) = tl.payload else {
+            panic!("{:?}", tl.payload)
+        };
+        assert_eq!(l.speed_kmh, None);
+        // Time of position (type 2): not an elapsed time.
+        let tl = sds_tl(
+            &[0x0a],
+            &[
+                (1, 2),
+                (3, 4),
+                (2, 2),
+                (0, 22),
+                (1, 4),
+                (0, 49),
+                (0, 3),
+                (0, 10),
+            ],
+        );
+        let SdsPayload::Location(l) = tl.payload else {
+            panic!("{:?}", tl.payload)
+        };
+        assert_eq!(l.time_elapsed, None);
+        // Another long PDU (immediate location report request): not a position.
+        let tl = sds_tl(&[0x0a], &[(1, 2), (1, 4), (0, 26)]);
+        assert_eq!(tl.payload, SdsPayload::Binary);
     }
 
     #[test]
@@ -1817,6 +2047,53 @@ mod tests {
             "MM D-LOCATION UPDATE ACCEPT  periodic  SSI 123456  class 0x0004"
         );
 
+        // With energy saving information (14 bits), SCCH information (6 bits), a type 3
+        // element and a type 4 element (new registered area, two repetitions).
+        let mut b = Vec::new();
+        push(&mut b, 1, 3);
+        push(&mut b, 5, 4);
+        push(&mut b, 3, 3);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 0b101_00011_000111, 14);
+        push(&mut b, 1, 1);
+        push(&mut b, 0b1001_01, 6);
+        push(&mut b, 1, 1);
+        push(&mut b, 2, 4);
+        push(&mut b, 6 + 2 * 18, 11);
+        push(&mut b, 2, 6);
+        push(&mut b, 0, 36);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 4);
+        push(&mut b, 3, 11);
+        push(&mut b, 0b101, 3);
+        push(&mut b, 0, 1);
+        let L3::Mm(Mm::LocationUpdateAccept(a)) = L3::parse(&b).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (a.energy_saving_mode, a.scch_info),
+            (Some(5), Some(0b1001_01))
+        );
+        assert_eq!(
+            a.elements,
+            vec![
+                Type3Element {
+                    identifier: 2,
+                    repeat: 2,
+                    payload: vec![0; 36],
+                },
+                Type3Element {
+                    identifier: 1,
+                    repeat: 1,
+                    payload: vec![1, 0, 1],
+                },
+            ]
+        );
+
         // D-LOCATION UPDATE REJECT with cause and encryption.
         let mut b = Vec::new();
         push(&mut b, 1, 3);
@@ -1836,33 +2113,74 @@ mod tests {
         push(&mut b, 1, 1);
         push(&mut b, 0, 1);
         push(&mut b, 0, 1);
+        // O-bit, M-bit, group identity downlink (type 4) with two repetitions: an
+        // attachment (lifetime 1, class of usage 4) of GSSI 12345 and a detachment of a
+        // VGSSI.
+        push(&mut b, 1, 1);
         push(&mut b, 1, 1);
         push(&mut b, 7, 4);
-        push(&mut b, 27, 11);
-        push(&mut b, 0, 6);
+        push(&mut b, 6 + 32 + 29, 11);
+        push(&mut b, 2, 6);
         push(&mut b, 0, 1);
+        push(&mut b, 0b01_100, 5);
         push(&mut b, 0, 2);
         push(&mut b, 12_345, 24);
+        push(&mut b, 1, 1);
+        push(&mut b, 0b11, 2);
+        push(&mut b, 2, 2);
+        push(&mut b, 777, 24);
+        push(&mut b, 0, 1);
         let L3::Mm(Mm::AttachDetach(a)) = L3::parse(&b).unwrap() else {
             panic!()
         };
         assert!(!a.detach && a.report);
         assert_eq!(
             a.groups,
-            vec![GroupIdentity {
-                attach: true,
-                gssi: 12_345,
-                extension: None,
-                vgssi: false,
-            }]
+            vec![
+                GroupIdentity {
+                    attach: true,
+                    gssi: 12_345,
+                    extension: None,
+                    vgssi: false,
+                },
+                GroupIdentity {
+                    attach: false,
+                    gssi: 777,
+                    extension: None,
+                    vgssi: true,
+                }
+            ]
         );
         assert_eq!(
             L3::Mm(Mm::AttachDetach(a)).summary(),
             "MM D-ATTACH/DETACH GROUP IDENTITY  attach  report  GSSI 12345 attach  \
-             downlink group identity (type 7 rep 0 27 bits)"
+             VGSSI 777 detach  group identity downlink (type 7 rep 2 61 bits)"
         );
 
-        // The acknowledgement.
+        // The acknowledgement: the bits of the tetra-bluestation test (accepted, a group
+        // identity downlink with one attachment).
+        let mut b = Vec::new();
+        push(&mut b, 1, 3);
+        for c in "10110011011100000100110000001011100000000110101000110011100000".chars() {
+            b.push(u8::from(c == '1'));
+        }
+        let L3::Mm(Mm::AttachDetachAck(a)) = L3::parse(&b).unwrap() else {
+            panic!()
+        };
+        assert!(a.accept);
+        assert_eq!(
+            (
+                a.elements.len(),
+                a.elements[0].identifier,
+                a.elements[0].repeat
+            ),
+            (1, 7, 1)
+        );
+        assert_eq!(
+            L3::Mm(Mm::AttachDetachAck(a)).summary(),
+            "MM D-ATTACH/DETACH GROUP IDENTITY ACK  accepted  \
+             group identity downlink (type 7 rep 1 32 bits)"
+        );
         let mut b = Vec::new();
         push(&mut b, 1, 3);
         push(&mut b, 11, 4);
@@ -1871,7 +2189,7 @@ mod tests {
         push(&mut b, 0, 1);
         assert_eq!(
             L3::parse(&b).unwrap().summary(),
-            "MM D-ATTACH/DETACH GROUP IDENTITY ACK  accepted"
+            "MM D-ATTACH/DETACH GROUP IDENTITY ACK  rejected"
         );
 
         // D-MM STATUS.
@@ -1884,25 +2202,27 @@ mod tests {
             "MM D-MM STATUS  status 42"
         );
 
-        // D-FACILITY with a type 3 element.
+        // D-FACILITY with a type 3 element: O-bit, M-bit, facility, final M-bit.
         let mut b = Vec::new();
         push(&mut b, 2, 3);
         push(&mut b, 16, 5);
-        push(&mut b, 15, 4);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 3, 4);
         push(&mut b, 8, 11);
-        push(&mut b, 0, 6);
         push(&mut b, 0x5a, 8);
+        push(&mut b, 0, 1);
         let L3::Cmce(Cmce::Facility(f)) = L3::parse(&b).unwrap() else {
             panic!()
         };
         assert_eq!(f.elements.len(), 1);
         assert_eq!(
             (f.elements[0].identifier, f.elements[0].payload.len()),
-            (15, 8)
+            (3, 8)
         );
         assert_eq!(
             Cmce::Facility(f).summary(),
-            "D-FACILITY  facility owner (type 15 rep 0 8 bits)"
+            "D-FACILITY  facility facility (type 3 rep 1 8 bits)"
         );
     }
 }
