@@ -34,7 +34,7 @@ use crate::iq_history::IqHistory;
 use crate::tetra::{
     ActivityEvent, CellDetails, CurrentCall, MmEventData, NeighbourCellView, SdsEventData,
     TetraLock, TetraStatus, TimeslotKind, TimeslotState, TrunkCall, TrunkReport, event, mm_event,
-    sds_event, status_event,
+    sds_event, sndcp_event, status_event,
 };
 
 /// Codec output rate (ACELP works at 8 kHz).
@@ -535,6 +535,19 @@ impl TetraRun {
                             detail: ev.detail.clone(),
                         }));
                         out.push(ev);
+                    }
+                    // Packet data: every SN PDU in the activity stream; only the PDP context
+                    // PDUs (activation, deactivation, reject) in the event panel and log, so
+                    // that a data transfer does not flood them.
+                    if let Some(L3::Sndcp(sn)) = &sdu.l3 {
+                        let at = unix_s();
+                        self.push_activity(ActivityEvent::Data(MmEventData {
+                            unix_s: at,
+                            detail: sn.summary(),
+                        }));
+                        if sn.pdu.is_context() {
+                            out.push(sndcp_event(sn, center_freq + self.offset_hz, at));
+                        }
                     }
                 }
             }

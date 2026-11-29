@@ -699,11 +699,12 @@ impl UpperMac {
                 }
             }
         }
-        // The TM-SDU address is the destination of an SDS or a status.
+        // The TM-SDU address is the destination of an SDS, a status or an SNDCP PDU.
         let (address, ssi) = (sdu.address, sdu.ssi);
         match &mut sdu.l3 {
             Some(L3::Cmce(Cmce::SdsData(d))) => d.destination = destination(address, ssi),
             Some(L3::Cmce(Cmce::Status(s))) => s.destination = destination(address, ssi),
+            Some(L3::Sndcp(s)) => s.destination = destination(address, ssi),
             _ => {}
         }
         out.push(UpperEvent::Sdu(sdu));
@@ -818,6 +819,36 @@ mod tests {
             [
                 "CMCE D-STATUS  from SSI 2002  to SSI 4242  status 0x8001 (network/user 32769)",
                 "CMCE D-SDS-DATA  from SSI 2003  to SSI 4343  type 1  user data 0x1234"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_destination_of_an_sndcp_pdu_is_the_tm_sdu_address() {
+        // SN-ACTIVATE PDP CONTEXT REJECT, NSAPI 1, cause 9 (static address in use).
+        let mut sn = Vec::new();
+        push(&mut sn, 4, 3);
+        push(&mut sn, 3, 4);
+        push(&mut sn, 1, 4);
+        push(&mut sn, 9, 8);
+        push(&mut sn, 0, 1);
+        let mut mac = UpperMac::new();
+        let mut out = Vec::new();
+        mac.push(
+            &block(10, 1, Channel::SchF, resource_with(5151, &sn)),
+            &mut out,
+        );
+        let l3: Vec<String> = out
+            .iter()
+            .filter_map(|e| match e {
+                UpperEvent::Sdu(s) => s.l3.as_ref().map(L3::summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            l3,
+            [
+                "SNDCP SN-ACTIVATE PDP CONTEXT REJECT  to SSI 5151  NSAPI 1  cause 9 (static address in use)"
             ]
         );
     }

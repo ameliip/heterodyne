@@ -23,6 +23,7 @@ pub use super::lip::{
 };
 use super::lip::{Lip, lip, location_system};
 use super::reader::Reader;
+pub use super::sndcp::{IpHeader, SnPdu, Sndcp};
 
 /// Protocol discriminators.
 pub const PDISC_MM: u8 = 1;
@@ -274,7 +275,7 @@ fn type3_element(r: &mut Reader, type4: &[u8]) -> Option<Type3Element> {
 }
 
 /// The type 3 and 4 elements that follow (after an O-bit set to 1).
-fn type3_list(r: &mut Reader, type4: &[u8]) -> Vec<Type3Element> {
+pub(super) fn type3_list(r: &mut Reader, type4: &[u8]) -> Vec<Type3Element> {
     let mut out = Vec::new();
     while let Some(element) = type3_element(r, type4) {
         out.push(element);
@@ -2140,9 +2141,7 @@ pub enum Mle {
 pub enum L3 {
     Mm(Mm),
     Cmce(Cmce),
-    Sndcp {
-        pdu_type: u8,
-    },
+    Sndcp(Sndcp),
     Mle(Mle),
     /// Discriminator without decoding (management, test, reserved).
     Other {
@@ -2174,7 +2173,7 @@ impl L3 {
         let parsed = match pdisc {
             PDISC_MM => r.take(4).map(|t| L3::Mm(Mm::parse(t as u8, &mut r))),
             PDISC_CMCE => Cmce::parse(&mut r).map(L3::Cmce),
-            PDISC_SNDCP => r.take(4).map(|t| L3::Sndcp { pdu_type: t as u8 }),
+            PDISC_SNDCP => Sndcp::parse(&mut r).map(L3::Sndcp),
             PDISC_MLE => r.take(3).and_then(|t| match t {
                 2 => NwrkBroadcast::read(&mut r).map(|b| L3::Mle(Mle::NwrkBroadcast(b))),
                 t => Some(L3::Mle(Mle::Other(t as u8))),
@@ -2189,7 +2188,7 @@ impl L3 {
         match self {
             L3::Mm(m) => MM_NAMES[usize::from(m.pdu_type() & 15)],
             L3::Cmce(c) => c.name(),
-            L3::Sndcp { .. } => "SNDCP",
+            L3::Sndcp(s) => s.pdu.name(),
             L3::Mle(Mle::NwrkBroadcast(_)) => "D-NWRK-BROADCAST",
             L3::Mle(Mle::Other(t)) => MLE_NAMES[usize::from(*t & 7)],
             L3::Other { pdisc } => pdisc_name(*pdisc),
@@ -2201,7 +2200,7 @@ impl L3 {
         match self {
             L3::Mm(m) => format!("MM {}", m.detail()),
             L3::Cmce(c) => format!("CMCE {}", c.summary()),
-            L3::Sndcp { pdu_type } => format!("SNDCP type {pdu_type}"),
+            L3::Sndcp(s) => format!("SNDCP {}", s.summary()),
             L3::Mle(Mle::NwrkBroadcast(b)) => {
                 let time = b.time.map_or(String::new(), |t| format!("  time {t}"));
                 let cells: Vec<String> = b.cells.iter().map(NeighbourCell::summary).collect();
@@ -2243,6 +2242,32 @@ mod tests {
             (0..n)
                 .rev()
                 .map(|k| (v.checked_shr(k as u32).unwrap_or(0) & 1) as u8),
+        );
+    }
+
+    #[test]
+    fn sndcp_through_the_discriminator() {
+        // SN-DATA, NSAPI 2, no compression, a 20-octet IPv4 header (ICMP, 10.0.0.1 -> 10.0.0.2).
+        let mut b = Vec::new();
+        push(&mut b, u64::from(PDISC_SNDCP), 3);
+        push(&mut b, 5, 4);
+        push(&mut b, 2, 4);
+        push(&mut b, 0, 8);
+        for x in [
+            0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0x66, 0xE7, 10, 0, 0, 1, 10, 0, 0, 2,
+        ] {
+            push(&mut b, u64::from(x), 8);
+        }
+        let l3 = L3::parse(&b).unwrap();
+        assert_eq!(l3.name(), "SN-DATA");
+        assert_eq!(
+            l3.summary(),
+            "SNDCP SN-DATA  NSAPI 2  IPv4 10.0.0.1 -> 10.0.0.2  ICMP  20 octets"
+        );
+        // Truncated inside the type 1 fields.
+        assert_eq!(
+            L3::parse(&b[..3 + 4 + 4 + 2]),
+            Some(L3::Malformed { pdisc: PDISC_SNDCP })
         );
     }
 

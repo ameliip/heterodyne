@@ -30,6 +30,7 @@ mod mac;
 pub mod pdu;
 mod reader;
 mod receiver;
+pub mod sndcp;
 mod sync;
 pub mod traffic;
 pub mod upper;
@@ -49,6 +50,7 @@ pub use pdu::{
     TdmaTime,
 };
 pub use receiver::{DEFAULT_BANDWIDTH_HZ, Stats, TetraReceiver};
+pub use sndcp::{IpHeader, SnPdu, Sndcp};
 pub use sync::{BurstSync, MAX_MISSES, SyncStats};
 pub use traffic::{
     Allocation, Segment, TchBlock, TrafficEnd, TrafficEvent, TrafficStats, TrafficTracker,

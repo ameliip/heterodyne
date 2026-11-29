@@ -5,7 +5,9 @@
 //! One event per call, when it closes (D-RELEASE) or, still open, when the decoder closes.
 
 use heterodyne_decoders::tetra::Call;
-use heterodyne_decoders::tetra::l3::{Mm, Party, SdsData, SdsPayload, Status, disconnect_cause};
+use heterodyne_decoders::tetra::l3::{
+    Mm, Party, SdsData, SdsPayload, Sndcp, Status, disconnect_cause,
+};
 use heterodyne_decoders::tetra::pdu::CellCapabilities;
 
 use crate::events::Event;
@@ -182,6 +184,25 @@ pub fn status_event(status: &Status, freq_hz: f64, unix_s: u64) -> Event {
         text: String::new(),
         content: status.status.to_string(),
         notes: notes.join(", "),
+    }
+}
+
+/// Event for an SNDCP PDU (packet data): PDU and terminal in the detail, the fields (NSAPI,
+/// IP address of a PDP context, IP header of a data packet) in the content.
+pub fn sndcp_event(sn: &Sndcp, freq_hz: f64, unix_s: u64) -> Event {
+    Event {
+        unix_s,
+        freq_hz,
+        protocol: "TETRA SNDCP",
+        detail: format!(
+            "{}  to {}",
+            sn.pdu.name(),
+            sn.destination
+                .map_or_else(|| "-".to_string(), |p| p.to_string())
+        ),
+        text: String::new(),
+        content: sn.pdu.detail(),
+        notes: String::new(),
     }
 }
 
@@ -368,6 +389,7 @@ pub enum ActivityFilter {
     Voice,
     Sds,
     Mm,
+    Data,
 }
 
 /// A short data message, as kept in the activity stream.
@@ -386,7 +408,8 @@ pub struct MmEventData {
     pub detail: String,
 }
 
-/// One row of the unified TETRA activity stream: voice calls, SDS, pre-coded status and MM.
+/// One row of the unified TETRA activity stream: voice calls, SDS, pre-coded status, MM and
+/// packet data (SNDCP).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityEvent {
     Voice(TrunkCall),
@@ -394,6 +417,8 @@ pub enum ActivityEvent {
     /// A D-STATUS; shown with the SDS filter (status is part of the short data service).
     Status(SdsEventData),
     Mm(MmEventData),
+    /// An SNDCP PDU: the `--upper` text of the PDU (name, terminal, fields).
+    Data(MmEventData),
 }
 
 impl ActivityEvent {
@@ -401,7 +426,7 @@ impl ActivityEvent {
         match self {
             ActivityEvent::Voice(c) => c.unix_s,
             ActivityEvent::Sds(s) | ActivityEvent::Status(s) => s.unix_s,
-            ActivityEvent::Mm(m) => m.unix_s,
+            ActivityEvent::Mm(m) | ActivityEvent::Data(m) => m.unix_s,
         }
     }
 
@@ -415,6 +440,7 @@ impl ActivityEvent {
                     ActivityEvent::Sds(_) | ActivityEvent::Status(_)
                 )
                 | (ActivityFilter::Mm, ActivityEvent::Mm(_))
+                | (ActivityFilter::Data, ActivityEvent::Data(_))
         )
     }
 
@@ -425,6 +451,7 @@ impl ActivityEvent {
             ActivityEvent::Sds(_) => "SDS",
             ActivityEvent::Status(_) => "STATUS",
             ActivityEvent::Mm(_) => "MM",
+            ActivityEvent::Data(_) => "DATA",
         }
     }
 
@@ -451,7 +478,7 @@ impl ActivityEvent {
                 };
                 format!("{}  {}{notes}", s.detail, s.summary)
             }
-            ActivityEvent::Mm(m) => m.detail.clone(),
+            ActivityEvent::Mm(m) | ActivityEvent::Data(m) => m.detail.clone(),
         }
     }
 }
@@ -819,6 +846,44 @@ mod tests {
         assert_eq!(
             mm.text(),
             "MM D-ATTACH/DETACH GROUP IDENTITY  attach  GSSI 12345 attach"
+        );
+        let data = ActivityEvent::Data(MmEventData {
+            unix_s: 9,
+            detail: "SN-DATA  to SSI 4  NSAPI 5  IPv4 10.0.0.1 -> 10.0.0.2  ICMP  20 octets".into(),
+        });
+        assert!(data.matches(ActivityFilter::Data) && data.matches(ActivityFilter::All));
+        assert!(!data.matches(ActivityFilter::Mm) && !data.matches(ActivityFilter::Sds));
+        assert!(!mm.matches(ActivityFilter::Data) && !voice.matches(ActivityFilter::Data));
+        assert_eq!((data.at(), data.badge()), (9, "DATA"));
+        assert!(
+            data.text().starts_with("SN-DATA  to SSI 4"),
+            "{}",
+            data.text()
+        );
+    }
+
+    #[test]
+    fn an_sndcp_pdu_has_its_own_event() {
+        use heterodyne_decoders::tetra::l3::SnPdu;
+        let sn = Sndcp {
+            pdu: SnPdu::ActivateReject {
+                nsapi: 2,
+                cause: 9,
+                elements: Vec::new(),
+            },
+            destination: Some(Party::Ssi(4242)),
+        };
+        let e = sndcp_event(&sn, 462_475_000.0, 0);
+        assert_eq!(e.protocol, "TETRA SNDCP");
+        assert_eq!(e.detail, "SN-ACTIVATE PDP CONTEXT REJECT  to SSI 4242");
+        assert_eq!(e.content, "NSAPI 2  cause 9 (static address in use)");
+        let none = Sndcp {
+            destination: None,
+            ..sn
+        };
+        assert_eq!(
+            sndcp_event(&none, 0.0, 0).detail,
+            "SN-ACTIVATE PDP CONTEXT REJECT  to -"
         );
     }
 

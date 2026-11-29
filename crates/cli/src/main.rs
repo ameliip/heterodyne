@@ -531,9 +531,9 @@ enum Command {
     /// normal (NDB, NDB_SF) bursts from the training sequences, low MAC (BSCH with cell
     /// and time, AACH, BNCH and SYSINFO, SCH/HD, SCH/F), high MAC, calls and carrier
     /// traffic (traffic timeslots per call, slot stealing); prints one line per call
-    /// (CALL), per short data message (SDS), per pre-coded status (STATUS) and per
-    /// mobility management PDU (MM), then a summary with the carrier, the cell and the
-    /// blocks read
+    /// (CALL), per short data message (SDS), per pre-coded status (STATUS), per
+    /// mobility management PDU (MM) and per packet data PDU (SNDCP: PDP context, IP
+    /// header), then a summary with the carrier, the cell and the blocks read
     Tetra {
         /// Source: a SigMF recording, an SDR# or SDR++ IQ WAV, `rtlsdr[:N]`,
         /// `rtl_tcp` or `rtl_tcp://host:port`
@@ -557,7 +557,7 @@ enum Command {
         #[arg(long)]
         mac: bool,
         /// Print every TM-SDU of the high MAC (address, fragments, channel allocation)
-        /// with LLC and layer 3 (MLE, MM, CMCE), and the ACCESS-DEFINEs; with --bits also
+        /// with LLC and layer 3 (MLE, MM, CMCE, SNDCP), and the ACCESS-DEFINEs; with --bits also
         /// the TM-SDU bits
         #[arg(long)]
         upper: bool,

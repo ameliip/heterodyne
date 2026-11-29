@@ -791,16 +791,30 @@ heterodyne tetra [OPTIONS] <SOURCE>
 Without any option it prints one line per call (`CALL`), per short data message (`SDS`,
 D-SDS-DATA: text, LIP position, request or response, location system NMEA sentences, SDS-TL
 report), per pre-coded status (`STATUS`, D-STATUS:
-emergency, network/user status, SDS-TL short report) and per mobility management PDU (`MM`),
-then the summary with their count (`Messages   SDS n, STATUS n, MM n`). The text after the
-label is the same layer 3 text as the `--upper` line. Example lines (made-up values):
+emergency, network/user status, SDS-TL short report), per mobility management PDU (`MM`)
+and per packet data PDU (`SNDCP`: PDP context activation, deactivation and reject, SN-DATA and
+SN-UNITDATA with the IP header), then the summary with their count (`Messages   SDS n,
+STATUS n, MM n, SNDCP n`). The text after the label is the same layer 3 text as the `--upper`
+line. Example lines (made-up values):
 
 ```
   6.89982 s  slot    487  TN 1 FN 12 MN 11  SDS  D-SDS-DATA  from SSI 1000001  to SSI 2000001  type 4  position 45.0000 N  10.0000 E  altitude 107 m  5 km/h  direction 101°  at day 23 10:05:14  reason 129 (maximum reporting interval exceeded)
   7.10982 s  slot    500  TN 1 FN  9 MN 12  SDS  D-SDS-DATA  from SSI 1000003  to SSI 2000001  type 4  location system NMEA  $GPGLL,1*4D
   7.21649 s  slot    509  TN 1 FN  2 MN 12  STATUS  D-STATUS  from SSI 1000002  to SSI 2000001  status 0x8001 (network/user 32769)
   8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)  groups accepted: GSSI 2000001 attach
+  9.02315 s  slot    637  TN 1 FN  6 MN 13  SNDCP  SN-ACTIVATE PDP CONTEXT ACCEPT  to SSI 1000004  NSAPI 5  IPv4 10.0.1.7 (dynamic)  MTU 1500  priority max 4  ready 10 s  standby 1 h  response wait 1 s
+  9.40649 s  slot    664  TN 1 FN 15 MN 13  SNDCP  SN-DATA  to SSI 1000004  NSAPI 5  IPv4 10.0.0.1:5000 -> 10.0.1.7:53  UDP  84 octets
 ```
+
+An `SNDCP` line names the SN PDU and the terminal it is addressed to (the MAC address),
+then its fields: the NSAPI, for an activation accept the IPv4 address (static or dynamic),
+MTU, highest PDU priority, READY, STANDBY and RESPONSE_WAIT timers and the optional elements;
+for a reject its cause; for a deactivation `all NSAPIs` or the NSAPI. SN-DATA and
+SN-UNITDATA without compression show the IP header: version, source and destination (with the
+ports for TCP and UDP), protocol, total length, `(fragment)` for a fragment after the first
+and `(header checksum error)` if the IPv4 header checksum does not match; with header or data
+compression only PCOMP/DCOMP and the length. Only SNDCP carried by the basic link is read:
+the segments of the advanced link are not joined.
 
 A LIP long location report shows the altitude in metres (`(user reference)` when it is not
 above the WGS84 ellipsoid), the horizontal and vertical speed, the direction of travel, the
@@ -831,7 +845,7 @@ leave it out.
 | `--bursts` | flag | off | Print every burst (time, timeslot, type, training errors) |
 | `--bits` | flag | off | Print each burst's 510 bits in hex (with `--mac`/`--upper`/`--traffic`: also their bits) |
 | `--mac` | flag | off | Print every lower-MAC block with TDMA time and CRC |
-| `--upper` | flag | off | Print upper-MAC TM-SDUs with LLC and layer 3 (MLE, MM, CMCE) |
+| `--upper` | flag | off | Print upper-MAC TM-SDUs with LLC and layer 3 (MLE, MM, CMCE, SNDCP) |
 | `--traffic` | flag | off | Print traffic stretches, TCH/STCH blocks and channel allocations |
 | `--tch <DIR>` | folder | — | Write each call's TCH blocks (one file per call) |
 | `--wav <DIR>` | folder | — | Write each call's decoded ACELP audio (8 kHz WAV, `call_<id>.wav`) |

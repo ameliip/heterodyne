@@ -145,6 +145,7 @@ pub enum MessageKind {
     Sds,
     Status,
     Mm,
+    Sndcp,
 }
 
 impl MessageKind {
@@ -153,17 +154,19 @@ impl MessageKind {
             MessageKind::Sds => "SDS",
             MessageKind::Status => "STATUS",
             MessageKind::Mm => "MM",
+            MessageKind::Sndcp => "SNDCP",
         }
     }
 }
 
-/// The message line of a TM-SDU with a D-SDS-DATA, a D-STATUS or an MM PDU: the same layer 3
-/// text as the `--upper` line, without the discriminator.
+/// The message line of a TM-SDU with a D-SDS-DATA, a D-STATUS, an MM or an SNDCP PDU: the same
+/// layer 3 text as the `--upper` line, without the discriminator.
 pub fn message_line(s: &TmSdu) -> Option<(MessageKind, String)> {
     let (kind, text) = match s.l3.as_ref()? {
         L3::Cmce(c @ Cmce::SdsData(_)) => (MessageKind::Sds, c.summary()),
         L3::Cmce(c @ Cmce::Status(_)) => (MessageKind::Status, c.summary()),
         L3::Mm(m) => (MessageKind::Mm, m.detail()),
+        L3::Sndcp(sn) => (MessageKind::Sndcp, sn.summary()),
         _ => return None,
     };
     Some((
@@ -182,6 +185,7 @@ pub struct MessageCount {
     pub sds: usize,
     pub status: usize,
     pub mm: usize,
+    pub sndcp: usize,
 }
 
 impl MessageCount {
@@ -190,6 +194,7 @@ impl MessageCount {
             MessageKind::Sds => self.sds += 1,
             MessageKind::Status => self.status += 1,
             MessageKind::Mm => self.mm += 1,
+            MessageKind::Sndcp => self.sndcp += 1,
         }
     }
 }
@@ -1063,8 +1068,8 @@ pub fn tetra(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()
     print_mac_summary(&mac);
     print_upper_summary(&upper, mac.sysinfo().as_ref(), mac.cell(), calls);
     println!(
-        "Messages   SDS {}, STATUS {}, MM {}",
-        messages.sds, messages.status, messages.mm
+        "Messages   SDS {}, STATUS {}, MM {}, SNDCP {}",
+        messages.sds, messages.status, messages.mm, messages.sndcp
     );
     print_traffic_summary(&traffic);
     if stats.sync.bursts() == 0 {
@@ -1491,7 +1496,9 @@ mod trunk_tests {
 mod message_tests {
     use super::*;
     use heterodyne_decoders::tetra::TdmaTime;
-    use heterodyne_decoders::tetra::l3::{Mm, Party, PreCodedStatus, SdsData, Status};
+    use heterodyne_decoders::tetra::l3::{
+        Mm, Party, PreCodedStatus, SdsData, SnPdu, Sndcp, Status,
+    };
 
     fn sdu(l3: Option<L3>) -> TmSdu {
         TmSdu {
@@ -1553,6 +1560,29 @@ mod message_tests {
         assert_eq!(kind, MessageKind::Mm);
         assert!(line.ends_with("  MM  D-MM STATUS  status 42"), "{line}");
 
+        let sn = L3::Sndcp(Sndcp {
+            pdu: SnPdu::ActivateReject {
+                nsapi: 1,
+                cause: 7,
+                elements: Vec::new(),
+            },
+            destination: Some(Party::Ssi(9)),
+        });
+        let s = sdu(Some(sn));
+        let (kind, line) = message_line(&s).unwrap();
+        assert_eq!(kind, MessageKind::Sndcp);
+        assert!(
+            line.ends_with(
+                "  SNDCP  SN-ACTIVATE PDP CONTEXT REJECT  to SSI 9  NSAPI 1  cause 7 (dynamic address pool empty)"
+            ),
+            "{line}"
+        );
+        assert!(
+            sdu_line(&s, None, false).ends_with(&format!("| SNDCP {}", &line[head.len() + 9..])),
+            "{}",
+            sdu_line(&s, None, false)
+        );
+
         // Other layer 3 PDUs, or none: no line.
         assert_eq!(message_line(&sdu(None)), None);
         let release = L3::Cmce(Cmce::Release {
@@ -1568,6 +1598,9 @@ mod message_tests {
             MessageKind::Mm,
             MessageKind::Mm,
             MessageKind::Status,
+            MessageKind::Sndcp,
+            MessageKind::Sndcp,
+            MessageKind::Sndcp,
         ] {
             count.add(k);
         }
@@ -1576,12 +1609,19 @@ mod message_tests {
             MessageCount {
                 sds: 1,
                 status: 1,
-                mm: 2
+                mm: 2,
+                sndcp: 3
             }
         );
         assert_eq!(
-            [MessageKind::Sds, MessageKind::Status, MessageKind::Mm].map(MessageKind::label),
-            ["SDS", "STATUS", "MM"]
+            [
+                MessageKind::Sds,
+                MessageKind::Status,
+                MessageKind::Mm,
+                MessageKind::Sndcp
+            ]
+            .map(MessageKind::label),
+            ["SDS", "STATUS", "MM", "SNDCP"]
         );
     }
 }
