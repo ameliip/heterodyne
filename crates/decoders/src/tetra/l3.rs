@@ -1,7 +1,11 @@
 //! TETRA downlink layer 3, from the TL-SDU: MLE protocol discriminator (18.5.21) and MLE
 //! PDUs (D-NWRK-BROADCAST with the neighbour cells, 18.4.1.4), MM (type only) and CMCE
-//! (14.7.1: D-SETUP, D-CONNECT, D-TX GRANTED, D-RELEASE, D-SDS-DATA, D-STATUS; of the others
-//! the type and the call identifier).
+//! (14.7.1: all the downlink PDUs with their type 1 and type 2 fields; the type 3 elements
+//! as identifier and length, facility and proprietary content uninterpreted).
+//!
+//! D-ALERT, D-CALL PROCEEDING, D-CONNECT ACK, D-DISCONNECT, D-INFO, D-TX CEASED, D-TX
+//! CONTINUE, D-TX WAIT, D-TX INTERRUPT and D-CALL RESTORE checked against tetra-bluestation
+//! (`cmce/pdus/d_*.rs`); osmo-tetra-sq5bpf only names them.
 //!
 //! D-STATUS checked against tetra-bluestation (`d_status.rs`, `pre_coded_status.rs`) and
 //! osmo-tetra-sq5bpf (`parse_d_status`); the SDS-TL short report range starts at 0x7C00 (the
@@ -72,15 +76,11 @@ const MLE_NAMES: [&str; 8] = [
     "MLE reserved 7",
 ];
 
-/// CMCE types that start with the call identifier (14 bits).
-fn has_call_id(pdu_type: u8) -> bool {
-    !matches!(pdu_type, 8 | 15 | 16) && pdu_type <= 16
-}
-
 /// Address of a party (caller, transmitter): identity type and address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Party {
-    /// Short number address (8 bit).
+    /// Short number address (8 bit): only the forwarding address of a stored SDS; the
+    /// calling party of the downlink PDUs has no SNA (see [`calling_party`]).
     Sna(u8),
     Ssi(u32),
     /// SSI with the extension (MCC and MNC, 24 bits).
@@ -88,15 +88,6 @@ pub enum Party {
 }
 
 impl Party {
-    fn read(r: &mut Reader) -> Option<Party> {
-        match r.take(2)? {
-            0 => Some(Party::Sna(r.take(8)? as u8)),
-            1 => Some(Party::Ssi(r.take(24)?)),
-            2 => Some(Party::Tsi(r.take(24)?, r.take(24)?)),
-            _ => None,
-        }
-    }
-
     pub fn ssi(&self) -> Option<u32> {
         match *self {
             Party::Sna(_) => None,
@@ -105,9 +96,10 @@ impl Party {
     }
 }
 
-/// Calling party of a downlink PDU (14.8.9, note 1 of 14.7.1.11): type 1 SSI, type 2 SSI and
-/// extension; type 0 carries no address (there is no SNA field, unlike the called party), 3 is
-/// reserved. As tetra-bluestation; osmo-tetra-sq5bpf reads 8 SNA bits for type 0.
+/// Calling or transmitting party of a downlink PDU (14.8.9, note 1 of 14.7.1.11): type 1 SSI,
+/// type 2 SSI and extension; type 0 carries no address (there is no SNA field, unlike the
+/// called party), 3 is reserved. Used by D-SETUP, D-TX GRANTED, D-TX INTERRUPT, D-SDS-DATA and
+/// D-STATUS, as tetra-bluestation; osmo-tetra-sq5bpf reads 8 SNA bits for type 0.
 fn calling_party(r: &mut Reader) -> Option<Option<Party>> {
     match r.take(2)? {
         0 => Some(None),
@@ -621,9 +613,9 @@ impl Facility {
     }
 }
 
-/// Disconnect cause (14.8.18).
+/// Disconnect cause (14.8.18), 5 bits: the D-DISCONNECT and D-RELEASE cause.
 pub fn disconnect_cause(c: u8) -> &'static str {
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 24] = [
         "cause not defined",
         "user request",
         "called party busy",
@@ -639,8 +631,211 @@ pub fn disconnect_cause(c: u8) -> &'static str {
         "no free CC entity",
         "timer expired",
         "closed by the network",
+        "acknowledged service not completed",
+        "unknown TETRA identity",
+        "supplementary service disconnection",
+        "unknown external subscriber",
+        "call restoration of the other user failed",
+        "called party requires encryption",
+        "concurrent set-up not supported",
+        "called party under the same DM gateway",
+        "disconnected by a non-owner",
     ];
-    NAMES.get(usize::from(c)).copied().unwrap_or("other cause")
+    NAMES
+        .get(usize::from(c))
+        .copied()
+        .unwrap_or("reserved cause")
+}
+
+/// Call time-out (14.8.16), 4 bits.
+pub fn call_timeout(t: u8) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "infinite", "30 s", "45 s", "60 s", "2 min", "3 min", "4 min", "5 min", "6 min", "8 min",
+        "10 min", "12 min", "15 min", "20 min", "30 min", "reserved",
+    ];
+    NAMES[usize::from(t & 15)]
+}
+
+/// Call time-out, set-up phase (14.8.17), 3 bits.
+pub fn setup_timeout(t: u8) -> &'static str {
+    const NAMES: [&str; 8] = [
+        "predefined",
+        "1 s",
+        "2 s",
+        "5 s",
+        "10 s",
+        "20 s",
+        "30 s",
+        "60 s",
+    ];
+    NAMES[usize::from(t & 7)]
+}
+
+/// Call status (14.8.15), 3 bits.
+pub fn call_status(s: u8) -> &'static str {
+    match s & 7 {
+        0 => "call is progressing",
+        1 => "call queued",
+        2 => "called party paged",
+        3 => "call continue",
+        4 => "hang time expired",
+        _ => "reserved status",
+    }
+}
+
+/// Type 3 elements of a CMCE PDU, with the CMCE names, each preceded by two spaces.
+fn cmce_elements_text(elements: &[Type3Element]) -> String {
+    elements
+        .iter()
+        .map(|e| {
+            format!(
+                "  {}",
+                e.summary_named(CMCE_TYPE3_NAMES[usize::from(e.identifier & 15)])
+            )
+        })
+        .collect()
+}
+
+/// The type 3 elements, if the O-bit has not already closed the PDU (`open`).
+fn cmce_elements(r: &mut Reader, open: bool) -> Vec<Type3Element> {
+    if open { type3_list(r, &[]) } else { Vec::new() }
+}
+
+/// A type 2 field of `n` bits (P-bit and value), only if the O-bit is 1.
+fn type2(r: &mut Reader, open: bool, n: usize) -> Option<Option<u32>> {
+    if open { r.optional(n) } else { Some(None) }
+}
+
+/// Modify (14.8.31): simplex/duplex selection and basic service information.
+fn modify_text(m: u16) -> String {
+    let duplex = if m >> 8 & 1 == 1 { "duplex" } else { "simplex" };
+    format!("modify {duplex} {}", BasicService(m as u8))
+}
+
+/// D-ALERT (14.7.1.1): the called party is being alerted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub call: u16,
+    pub setup_timeout: u8,
+    pub duplex: bool,
+    pub queued: bool,
+    pub service: Option<BasicService>,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-CALL PROCEEDING (14.7.1.2): the set-up is going on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallProceeding {
+    pub call: u16,
+    pub setup_timeout: u8,
+    pub hook: bool,
+    pub duplex: bool,
+    pub service: Option<BasicService>,
+    pub call_status: Option<u8>,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-CONNECT ACKNOWLEDGE (14.7.1.5): the called party's connection is acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectAck {
+    pub call: u16,
+    pub timeout: u8,
+    pub grant: u8,
+    pub permission: bool,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-DISCONNECT (14.7.1.6): the network is clearing the call (a D-RELEASE follows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disconnect {
+    pub call: u16,
+    pub cause: u8,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-INFO (14.7.1.8): information during the call (new identifier, time-outs, status, poll).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub call: u16,
+    /// Reset of the call time-out timer T310.
+    pub reset_timer: bool,
+    pub poll_request: bool,
+    /// The call continues with this identifier.
+    pub new_call: Option<u16>,
+    pub timeout: Option<u8>,
+    pub setup_timeout: Option<u8>,
+    pub ownership: Option<bool>,
+    /// Modify (14.8.31): simplex/duplex and basic service, 9 bits.
+    pub modify: Option<u16>,
+    pub call_status: Option<u8>,
+    pub temporary: Option<u32>,
+    pub notification: Option<u8>,
+    pub poll_percentage: Option<u8>,
+    pub poll_number: Option<u8>,
+    /// Type 3 elements: DTMF, facility, poll response addresses, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-TX CEASED (14.7.1.13) and D-TX WAIT (14.7.1.17): the transmission ended, or is
+/// suspended while another one is granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxNotice {
+    pub call: u16,
+    /// Transmission request permission: true if the terminals may not ask for the word.
+    pub permission: bool,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, DM-MS address, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-TX CONTINUE (14.7.1.14): the interrupted transmission resumes (or not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxContinue {
+    pub call: u16,
+    /// Continue (true) or not continue.
+    pub resume: bool,
+    pub permission: bool,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, DM-MS address, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-TX INTERRUPT (14.7.1.16): the word is taken from the speaker and given to another
+/// party (as in a D-TX GRANTED).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxInterrupt {
+    pub call: u16,
+    pub grant: u8,
+    pub permission: bool,
+    pub encryption: bool,
+    pub notification: Option<u8>,
+    pub transmitting: Option<Party>,
+    /// Type 3 elements: external subscriber number, facility, DM-MS address, proprietary.
+    pub elements: Vec<Type3Element>,
+}
+
+/// D-CALL RESTORE (14.7.1.3): the call is restored after a cell change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRestore {
+    pub call: u16,
+    pub grant: u8,
+    pub permission: bool,
+    pub reset_timer: bool,
+    pub new_call: Option<u16>,
+    pub timeout: Option<u8>,
+    pub call_status: Option<u8>,
+    pub modify: Option<u16>,
+    pub notification: Option<u8>,
+    /// Type 3 elements: facility, temporary address, DM-MS address, proprietary.
+    pub elements: Vec<Type3Element>,
 }
 
 /// D-SETUP (14.7.1.12).
@@ -693,8 +888,9 @@ pub struct TxGranted {
 /// D-SDS-DATA (14.7.1.10).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdsData {
-    /// The party that sent the message (from the CMCE).
-    pub calling: Party,
+    /// The party that sent the message (from the CMCE); `None` with calling party type 0,
+    /// which carries no address on the downlink.
+    pub calling: Option<Party>,
     /// Destination, from the TM-SDU address: in the MAC the address is the SDS one.
     pub destination: Option<Party>,
     /// Short data type: 0-2 user-defined (16, 32, 64 bits), 3 with length.
@@ -1230,6 +1426,17 @@ pub enum Cmce {
     Status(Status),
     /// D-FACILITY: supplementary services.
     Facility(Facility),
+    Alert(Alert),
+    CallProceeding(CallProceeding),
+    ConnectAck(ConnectAck),
+    Disconnect(Disconnect),
+    Info(Box<Info>),
+    TxCeased(TxNotice),
+    TxContinue(TxContinue),
+    TxWait(TxNotice),
+    TxInterrupt(TxInterrupt),
+    CallRestore(CallRestore),
+    /// A reserved type (17-31), or a type left unread.
     Other {
         pdu_type: u8,
         call: Option<u16>,
@@ -1260,7 +1467,7 @@ impl Cmce {
                     notification = r.optional(6)?.map(|v| v as u8);
                     temporary = r.optional(24)?;
                     if r.flag()? {
-                        calling = Some(Party::read(r)?);
+                        calling = calling_party(r)?;
                     }
                     facility = type3_list(r, &[]);
                 }
@@ -1320,7 +1527,7 @@ impl Cmce {
                 if r.flag()? {
                     notification = r.optional(6)?.map(|v| v as u8);
                     if r.flag()? {
-                        transmitting = Some(Party::read(r)?);
+                        transmitting = calling_party(r)?;
                     }
                 }
                 Cmce::TxGranted(TxGranted {
@@ -1347,7 +1554,7 @@ impl Cmce {
                 }
             }
             15 => {
-                let calling = Party::read(r)?;
+                let calling = calling_party(r)?;
                 let data_type = r.take(2)? as u8;
                 let n = match data_type {
                     0 => 16,
@@ -1389,13 +1596,186 @@ impl Cmce {
                     Vec::new()
                 },
             }),
-            t => Cmce::Other {
-                pdu_type: t,
-                call: if has_call_id(t) {
-                    Some(r.take(14)? as u16)
+            0 => {
+                let call = r.take(14)? as u16;
+                let setup_timeout = r.take(3)? as u8;
+                r.skip(1)?;
+                let duplex = r.flag()?;
+                let queued = r.flag()?;
+                let open = r.flag()?;
+                let service = type2(r, open, 8)?.map(|v| BasicService(v as u8));
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::Alert(Alert {
+                    call,
+                    setup_timeout,
+                    duplex,
+                    queued,
+                    service,
+                    notification,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            1 => {
+                let call = r.take(14)? as u16;
+                let setup_timeout = r.take(3)? as u8;
+                let hook = r.flag()?;
+                let duplex = r.flag()?;
+                let open = r.flag()?;
+                let service = type2(r, open, 8)?.map(|v| BasicService(v as u8));
+                let call_status = type2(r, open, 3)?.map(|v| v as u8);
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::CallProceeding(CallProceeding {
+                    call,
+                    setup_timeout,
+                    hook,
+                    duplex,
+                    service,
+                    call_status,
+                    notification,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            3 => {
+                let call = r.take(14)? as u16;
+                let timeout = r.take(4)? as u8;
+                let grant = r.take(2)? as u8;
+                let permission = r.flag()?;
+                let open = r.flag()?;
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::ConnectAck(ConnectAck {
+                    call,
+                    timeout,
+                    grant,
+                    permission,
+                    notification,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            4 => {
+                let call = r.take(14)? as u16;
+                let cause = r.take(5)? as u8;
+                let open = r.flag()?;
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::Disconnect(Disconnect {
+                    call,
+                    cause,
+                    notification,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            5 => {
+                let call = r.take(14)? as u16;
+                let reset_timer = r.flag()?;
+                let poll_request = r.flag()?;
+                let open = r.flag()?;
+                let new_call = type2(r, open, 14)?.map(|v| v as u16);
+                let timeout = type2(r, open, 4)?.map(|v| v as u8);
+                let setup_timeout = type2(r, open, 3)?.map(|v| v as u8);
+                let ownership = type2(r, open, 1)?.map(|v| v == 1);
+                let modify = type2(r, open, 9)?.map(|v| v as u16);
+                let call_status = type2(r, open, 3)?.map(|v| v as u8);
+                let temporary = type2(r, open, 24)?;
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                let poll_percentage = type2(r, open, 6)?.map(|v| v as u8);
+                let poll_number = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::Info(Box::new(Info {
+                    call,
+                    reset_timer,
+                    poll_request,
+                    new_call,
+                    timeout,
+                    setup_timeout,
+                    ownership,
+                    modify,
+                    call_status,
+                    temporary,
+                    notification,
+                    poll_percentage,
+                    poll_number,
+                    elements: cmce_elements(r, open),
+                }))
+            }
+            9 | 12 => {
+                let call = r.take(14)? as u16;
+                let permission = r.flag()?;
+                let open = r.flag()?;
+                let notice = TxNotice {
+                    call,
+                    permission,
+                    notification: type2(r, open, 6)?.map(|v| v as u8),
+                    elements: cmce_elements(r, open),
+                };
+                if pdu_type == 9 {
+                    Cmce::TxCeased(notice)
+                } else {
+                    Cmce::TxWait(notice)
+                }
+            }
+            10 => {
+                let call = r.take(14)? as u16;
+                let resume = r.flag()?;
+                let permission = r.flag()?;
+                let open = r.flag()?;
+                Cmce::TxContinue(TxContinue {
+                    call,
+                    resume,
+                    permission,
+                    notification: type2(r, open, 6)?.map(|v| v as u8),
+                    elements: cmce_elements(r, open),
+                })
+            }
+            13 => {
+                let call = r.take(14)? as u16;
+                let grant = r.take(2)? as u8;
+                let permission = r.flag()?;
+                let encryption = r.flag()?;
+                r.skip(1)?;
+                let open = r.flag()?;
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                // Transmitting party as in the D-TX GRANTED (type 2 identifier, conditional
+                // address); tetra-bluestation gives the SSI and the extension a P-bit each.
+                let transmitting = if open && r.flag()? {
+                    calling_party(r)?
                 } else {
                     None
-                },
+                };
+                Cmce::TxInterrupt(TxInterrupt {
+                    call,
+                    grant,
+                    permission,
+                    encryption,
+                    notification,
+                    transmitting,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            14 => {
+                let call = r.take(14)? as u16;
+                let grant = r.take(2)? as u8;
+                let permission = r.flag()?;
+                let reset_timer = r.flag()?;
+                let open = r.flag()?;
+                let new_call = type2(r, open, 14)?.map(|v| v as u16);
+                let timeout = type2(r, open, 4)?.map(|v| v as u8);
+                let call_status = type2(r, open, 3)?.map(|v| v as u8);
+                let modify = type2(r, open, 9)?.map(|v| v as u16);
+                let notification = type2(r, open, 6)?.map(|v| v as u8);
+                Cmce::CallRestore(CallRestore {
+                    call,
+                    grant,
+                    permission,
+                    reset_timer,
+                    new_call,
+                    timeout,
+                    call_status,
+                    modify,
+                    notification,
+                    elements: cmce_elements(r, open),
+                })
+            }
+            t => Cmce::Other {
+                pdu_type: t,
+                call: None,
             },
         })
     }
@@ -1409,6 +1789,16 @@ impl Cmce {
             Cmce::SdsData(_) => 15,
             Cmce::Status(_) => 8,
             Cmce::Facility(_) => 16,
+            Cmce::Alert(_) => 0,
+            Cmce::CallProceeding(_) => 1,
+            Cmce::ConnectAck(_) => 3,
+            Cmce::Disconnect(_) => 4,
+            Cmce::Info(_) => 5,
+            Cmce::TxCeased(_) => 9,
+            Cmce::TxContinue(_) => 10,
+            Cmce::TxWait(_) => 12,
+            Cmce::TxInterrupt(_) => 13,
+            Cmce::CallRestore(_) => 14,
             Cmce::Other { pdu_type, .. } => *pdu_type,
         }
     }
@@ -1429,6 +1819,15 @@ impl Cmce {
             Cmce::Release { call, .. } => Some(*call),
             Cmce::SdsData(_) | Cmce::Status(_) => None,
             Cmce::Facility(_) => None,
+            Cmce::Alert(a) => Some(a.call),
+            Cmce::CallProceeding(p) => Some(p.call),
+            Cmce::ConnectAck(a) => Some(a.call),
+            Cmce::Disconnect(d) => Some(d.call),
+            Cmce::Info(i) => Some(i.call),
+            Cmce::TxCeased(t) | Cmce::TxWait(t) => Some(t.call),
+            Cmce::TxContinue(t) => Some(t.call),
+            Cmce::TxInterrupt(t) => Some(t.call),
+            Cmce::CallRestore(c) => Some(c.call),
             Cmce::Other { call, .. } => *call,
         }
     }
@@ -1482,34 +1881,151 @@ impl Cmce {
                     (None, Some(value)) => format!("user data 0x{value:04X}"),
                     (None, None) => format!("{} uninterpreted bits", d.data.len()),
                 };
+                let from = d
+                    .calling
+                    .map_or_else(|| "no address".to_string(), |p| p.to_string());
                 format!(
-                    "{name}  from {}{to}  type {}  {detail}",
-                    d.calling,
+                    "{name}  from {from}{to}  type {}  {detail}",
                     d.data_type + 1
                 )
             }
             Cmce::Status(s) => {
                 let to = s.destination.map_or(String::new(), |p| format!("  to {p}"));
-                let elements: Vec<String> = s
-                    .elements
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "  {}",
-                            e.summary_named(CMCE_TYPE3_NAMES[usize::from(e.identifier & 15)])
-                        )
-                    })
-                    .collect();
                 let from = s
                     .calling
                     .map_or_else(|| "no address".to_string(), |p| p.to_string());
-                format!("{name}  from {from}{to}  {}{}", s.status, elements.concat())
+                format!(
+                    "{name}  from {from}{to}  {}{}",
+                    s.status,
+                    cmce_elements_text(&s.elements)
+                )
             }
             Cmce::Other { call, .. } => match call {
                 Some(c) => format!("{name}  call {c}"),
                 None => name.to_string(),
             },
             Cmce::Facility(f) => format!("{name}  {}", f.summary()),
+            Cmce::Alert(a) => format!(
+                "{name}  call {}{}  set-up timeout {}{}{}{}{}",
+                a.call,
+                a.service.map_or(String::new(), |s| format!("  {s}")),
+                setup_timeout(a.setup_timeout),
+                if a.queued { "  queued" } else { "" },
+                if a.duplex { "  duplex" } else { "" },
+                notification_text(a.notification),
+                cmce_elements_text(&a.elements)
+            ),
+            Cmce::CallProceeding(p) => format!(
+                "{name}  call {}{}{}  set-up timeout {}{}{}",
+                p.call,
+                p.service.map_or(String::new(), |s| format!("  {s}")),
+                p.call_status
+                    .map_or(String::new(), |s| format!("  {}", call_status(s))),
+                setup_timeout(p.setup_timeout),
+                notification_text(p.notification),
+                cmce_elements_text(&p.elements)
+            ),
+            Cmce::ConnectAck(a) => format!(
+                "{name}  call {}  transmission {}  timeout {}{}{}",
+                a.call,
+                grant_name(a.grant),
+                call_timeout(a.timeout),
+                notification_text(a.notification),
+                cmce_elements_text(&a.elements)
+            ),
+            Cmce::Disconnect(d) => format!(
+                "{name}  call {}  cause {} ({}){}{}",
+                d.call,
+                d.cause,
+                disconnect_cause(d.cause),
+                notification_text(d.notification),
+                cmce_elements_text(&d.elements)
+            ),
+            Cmce::Info(i) => {
+                let mut t = format!("{name}  call {}", i.call);
+                if let Some(n) = i.new_call {
+                    t += &format!("  new call {n}");
+                }
+                if let Some(s) = i.call_status {
+                    t += &format!("  {}", call_status(s));
+                }
+                if let Some(v) = i.timeout {
+                    t += &format!("  timeout {}", call_timeout(v));
+                }
+                if let Some(v) = i.setup_timeout {
+                    t += &format!("  set-up timeout {}", setup_timeout(v));
+                }
+                if i.ownership == Some(true) {
+                    t += "  owner";
+                }
+                if let Some(m) = i.modify {
+                    t += &format!("  {}", modify_text(m));
+                }
+                if let Some(a) = i.temporary {
+                    t += &format!("  temporary {a}");
+                }
+                if i.reset_timer {
+                    t += "  timer reset";
+                }
+                if i.poll_request {
+                    t += "  poll";
+                }
+                if let Some(p) = i.poll_percentage {
+                    t += &format!("  poll {p}%");
+                }
+                if let Some(n) = i.poll_number {
+                    t += &format!("  poll responses {n}");
+                }
+                t + &notification_text(i.notification) + &cmce_elements_text(&i.elements)
+            }
+            Cmce::TxCeased(n) | Cmce::TxWait(n) => format!(
+                "{name}  call {}{}{}{}",
+                n.call,
+                if n.permission { "  no requests" } else { "" },
+                notification_text(n.notification),
+                cmce_elements_text(&n.elements)
+            ),
+            Cmce::TxContinue(c) => format!(
+                "{name}  call {}  {}{}{}{}",
+                c.call,
+                if c.resume { "continue" } else { "not continue" },
+                if c.permission { "  no requests" } else { "" },
+                notification_text(c.notification),
+                cmce_elements_text(&c.elements)
+            ),
+            Cmce::TxInterrupt(t) => format!(
+                "{name}  call {}  transmission {}{}{}{}{}",
+                t.call,
+                grant_name(t.grant),
+                t.transmitting
+                    .map_or(String::new(), |p| format!("  speaker {p}")),
+                if t.encryption { "  encrypted" } else { "" },
+                notification_text(t.notification),
+                cmce_elements_text(&t.elements)
+            ),
+            Cmce::CallRestore(c) => {
+                let mut t = format!(
+                    "{name}  call {}  transmission {}",
+                    c.call,
+                    grant_name(c.grant)
+                );
+                if let Some(n) = c.new_call {
+                    t += &format!("  new call {n}");
+                }
+                if let Some(s) = c.call_status {
+                    t += &format!("  {}", call_status(s));
+                }
+                if let Some(v) = c.timeout {
+                    t += &format!("  timeout {}", call_timeout(v));
+                }
+                if let Some(m) = c.modify {
+                    t += &format!("  {}", modify_text(m));
+                }
+                if c.reset_timer {
+                    t += "  timer reset";
+                }
+                t + &notification_text(c.notification) + &cmce_elements_text(&c.elements)
+            }
         }
     }
 }
@@ -1950,7 +2466,7 @@ mod tests {
         let L3::Cmce(Cmce::SdsData(d)) = L3::parse(&b).unwrap() else {
             panic!()
         };
-        assert_eq!(d.calling, Party::Ssi(123_456));
+        assert_eq!(d.calling, Some(Party::Ssi(123_456)));
         assert_eq!(d.data.len(), 48);
         let tl = d.tl.as_ref().expect("header SDS-TL");
         assert_eq!((tl.protocol_id, tl.message_type), (0x82, Some(0)));
@@ -2516,5 +3032,367 @@ mod tests {
             Cmce::Facility(f).summary(),
             "D-FACILITY  facility facility (type 3 rep 1 8 bits)"
         );
+    }
+
+    /// CMCE header: discriminator 2 and the PDU type.
+    fn cmce_head(t: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        push(&mut b, 2, 3);
+        push(&mut b, t, 5);
+        b
+    }
+
+    /// A type 3 element (M-bit, identifier, length, content).
+    fn element(b: &mut Vec<u8>, id: u64, value: u64, n: usize) {
+        push(b, 1, 1);
+        push(b, id, 4);
+        push(b, n as u64, 11);
+        push(b, value, n);
+    }
+
+    fn cmce_of(b: &[u8]) -> Cmce {
+        match L3::parse(b) {
+            Some(L3::Cmce(c)) => c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_call_control_pdus() {
+        // D-ALERT: call 77, set-up timeout 5 s, duplex, queued; group voice, notification 6,
+        // a facility element.
+        let mut b = cmce_head(0);
+        push(&mut b, 77, 14);
+        push(&mut b, 3, 3);
+        push(&mut b, 0b0_0_1, 3);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 0b000_0_01_00, 8);
+        push(&mut b, 1, 1);
+        push(&mut b, 6, 6);
+        element(&mut b, 3, 0x5a, 8);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(c.call(), Some(77));
+        assert_eq!(
+            c.summary(),
+            "D-ALERT  call 77  group voice, clear  set-up timeout 5 s  queued  notification 6  \
+             facility (type 3 rep 1 8 bits)"
+        );
+        let Cmce::Alert(a) = c else { panic!() };
+        assert_eq!((a.setup_timeout, a.duplex, a.queued), (3, false, true));
+        assert_eq!(a.elements[0].payload, hex_bits("5a", 8));
+        // Without the O-bit nothing else is read, whatever follows.
+        let mut n = b[..8 + 14 + 6].to_vec();
+        n.push(0);
+        n.extend([1; 20]);
+        let Cmce::Alert(a) = cmce_of(&n) else {
+            panic!()
+        };
+        assert_eq!(
+            (a.service, a.notification, a.elements.len()),
+            (None, None, 0)
+        );
+        // Truncated inside the type 1 fields.
+        assert_eq!(
+            L3::parse(&b[..20]),
+            Some(L3::Malformed { pdisc: PDISC_CMCE })
+        );
+        // Truncated inside a type 2 field.
+        assert_eq!(
+            L3::parse(&b[..35]),
+            Some(L3::Malformed { pdisc: PDISC_CMCE })
+        );
+
+        // D-CALL PROCEEDING: call 78, 60 s, hook, simplex; call queued.
+        let mut b = cmce_head(1);
+        push(&mut b, 78, 14);
+        push(&mut b, 7, 3);
+        push(&mut b, 0b1_0, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 3);
+        push(&mut b, 0, 1);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-CALL PROCEEDING  call 78  call queued  set-up timeout 60 s"
+        );
+        let Cmce::CallProceeding(p) = c else { panic!() };
+        assert!(p.hook && !p.duplex);
+        assert_eq!((p.call_status, p.service), (Some(1), None));
+
+        // D-CONNECT ACK: call 79, 2 min, granted, without the O-bit.
+        let mut b = cmce_head(3);
+        push(&mut b, 79, 14);
+        push(&mut b, 4, 4);
+        push(&mut b, 0, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-CONNECT ACK  call 79  transmission granted  timeout 2 min"
+        );
+        let Cmce::ConnectAck(a) = c else { panic!() };
+        assert!(a.permission);
+        assert_eq!(a.timeout, 4);
+        // After an O-bit at 0 a well-formed element is not read.
+        let mut n = b.clone();
+        element(&mut n, 3, 0x5a, 8);
+        push(&mut n, 0, 1);
+        let Cmce::ConnectAck(a) = cmce_of(&n) else {
+            panic!()
+        };
+        assert!(a.elements.is_empty());
+
+        // D-DISCONNECT: call 80, cause 13, notification 2.
+        let mut b = cmce_head(4);
+        push(&mut b, 80, 14);
+        push(&mut b, 13, 5);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 2, 6);
+        element(&mut b, 15, 0x7, 4);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(c.call(), Some(80));
+        assert_eq!(
+            c.summary(),
+            "D-DISCONNECT  call 80  cause 13 (timer expired)  notification 2  \
+             proprietary (type 15 rep 1 4 bits)"
+        );
+        assert_eq!(disconnect_cause(23), "disconnected by a non-owner");
+        assert_eq!(disconnect_cause(15), "acknowledged service not completed");
+        assert_eq!(disconnect_cause(24), "reserved cause");
+
+        // D-INFO: call 81, timer reset; new call 82, 60 s, owner, modify (duplex, group voice),
+        // call continue, 5 poll responses.
+        let mut b = cmce_head(5);
+        push(&mut b, 81, 14);
+        push(&mut b, 0b1_0, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 82, 14);
+        push(&mut b, 1, 1);
+        push(&mut b, 3, 4);
+        push(&mut b, 0, 1);
+        push(&mut b, 0b1_1, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 0x104, 9);
+        push(&mut b, 1, 1);
+        push(&mut b, 3, 3);
+        push(&mut b, 0b0_0_0, 3);
+        push(&mut b, 1, 1);
+        push(&mut b, 5, 6);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(c.call(), Some(81));
+        assert_eq!(
+            c.summary(),
+            "D-INFO  call 81  new call 82  call continue  timeout 60 s  owner  \
+             modify duplex group voice, clear  timer reset  poll responses 5"
+        );
+        let Cmce::Info(i) = c else { panic!() };
+        assert_eq!(
+            (i.new_call, i.setup_timeout, i.temporary, i.poll_percentage),
+            (Some(82), None, None, None)
+        );
+        assert!(!i.poll_request);
+
+        // D-TX CEASED: call 83, requests not allowed.
+        let mut b = cmce_head(9);
+        push(&mut b, 83, 14);
+        push(&mut b, 0b1_0, 2);
+        let c = cmce_of(&b);
+        assert_eq!(c.call(), Some(83));
+        assert_eq!(c.summary(), "D-TX CEASED  call 83  no requests");
+        assert!(matches!(
+            c,
+            Cmce::TxCeased(TxNotice {
+                permission: true,
+                ..
+            })
+        ));
+        // D-TX WAIT: notification 4 and a DM-MS address.
+        let mut b = cmce_head(12);
+        push(&mut b, 83, 14);
+        push(&mut b, 0b0_1, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 4, 6);
+        element(&mut b, 6, 0x12_3456, 24);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-TX WAIT  call 83  notification 4  DM-MS address (type 6 rep 1 24 bits)"
+        );
+        assert!(matches!(c, Cmce::TxWait(ref n) if n.elements.len() == 1));
+        // D-TX CONTINUE: continue, not continue.
+        let mut b = cmce_head(10);
+        push(&mut b, 83, 14);
+        push(&mut b, 0b1_0_0, 3);
+        assert_eq!(cmce_of(&b).summary(), "D-TX CONTINUE  call 83  continue");
+        let mut b = cmce_head(10);
+        push(&mut b, 83, 14);
+        push(&mut b, 0b0_1_0, 3);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-TX CONTINUE  call 83  not continue  no requests"
+        );
+        assert!(matches!(
+            c,
+            Cmce::TxContinue(TxContinue { resume: false, .. })
+        ));
+
+        // D-TX INTERRUPT: granted to others, the word to SSI 2005, encrypted.
+        let mut b = cmce_head(13);
+        push(&mut b, 83, 14);
+        push(&mut b, 0b11_0_1_0, 5);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 2);
+        push(&mut b, 2005, 24);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-TX INTERRUPT  call 83  transmission granted to others  speaker SSI 2005  encrypted"
+        );
+        let Cmce::TxInterrupt(t) = c else { panic!() };
+        assert_eq!((t.grant, t.transmitting), (3, Some(Party::Ssi(2005))));
+        // Transmitting party type 0: no address, the element after it is still read.
+        let mut b = cmce_head(13);
+        push(&mut b, 83, 14);
+        push(&mut b, 0, 5);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 2);
+        element(&mut b, 2, 0x31, 8);
+        push(&mut b, 0, 1);
+        let Cmce::TxInterrupt(t) = cmce_of(&b) else {
+            panic!()
+        };
+        assert_eq!((t.transmitting, t.elements.len()), (None, 1));
+        assert_eq!(t.elements[0].identifier, 2);
+
+        // D-CALL RESTORE: call 84, not granted; new call 85, a temporary address.
+        let mut b = cmce_head(14);
+        push(&mut b, 84, 14);
+        push(&mut b, 0b01_0_1, 4);
+        push(&mut b, 1, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 85, 14);
+        push(&mut b, 0b0_0_0_0, 4);
+        element(&mut b, 5, 0xab_cdef, 24);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(c.call(), Some(84));
+        assert_eq!(
+            c.summary(),
+            "D-CALL RESTORE  call 84  transmission not granted  new call 85  timer reset  \
+             temporary address (type 5 rep 1 24 bits)"
+        );
+        let Cmce::CallRestore(r) = c else { panic!() };
+        assert_eq!((r.new_call, r.timeout, r.modify), (Some(85), None, None));
+        // With time-out, call status and modify (simplex, individual voice).
+        let mut b = cmce_head(14);
+        push(&mut b, 84, 14);
+        push(&mut b, 0b00_0_0, 4);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 10, 4);
+        push(&mut b, 1, 1);
+        push(&mut b, 4, 3);
+        push(&mut b, 1, 1);
+        push(&mut b, 0x000, 9);
+        push(&mut b, 0, 1);
+        push(&mut b, 0, 1);
+        let c = cmce_of(&b);
+        assert_eq!(
+            c.summary(),
+            "D-CALL RESTORE  call 84  transmission granted  hang time expired  timeout 10 min  \
+             modify simplex individual voice, clear"
+        );
+        let Cmce::CallRestore(r) = c else { panic!() };
+        assert_eq!(
+            (r.timeout, r.call_status, r.modify),
+            (Some(10), Some(4), Some(0))
+        );
+
+        // A reserved type: only the type.
+        let mut b = cmce_head(20);
+        push(&mut b, 0x3fff, 14);
+        assert_eq!(
+            cmce_of(&b),
+            Cmce::Other {
+                pdu_type: 20,
+                call: None
+            }
+        );
+    }
+
+    #[test]
+    fn calling_party_type_0_has_no_address() {
+        // D-SETUP with calling party type 0, then a facility element: no SNA bits.
+        let mut b = cmce_head(7);
+        push(&mut b, 300, 14);
+        push(&mut b, 0b0011_0_1, 6);
+        push(&mut b, 0b000_0_01_00, 8);
+        push(&mut b, 0, 2);
+        push(&mut b, 1, 1);
+        push(&mut b, 5, 4);
+        push(&mut b, 0b1_0_0_1, 4);
+        push(&mut b, 0, 2);
+        element(&mut b, 3, 0x5a, 8);
+        push(&mut b, 0, 1);
+        let Cmce::Setup(s) = cmce_of(&b) else {
+            panic!()
+        };
+        assert_eq!((s.calling, s.facility.len()), (None, 1));
+        assert_eq!(s.facility[0].payload, hex_bits("5a", 8));
+
+        // D-TX GRANTED with transmitting party type 0.
+        let mut b = cmce_head(11);
+        push(&mut b, 300, 14);
+        push(&mut b, 0, 5);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 1);
+        push(&mut b, 1, 1);
+        push(&mut b, 0, 2);
+        let c = cmce_of(&b);
+        assert_eq!(c.summary(), "D-TX GRANTED  call 300  transmission granted");
+        assert!(matches!(
+            c,
+            Cmce::TxGranted(TxGranted {
+                transmitting: None,
+                ..
+            })
+        ));
+
+        // D-SDS-DATA with calling party type 0: the data type follows at once.
+        let mut b = cmce_head(15);
+        push(&mut b, 0, 2);
+        push(&mut b, 0, 2);
+        push(&mut b, 0xbeef, 16);
+        let Cmce::SdsData(d) = cmce_of(&b) else {
+            panic!()
+        };
+        assert_eq!((d.calling, d.user_data_16()), (None, Some(0xbeef)));
+        assert_eq!(
+            Cmce::SdsData(d).summary(),
+            "D-SDS-DATA  from no address  type 1  user data 0xBEEF"
+        );
+        // Type 3 is reserved: unreadable.
+        let mut b = cmce_head(15);
+        push(&mut b, 3, 2);
+        push(&mut b, 0, 40);
+        assert_eq!(L3::parse(&b), Some(L3::Malformed { pdisc: PDISC_CMCE }));
     }
 }

@@ -800,6 +800,16 @@ label is the same layer 3 text as the `--upper` line. Example lines (made-up val
   8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)
 ```
 
+A `CALL` line also counts the turns of speech (`turns ceased n wait n interrupt n`: D-TX
+CEASED, D-TX WAIT, D-TX INTERRUPT, shown when there is at least one) and ends with the
+D-RELEASE cause (`closed: ...`), the D-DISCONNECT cause if no D-RELEASE followed
+(`disconnecting: ...`) or `still open`. A call that continues under a new identifier (D-INFO,
+D-CALL RESTORE) is printed with the new one. With `--upper` every CMCE PDU of the downlink
+shows its fields (D-ALERT, D-CALL PROCEEDING, D-CONNECT ACK, D-DISCONNECT with the cause,
+D-INFO, D-TX CEASED/CONTINUE/WAIT/INTERRUPT, D-CALL RESTORE). A calling or transmitting party
+of type 0 carries no address: D-SDS-DATA and D-STATUS print `from no address`, the other PDUs
+leave it out.
+
 | Option | Type | Default | Meaning |
 |---|---|---|---|
 | `--channel <FREQ>` | frequency | center of the recording | Channel frequency |

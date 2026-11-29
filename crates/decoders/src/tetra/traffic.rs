@@ -357,10 +357,7 @@ impl TrafficTracker {
             }
         }
         let end = match &sdu.l3 {
-            Some(L3::Cmce(Cmce::Other {
-                pdu_type: 9,
-                call: Some(c),
-            })) => Some((*c, TrafficEnd::Ceased)),
+            Some(L3::Cmce(Cmce::TxCeased(t))) => Some((t.call, TrafficEnd::Ceased)),
             Some(L3::Cmce(Cmce::Release { call, .. })) => Some((*call, TrafficEnd::Released)),
             _ => None,
         };
@@ -388,7 +385,7 @@ impl TrafficTracker {
 // The binary constants of the tests are grouped by field.
 #[allow(clippy::unusual_byte_groupings)]
 mod tests {
-    use super::super::l3::{BasicService, Setup};
+    use super::super::l3::{BasicService, Setup, TxNotice};
     use super::super::pdu::AccessAssign;
     use super::*;
 
@@ -502,10 +499,12 @@ mod tests {
             &sdu(
                 12,
                 Address::Ssi(9001),
-                Some(L3::Cmce(Cmce::Other {
-                    pdu_type: 9,
-                    call: Some(12),
-                })),
+                Some(L3::Cmce(Cmce::TxCeased(TxNotice {
+                    call: 12,
+                    permission: false,
+                    notification: None,
+                    elements: Vec::new(),
+                }))),
             ),
             &mut out,
         );

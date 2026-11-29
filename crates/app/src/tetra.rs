@@ -81,6 +81,12 @@ pub fn describe(call: &Call) -> String {
             call.stolen
         ));
     }
+    if call.ceased + call.waits + call.interrupts > 0 {
+        parts.push(format!(
+            "turns ceased {} wait {} interrupt {}",
+            call.ceased, call.waits, call.interrupts
+        ));
+    }
     parts.push(format!(
         "{:.1} s  PDU {}",
         call.last_s - call.first_s,
@@ -89,9 +95,10 @@ pub fn describe(call: &Call) -> String {
     if !call.setup {
         parts.push("no D-SETUP".to_string());
     }
-    parts.push(match call.cause {
-        Some(cause) => format!("closed: {}", disconnect_cause(cause)),
-        None => "still open".to_string(),
+    parts.push(match (call.cause, call.disconnect) {
+        (Some(cause), _) => format!("closed: {}", disconnect_cause(cause)),
+        (None, Some(cause)) => format!("disconnecting: {}", disconnect_cause(cause)),
+        (None, None) => "still open".to_string(),
     });
     parts.join("  ")
 }
@@ -143,7 +150,11 @@ pub fn sds_event(sds: &SdsData, freq_hz: f64, unix_s: u64) -> Event {
         unix_s,
         freq_hz,
         protocol: "TETRA SDS",
-        detail: format!("SDS  from {}  to {to}", sds.calling),
+        detail: format!(
+            "SDS  from {}  to {to}",
+            sds.calling
+                .map_or_else(|| "no address".to_string(), |p| p.to_string())
+        ),
         text: String::new(),
         content,
         notes,
@@ -407,6 +418,27 @@ impl ActivityEvent {
         )
     }
 
+    /// The badge of the row.
+    pub fn badge(&self) -> &'static str {
+        match self {
+            ActivityEvent::Voice(_) => "VOICE",
+            ActivityEvent::Sds(_) => "SDS",
+            ActivityEvent::Status(_) => "STATUS",
+            ActivityEvent::Mm(_) => "MM",
+        }
+    }
+
+    /// The time of the row, `HH:MM:SS` in UTC.
+    pub fn time(&self) -> String {
+        let stamp = crate::recording::timestamp_utc(self.at());
+        format!("{}:{}:{}", &stamp[9..11], &stamp[11..13], &stamp[13..15])
+    }
+
+    /// The row as it is copied to the clipboard: badge, time and text.
+    pub fn copy_line(&self) -> String {
+        format!("{}  {}  {}", self.badge(), self.time(), self.text())
+    }
+
     /// The single-line text of the row, without the time.
     pub fn text(&self) -> String {
         match self {
@@ -422,6 +454,14 @@ impl ActivityEvent {
             ActivityEvent::Mm(m) => m.detail.clone(),
         }
     }
+}
+
+/// The rows as they are copied by "Copy all": one line each, newest first as in the list.
+pub fn copy_all(rows: &[ActivityEvent]) -> String {
+    rows.iter()
+        .map(ActivityEvent::copy_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The state of the TETRA cell on a VFO's channel, for the UI.
@@ -519,6 +559,10 @@ mod tests {
             pdus: 3,
             setup: true,
             cause: None,
+            disconnect: None,
+            ceased: 0,
+            waits: 0,
+            interrupts: 0,
             transmissions: 0,
             traffic_timeslots: 0,
             marker: None,
@@ -589,7 +633,7 @@ mod tests {
     #[test]
     fn a_short_data_message_has_its_own_event() {
         let sds = SdsData {
-            calling: Party::Ssi(1),
+            calling: Some(Party::Ssi(1)),
             destination: Some(Party::Ssi(2)),
             data_type: 3,
             data: Vec::new(),
@@ -862,5 +906,63 @@ mod tests {
         assert_eq!(slot.state, TimeslotKind::Idle);
         assert_eq!(slot.marker, None);
         assert_eq!(slot.owner, None);
+    }
+
+    #[test]
+    fn turns_and_the_disconnect_cause_are_described() {
+        let mut c = call(51, None, None);
+        c.ceased = 2;
+        c.interrupts = 1;
+        c.disconnect = Some(13);
+        assert_eq!(
+            describe(&c),
+            "turns ceased 2 wait 0 interrupt 1  1.0 s  PDU 3  disconnecting: timer expired"
+        );
+        // The D-RELEASE cause wins over the D-DISCONNECT one.
+        c.cause = Some(14);
+        assert!(describe(&c).ends_with("closed: closed by the network"));
+        // Without turns, nothing is added.
+        let c = call(52, None, None);
+        assert_eq!(describe(&c), "1.0 s  PDU 3  still open");
+    }
+
+    #[test]
+    fn rows_are_copied_with_badge_time_and_text() {
+        let sds = ActivityEvent::Sds(SdsEventData {
+            unix_s: 1_795_910_400 + 3_661,
+            detail: "SDS  from SSI 1  to SSI 2".into(),
+            summary: "position 44.8 N  10.3 E".into(),
+            notes: String::new(),
+        });
+        let mm = ActivityEvent::Mm(MmEventData {
+            unix_s: 1_795_910_400,
+            detail: "MM D-LOCATION UPDATE ACCEPT  roaming".into(),
+        });
+        assert_eq!((sds.badge(), mm.badge()), ("SDS", "MM"));
+        assert_eq!(
+            sds.copy_line(),
+            "SDS  01:01:01  SDS  from SSI 1  to SSI 2  position 44.8 N  10.3 E"
+        );
+        assert_eq!(
+            copy_all(&[sds.clone(), mm]),
+            "SDS  01:01:01  SDS  from SSI 1  to SSI 2  position 44.8 N  10.3 E\n\
+             MM  00:00:00  MM D-LOCATION UPDATE ACCEPT  roaming"
+        );
+        assert_eq!(copy_all(&[]), "");
+    }
+
+    #[test]
+    fn an_sds_without_a_calling_address() {
+        let sds = SdsData {
+            calling: None,
+            destination: Some(Party::Ssi(2)),
+            data_type: 0,
+            data: vec![0; 16],
+            tl: None,
+        };
+        assert_eq!(
+            sds_event(&sds, 0.0, 0).detail,
+            "SDS  from no address  to SSI 2"
+        );
     }
 }

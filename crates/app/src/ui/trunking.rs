@@ -6,7 +6,7 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::*;
 
 use crate::events::PANEL_CAPACITY;
-use crate::tetra::{ActivityEvent, ActivityFilter, TetraLock, TimeslotKind, TrunkCall};
+use crate::tetra::{ActivityEvent, ActivityFilter, TetraLock, TimeslotKind, TrunkCall, copy_all};
 use crate::ui::theme::{
     ACCENT, AMBER, BACKGROUND, CYAN, GREEN, GRID, PANEL, SURFACE, TEXT, TEXT_DIM,
 };
@@ -21,8 +21,8 @@ const CYAN_BG: u32 = 0x083038;
 const AMBER_BG: u32 = 0x33280a;
 /// Height of the compact Talkgroups panel, in pixels.
 const TALKGROUP_H: f32 = 210.0;
-/// Rows of the TETRA call log (newest first).
-const LOG_ROWS: usize = 40;
+/// Rows of the EDACS call log (newest first).
+const EDACS_LOG_ROWS: usize = 40;
 
 /// Trunking view. The hold/lockout/priority state lives in the engine's trunk tracker and
 /// comes back with every report; the toggles below only forward commands, so there is no
@@ -1114,8 +1114,11 @@ fn kv(key: &'static str, value: String, color: u32) -> Div {
         .child(div().text_color(rgb(color)).child(value))
 }
 
-/// Activity Stream: voice calls, SDS, pre-coded status and MM in one chronological list, with
-/// quick filters (the status rows go with the SDS filter).
+/// Activity Stream: voice calls, SDS, pre-coded status and MM in one chronological list
+/// (newest first, all the rows the engine keeps), with quick filters (the status rows go with
+/// the SDS filter). The list fills the panel and scrolls with its own scrollbar; a click on a
+/// row selects it and copies it, Ctrl+C copies the selected row again, "Copy all" copies the
+/// rows of the current filter.
 fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
     let filter = ws.activity_filter;
     let activity: Vec<ActivityEvent> = ws
@@ -1127,12 +1130,12 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
                 .iter()
                 .rev()
                 .filter(|e| e.matches(filter))
-                .take(LOG_ROWS)
                 .cloned()
                 .collect()
         })
         .unwrap_or_default();
     let count = activity.len();
+    let all_text = copy_all(&activity);
 
     let filters = div()
         .flex()
@@ -1170,6 +1173,18 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
             "activity-mm",
             "MM",
             AMBER,
+        ))
+        .child(div().flex_1())
+        .child(mini(
+            "activity-copy-all".to_string(),
+            "Copy all",
+            false,
+            CYAN,
+            move |_: &ClickEvent, _, cx: &mut App| {
+                if !all_text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(all_text.clone()));
+                }
+            },
         ));
 
     let list = if activity.is_empty() {
@@ -1183,6 +1198,11 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
             .overflow_y_scroll()
             .child(hint("waiting for TETRA activity"))
     } else {
+        let rows: Vec<Stateful<Div>> = activity
+            .iter()
+            .enumerate()
+            .map(|(i, e)| activity_row(ws, cx, i, e))
+            .collect();
         div()
             .id("tetra-activity-list")
             .track_scroll(&ws.scroll_activity)
@@ -1191,15 +1211,19 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
-            .children(activity.iter().map(activity_row).collect::<Vec<_>>())
+            // Room for the scrollbar drawn over the right edge.
+            .pr_3()
+            .children(rows)
     };
+    // The list is absolutely placed over the whole body, so it always takes all the height of
+    // the panel (and scrolls inside it) whatever the number of rows.
     let list = div()
         .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .child(list)
+        .child(div().absolute().inset_0().flex().flex_col().child(list))
         .child(scroll_bar("tetra-activity-bar", &ws.scroll_activity));
 
     panel(
@@ -1215,6 +1239,17 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
         ),
         div()
             .id("tetra-activity")
+            .track_focus(&ws.activity_focus)
+            .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
+                let k = &e.keystroke;
+                if k.modifiers.secondary()
+                    && k.key.eq_ignore_ascii_case("c")
+                    && let Some((_, line)) = &view.activity_selected
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
             .flex_1()
@@ -1245,25 +1280,50 @@ fn filter_button(
     )
 }
 
-/// One row of the activity stream: coloured badge, time and the decoded text.
-fn activity_row(event: &ActivityEvent) -> Div {
-    let (badge, color) = match event {
-        ActivityEvent::Voice(_) => ("VOICE", CYAN),
-        ActivityEvent::Sds(_) => ("SDS", GREEN),
-        ActivityEvent::Status(_) => ("STATUS", GREEN),
-        ActivityEvent::Mm(_) => ("MM", AMBER),
+/// One row of the activity stream: coloured badge, time and the decoded text. A click selects
+/// the row (highlighted) and copies it; the activity panel takes the focus for Ctrl+C.
+fn activity_row(
+    ws: &Workspace,
+    cx: &mut Context<Workspace>,
+    index: usize,
+    event: &ActivityEvent,
+) -> Stateful<Div> {
+    let color = match event {
+        ActivityEvent::Voice(_) => CYAN,
+        ActivityEvent::Sds(_) | ActivityEvent::Status(_) => GREEN,
+        ActivityEvent::Mm(_) => AMBER,
     };
-    let stamp = crate::recording::timestamp_utc(event.at());
-    let time = format!("{}:{}:{}", &stamp[9..11], &stamp[11..13], &stamp[13..15]);
+    let line = event.copy_line();
+    let key = (event.at(), line.clone());
+    let selected = ws.activity_selected.as_ref() == Some(&key);
     div()
+        .id(("tetra-activity-row", index))
         .flex()
+        .flex_none()
         .items_center()
         .gap_2()
         .px_3()
         .py_0()
         .text_xs()
-        .child(div().w(px(44.0)).text_color(rgb(color)).child(badge))
-        .child(div().w(px(58.0)).text_color(rgb(TEXT_DIM)).child(time))
+        .cursor_pointer()
+        .bg(if selected {
+            rgba(CYAN_BG << 8 | 0xff)
+        } else {
+            rgba(0)
+        })
+        .hover(|d| d.bg(rgb(PANEL2)))
+        .child(
+            div()
+                .w(px(44.0))
+                .text_color(rgb(color))
+                .child(event.badge()),
+        )
+        .child(
+            div()
+                .w(px(58.0))
+                .text_color(rgb(TEXT_DIM))
+                .child(event.time()),
+        )
         .child(
             div()
                 .flex_1()
@@ -1272,6 +1332,12 @@ fn activity_row(event: &ActivityEvent) -> Div {
                 .text_color(rgb(TEXT))
                 .child(event.text()),
         )
+        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+            view.activity_selected = Some(key.clone());
+            view.activity_focus.focus(window, cx);
+            cx.notify();
+        }))
 }
 
 /// EDACS layout: site header, calls with NFM/ProVoice/Emergency badges, the editable LCN table
@@ -1536,7 +1602,7 @@ fn edacs_log_panel(ws: &Workspace) -> Div {
         .events
         .latest(PANEL_CAPACITY)
         .filter(|event| event.protocol == "EDACS")
-        .take(LOG_ROWS)
+        .take(EDACS_LOG_ROWS)
         .map(|event| row(event.line()))
         .collect();
     let count = rows.len();

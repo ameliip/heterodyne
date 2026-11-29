@@ -52,6 +52,16 @@ pub struct Call {
     pub following: bool,
 }
 
+/// A call that continues under a new identifier (D-INFO, D-CALL RESTORE): old and new.
+fn renamed(sdu: &TmSdu) -> Option<(u16, u16)> {
+    let (old, new) = match &sdu.l3 {
+        Some(L3::Cmce(Cmce::Info(i))) => (i.call, i.new_call?),
+        Some(L3::Cmce(Cmce::CallRestore(r))) => (r.call, r.new_call?),
+        _ => return None,
+    };
+    (old != new).then_some((old, new))
+}
+
 /// Call identifier of a CMCE PDU.
 fn call_of(sdu: &TmSdu) -> Option<u16> {
     match &sdu.l3 {
@@ -108,6 +118,9 @@ impl Tracker {
     /// When a call that is already followed is re-allocated (another carrier or another
     /// usage marker), a new [`Follow`] is emitted so the caller re-wires its receiver.
     pub fn push(&mut self, sdu: &TmSdu, out: &mut Vec<Action>) {
+        if let Some((old, new)) = renamed(sdu) {
+            self.rename(old, new, out);
+        }
         if let Some(L3::Cmce(Cmce::Release { call, .. })) = &sdu.l3 {
             self.release(*call, out);
             return;
@@ -253,6 +266,20 @@ impl Tracker {
     }
 
     /// Drops the VFO of `call` if it has one, and removes the call (end of call).
+    /// The call `old` continues as `new`: a followed call is dropped under the old identifier
+    /// and followed again under the new one, on the same channel.
+    fn rename(&mut self, old: u16, new: u16, out: &mut Vec<Action>) {
+        let Some(c) = self.calls.remove(&old) else {
+            return;
+        };
+        let following = c.following;
+        self.calls.insert(new, c);
+        if following {
+            out.push(Action::Drop { call: old });
+            out.push(Action::Follow(self.follow_for(new)));
+        }
+    }
+
     fn release(&mut self, call: u16, out: &mut Vec<Action>) {
         if let Some(c) = self.calls.remove(&call)
             && c.following
@@ -268,7 +295,7 @@ impl Tracker {
 mod tests {
     use super::*;
     use heterodyne_decoders::tetra::Channel;
-    use heterodyne_decoders::tetra::l3::{BasicService, Setup};
+    use heterodyne_decoders::tetra::l3::{BasicService, Info, Setup};
     use heterodyne_decoders::tetra::pdu::TdmaTime;
 
     fn sysinfo() -> SysInfo {
@@ -472,5 +499,66 @@ mod tests {
             })
         );
         assert!(t.following().any(|(id, _)| *id == 12));
+    }
+
+    #[test]
+    fn a_call_with_a_new_identifier_keeps_its_channel() {
+        let mut t = Tracker::new(4);
+        t.set_sysinfo(sysinfo());
+        let mut out = Vec::new();
+        t.push(&sdu(2891, setup(12, 3)), &mut out);
+        assert_eq!(out.len(), 1);
+        let info = |call: u16, new_call: Option<u16>| {
+            let mut s = sdu(
+                2891,
+                L3::Cmce(Cmce::Info(Box::new(Info {
+                    call,
+                    reset_timer: false,
+                    poll_request: false,
+                    new_call,
+                    timeout: None,
+                    setup_timeout: None,
+                    ownership: None,
+                    modify: None,
+                    call_status: None,
+                    temporary: None,
+                    notification: None,
+                    poll_percentage: None,
+                    poll_number: None,
+                    elements: Vec::new(),
+                }))),
+            );
+            s.chan_alloc = None;
+            s
+        };
+        // Without a new identifier, or with the same one: nothing.
+        t.push(&info(12, None), &mut out);
+        t.push(&info(12, Some(12)), &mut out);
+        assert_eq!(out.len(), 1);
+        t.push(&info(12, Some(13)), &mut out);
+        let Action::Follow(f) = &out[0] else { panic!() };
+        assert_eq!(out[1], Action::Drop { call: 12 });
+        assert_eq!(
+            out[2],
+            Action::Follow(Follow {
+                call: 13,
+                ..f.clone()
+            })
+        );
+        assert!(t.following().any(|(id, _)| *id == 13));
+        // The D-RELEASE of the new identifier frees the VFO.
+        t.push(
+            &sdu(
+                2891,
+                L3::Cmce(Cmce::Release {
+                    call: 13,
+                    cause: 1,
+                    notification: None,
+                }),
+            ),
+            &mut out,
+        );
+        assert_eq!(out[3], Action::Drop { call: 13 });
+        assert_eq!(t.following().count(), 0);
     }
 }

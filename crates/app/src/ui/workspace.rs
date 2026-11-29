@@ -448,6 +448,10 @@ pub struct Workspace {
     pub(crate) trunk_report: Option<TrunkReport>,
     /// Which activity kinds the Activity Stream shows.
     pub(crate) activity_filter: ActivityFilter,
+    /// The selected Activity Stream row (time and copied line), copied again by Ctrl+C.
+    pub(crate) activity_selected: Option<(u64, String)>,
+    /// Keyboard focus of the Activity Stream, so Ctrl+C reaches it after a click on a row.
+    pub(crate) activity_focus: FocusHandle,
     /// Latest EDACS tracker state of the listening VFO.
     pub(crate) edacs_report: Option<EdacsReport>,
     /// Text-editing state of the EDACS LCN table (`1=866.025, 2=866.0375, ...`).
@@ -683,6 +687,7 @@ impl Workspace {
         let bookmark_edit_freq_input = cx.new(|cx| InputState::new(window, cx));
         let bookmark_edit_group_input = cx.new(|cx| InputState::new(window, cx));
         let bookmark_manager_focus = cx.focus_handle();
+        let activity_focus = cx.focus_handle();
 
         // The dongle dropdown lists what is plugged in now. The saved index is kept when that
         // dongle is present; otherwise the first connected one is selected.
@@ -913,6 +918,8 @@ impl Workspace {
             acars_report: None,
             trunk_report: None,
             activity_filter: ActivityFilter::All,
+            activity_selected: None,
+            activity_focus,
             edacs_report: None,
             edacs_table_input,
             edacs_table_text,

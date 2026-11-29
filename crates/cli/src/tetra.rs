@@ -1130,10 +1130,7 @@ fn same_l3(want: &TetraL3Truth, got: Option<&L3>) -> bool {
         TetraL3Truth::TxGranted { call, grant, party } => matches!(cmce, Some(Cmce::TxGranted(t))
             if t.call == *call && t.grant == *grant && ssi(t.transmitting) == *party),
         TetraL3Truth::TxCeased { call } => {
-            cmce == Some(&Cmce::Other {
-                pdu_type: 9,
-                call: Some(*call),
-            })
+            matches!(cmce, Some(Cmce::TxCeased(t)) if t.call == *call)
         }
         TetraL3Truth::Release {
             call,
@@ -1147,7 +1144,7 @@ fn same_l3(want: &TetraL3Truth, got: Option<&L3>) -> bool {
             })
         }
         TetraL3Truth::Sds { calling, data } => matches!(cmce, Some(Cmce::SdsData(d))
-            if d.calling.ssi() == Some(*calling) && d.data == *data),
+            if ssi(d.calling) == Some(*calling) && d.data == *data),
     }
 }
 
@@ -1540,7 +1537,7 @@ mod message_tests {
         );
 
         let sds = L3::Cmce(Cmce::SdsData(Box::new(SdsData {
-            calling: Party::Ssi(2003),
+            calling: Some(Party::Ssi(2003)),
             destination: Some(Party::Ssi(9)),
             data_type: 0,
             data: vec![0; 16],

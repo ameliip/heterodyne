@@ -1,7 +1,9 @@
 //! TETRA calls from the downlink CMCE: one event per call, from the first D-SETUP (or, if
 //! the call is joined after it started, from the first PDU carrying its identifier) to the
 //! D-RELEASE, with the called party (group or SSI the D-SETUP goes to), the caller, who got
-//! the word (D-TX GRANTED), the channel assigned by the MAC and the traffic seen on the
+//! the word (D-TX GRANTED, D-TX INTERRUPT), the turns that ended or were suspended (D-TX
+//! CEASED, D-TX WAIT), the D-DISCONNECT cause, the new identifier of a D-INFO or D-CALL
+//! RESTORE, the channel assigned by the MAC and the traffic seen on the
 //! carrier (segments of [`TrafficTracker`](super::traffic::TrafficTracker), with the TCH
 //! blocks collected).
 
@@ -46,6 +48,13 @@ pub struct Call {
     pub setup: bool,
     /// Cause of the D-RELEASE (`None` if the call was still open at the end).
     pub cause: Option<u8>,
+    /// Cause of the D-DISCONNECT, if the network started clearing the call.
+    pub disconnect: Option<u8>,
+    /// Turns of speech: ended (D-TX CEASED), suspended (D-TX WAIT), taken by another
+    /// party (D-TX INTERRUPT).
+    pub ceased: u32,
+    pub waits: u32,
+    pub interrupts: u32,
     /// Traffic: segments (transmissions), timeslots (one per bit) and last usage marker,
     /// timeslots with the traffic AACH, duration, full and half TCH blocks, stolen half
     /// slots, and the TCH blocks in order.
@@ -83,6 +92,10 @@ impl Call {
             pdus: 0,
             setup: false,
             cause: None,
+            disconnect: None,
+            ceased: 0,
+            waits: 0,
+            interrupts: 0,
             transmissions: 0,
             traffic_timeslots: 0,
             marker: None,
@@ -162,6 +175,13 @@ impl fmt::Display for Call {
                 self.stolen
             )?;
         }
+        if self.ceased + self.waits + self.interrupts > 0 {
+            write!(
+                f,
+                "  turns ceased {} wait {} interrupt {}",
+                self.ceased, self.waits, self.interrupts
+            )?;
+        }
         write!(
             f,
             "  {:.1} s  PDU {}",
@@ -171,9 +191,10 @@ impl fmt::Display for Call {
         if !self.setup {
             write!(f, "  no D-SETUP")?;
         }
-        match self.cause {
-            Some(c) => write!(f, "  closed: {}", disconnect_cause(c)),
-            None => write!(f, "  still open"),
+        match (self.cause, self.disconnect) {
+            (Some(c), _) => write!(f, "  closed: {}", disconnect_cause(c)),
+            (None, Some(c)) => write!(f, "  disconnecting: {}", disconnect_cause(c)),
+            (None, None) => write!(f, "  still open"),
         }
     }
 }
@@ -258,6 +279,34 @@ impl CallTracker {
                     call.talker(w);
                 }
             }
+            Cmce::TxInterrupt(t) => {
+                call.interrupts += 1;
+                call.encrypted = Some(t.encryption);
+                if let Some(w) = t.transmitting
+                    && (t.grant == 0 || t.grant == 3)
+                {
+                    call.talker(w);
+                }
+            }
+            Cmce::TxCeased(_) => call.ceased += 1,
+            Cmce::TxWait(_) => call.waits += 1,
+            Cmce::Alert(a) => call.service = call.service.or(a.service),
+            Cmce::CallProceeding(p) => call.service = call.service.or(p.service),
+            Cmce::ConnectAck(a) => call.timeout = call.timeout.or(Some(a.timeout)),
+            Cmce::Disconnect(d) => call.disconnect = Some(d.cause),
+            Cmce::Info(info) => {
+                call.timeout = info.timeout.or(call.timeout);
+                call.temporary = info.temporary.or(call.temporary);
+                if let Some(n) = info.new_call {
+                    call.id = n;
+                }
+            }
+            Cmce::CallRestore(r) => {
+                call.timeout = r.timeout.or(call.timeout);
+                if let Some(n) = r.new_call {
+                    call.id = n;
+                }
+            }
             Cmce::Release { cause, .. } => {
                 call.cause = Some(*cause);
                 out.push(self.open.remove(i));
@@ -300,7 +349,9 @@ impl CallTracker {
 // The binary constants of the tests are grouped by field.
 #[allow(clippy::unusual_byte_groupings)]
 mod tests {
-    use super::super::l3::{Party, Setup, TxGranted};
+    use super::super::l3::{
+        Alert, ConnectAck, Disconnect, Info, Party, Setup, TxGranted, TxInterrupt, TxNotice,
+    };
     use super::super::mac::Channel;
     use super::super::pdu::Address;
     use super::*;
@@ -361,10 +412,12 @@ mod tests {
             &sdu(
                 7.5,
                 9002,
-                Cmce::Other {
-                    pdu_type: 9,
-                    call: Some(40),
-                },
+                Cmce::TxCeased(TxNotice {
+                    call: 40,
+                    permission: false,
+                    notification: None,
+                    elements: Vec::new(),
+                }),
             ),
             &mut out,
         );
@@ -390,7 +443,7 @@ mod tests {
         t.finish(&mut out);
         assert_eq!(
             out[1].to_string(),
-            "call 40  to -  from -  0.0 s  PDU 1  no D-SETUP  still open"
+            "call 40  to -  from -  turns ceased 1 wait 0 interrupt 0  0.0 s  PDU 1  no D-SETUP  still open"
         );
     }
 
@@ -483,6 +536,138 @@ mod tests {
         assert_eq!(
             out[0].to_string(),
             "call 5  to -  from -  traffic TN 2 usage 9  2 transmissions 0.85 s  slots 15  TCH 13 full 2 halves  STCH 2  1.0 s  PDU 1  no D-SETUP  closed: user request"
+        );
+    }
+
+    #[test]
+    fn turns_interrupt_disconnect_and_new_identifier() {
+        let notice = |call: u16| TxNotice {
+            call,
+            permission: false,
+            notification: None,
+            elements: Vec::new(),
+        };
+        let interrupt = |grant: u8, who: Option<Party>| {
+            Cmce::TxInterrupt(TxInterrupt {
+                call: 50,
+                grant,
+                permission: false,
+                encryption: true,
+                notification: None,
+                transmitting: who,
+                elements: Vec::new(),
+            })
+        };
+        let mut t = CallTracker::new();
+        let mut out = Vec::new();
+        t.push(
+            &sdu(
+                1.0,
+                9001,
+                Cmce::Alert(Alert {
+                    call: 50,
+                    setup_timeout: 0,
+                    duplex: false,
+                    queued: false,
+                    service: Some(BasicService(0b000_0_01_00)),
+                    notification: None,
+                    elements: Vec::new(),
+                }),
+            ),
+            &mut out,
+        );
+        t.push(
+            &sdu(2.0, 9001, interrupt(0, Some(Party::Ssi(2003)))),
+            &mut out,
+        );
+        // Not granted: nobody gets the word.
+        t.push(
+            &sdu(2.5, 9001, interrupt(1, Some(Party::Ssi(2004)))),
+            &mut out,
+        );
+        t.push(&sdu(3.0, 9001, Cmce::TxWait(notice(50))), &mut out);
+        t.push(&sdu(4.0, 9001, Cmce::TxCeased(notice(50))), &mut out);
+        t.push(
+            &sdu(
+                5.0,
+                9001,
+                Cmce::ConnectAck(ConnectAck {
+                    call: 50,
+                    timeout: 4,
+                    grant: 0,
+                    permission: false,
+                    notification: None,
+                    elements: Vec::new(),
+                }),
+            ),
+            &mut out,
+        );
+        // D-INFO: the call goes on as 51.
+        t.push(
+            &sdu(
+                6.0,
+                9001,
+                Cmce::Info(Box::new(Info {
+                    call: 50,
+                    reset_timer: false,
+                    poll_request: false,
+                    new_call: Some(51),
+                    timeout: None,
+                    setup_timeout: None,
+                    ownership: None,
+                    modify: None,
+                    call_status: None,
+                    temporary: Some(77),
+                    notification: None,
+                    poll_percentage: None,
+                    poll_number: None,
+                    elements: Vec::new(),
+                })),
+            ),
+            &mut out,
+        );
+        t.push(
+            &sdu(
+                7.0,
+                9001,
+                Cmce::Disconnect(Disconnect {
+                    call: 51,
+                    cause: 13,
+                    notification: None,
+                    elements: Vec::new(),
+                }),
+            ),
+            &mut out,
+        );
+        assert_eq!(t.open().len(), 1);
+        let c = &t.open()[0];
+        assert_eq!((c.id, c.timeout, c.temporary), (51, Some(4), Some(77)));
+        assert_eq!((c.ceased, c.waits, c.interrupts), (1, 1, 2));
+        assert_eq!(c.encrypted, Some(true));
+        assert_eq!(
+            c.to_string(),
+            "call 51  to -  from -  group voice, clear  encrypted  talker 2003  \
+             turns ceased 1 wait 1 interrupt 2  6.0 s  PDU 8  no D-SETUP  disconnecting: timer expired"
+        );
+        // The D-RELEASE closes it with its own cause.
+        t.push(
+            &sdu(
+                7.5,
+                9001,
+                Cmce::Release {
+                    call: 51,
+                    cause: 14,
+                    notification: None,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].cause, out[0].disconnect), (Some(14), Some(13)));
+        assert!(
+            out[0]
+                .to_string()
+                .ends_with("closed: closed by the network")
         );
     }
 }
