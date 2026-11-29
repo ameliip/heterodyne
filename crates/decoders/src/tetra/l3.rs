@@ -1,7 +1,11 @@
 //! TETRA downlink layer 3, from the TL-SDU: MLE protocol discriminator (18.5.21) and MLE
 //! PDUs (D-NWRK-BROADCAST with the neighbour cells, 18.4.1.4), MM (type only) and CMCE
-//! (14.7.1: D-SETUP, D-CONNECT, D-TX GRANTED, D-RELEASE, D-SDS-DATA; of the others the type
-//! and the call identifier).
+//! (14.7.1: D-SETUP, D-CONNECT, D-TX GRANTED, D-RELEASE, D-SDS-DATA, D-STATUS; of the others
+//! the type and the call identifier).
+//!
+//! D-STATUS checked against tetra-bluestation (`d_status.rs`, `pre_coded_status.rs`) and
+//! osmo-tetra-sq5bpf (`parse_d_status`); the SDS-TL short report range starts at 0x7C00 (the
+//! `011111` PDU type), not at 31743 as in bluestation's table.
 //!
 //! Fields transcribed from the standard and checked against osmo-tetra-sq5bpf (`parse_d_setup`,
 //! `parse_d_nwrk_broadcast`, `parse_nci_ca`, `parse_d_sds_data`) and against the Wireshark
@@ -98,6 +102,18 @@ impl Party {
             Party::Sna(_) => None,
             Party::Ssi(s) | Party::Tsi(s, _) => Some(s),
         }
+    }
+}
+
+/// Calling party of a downlink PDU (14.8.9, note 1 of 14.7.1.11): type 1 SSI, type 2 SSI and
+/// extension; type 0 carries no address (there is no SNA field, unlike the called party), 3 is
+/// reserved. As tetra-bluestation; osmo-tetra-sq5bpf reads 8 SNA bits for type 0.
+fn calling_party(r: &mut Reader) -> Option<Option<Party>> {
+    match r.take(2)? {
+        0 => Some(None),
+        1 => Some(Some(Party::Ssi(r.take(24)?))),
+        2 => Some(Some(Party::Tsi(r.take(24)?, r.take(24)?))),
+        _ => None,
     }
 }
 
@@ -704,6 +720,87 @@ impl SdsData {
     }
 }
 
+/// Pre-coded status (14.8.34, table 14.72), the 16 bits of a D-STATUS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreCodedStatus {
+    /// 0: emergency.
+    Emergency,
+    /// 1..=0x7BFF: reserved.
+    Reserved(u16),
+    /// 0x7C00..=0x7FFF: SDS-TL short report (29.4.2.3): `011111`, short report type
+    /// (2 bits) and the message reference of the SDS it answers.
+    ShortReport { report_type: u8, reference: u8 },
+    /// 0x8000..=0xFFFF: network or user specific (the meaning is set by the network).
+    NetworkUser(u16),
+}
+
+impl PreCodedStatus {
+    pub fn from_raw(value: u16) -> PreCodedStatus {
+        match value {
+            0 => PreCodedStatus::Emergency,
+            0x7c00..=0x7fff => PreCodedStatus::ShortReport {
+                report_type: (value >> 8 & 3) as u8,
+                reference: value as u8,
+            },
+            0x8000.. => PreCodedStatus::NetworkUser(value),
+            _ => PreCodedStatus::Reserved(value),
+        }
+    }
+
+    pub fn raw(self) -> u16 {
+        match self {
+            PreCodedStatus::Emergency => 0,
+            PreCodedStatus::Reserved(v) | PreCodedStatus::NetworkUser(v) => v,
+            PreCodedStatus::ShortReport {
+                report_type,
+                reference,
+            } => 0x7c00 | u16::from(report_type & 3) << 8 | u16::from(reference),
+        }
+    }
+}
+
+/// Short report type (29.4.3.11, table 29.23).
+pub fn short_report_type(t: u8) -> &'static str {
+    match t & 3 {
+        0 => "protocol or encoding not supported",
+        1 => "destination memory full",
+        2 => "message received",
+        _ => "message consumed",
+    }
+}
+
+impl fmt::Display for PreCodedStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "status 0x{:04X}", self.raw())?;
+        match *self {
+            PreCodedStatus::Emergency => write!(f, " (emergency)"),
+            PreCodedStatus::Reserved(_) => write!(f, " (reserved)"),
+            PreCodedStatus::ShortReport {
+                report_type,
+                reference,
+            } => write!(
+                f,
+                " (SDS short report: {}, reference {reference})",
+                short_report_type(report_type)
+            ),
+            PreCodedStatus::NetworkUser(v) => write!(f, " (network/user {v})"),
+        }
+    }
+}
+
+/// D-STATUS (14.7.1.11): a pre-coded status from a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// The party that sent the status; `None` with calling party type 0, which carries no
+    /// address on the downlink.
+    pub calling: Option<Party>,
+    /// Destination, from the TM-SDU address (as for the SDS).
+    pub destination: Option<Party>,
+    pub status: PreCodedStatus,
+    /// Type 3 elements after the O-bit: external subscriber number, DM-MS address.
+    pub elements: Vec<Type3Element>,
+}
+
 /// Coding of the SDS-TL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdsCoding {
@@ -1129,6 +1226,8 @@ pub enum Cmce {
         notification: Option<u8>,
     },
     SdsData(Box<SdsData>),
+    /// D-STATUS: pre-coded status.
+    Status(Status),
     /// D-FACILITY: supplementary services.
     Facility(Facility),
     Other {
@@ -1268,6 +1367,21 @@ impl Cmce {
                     tl,
                 }))
             }
+            8 => {
+                let calling = calling_party(r)?;
+                let status = PreCodedStatus::from_raw(r.take(16)? as u16);
+                let elements = if r.flag()? {
+                    type3_list(r, &[])
+                } else {
+                    Vec::new()
+                };
+                Cmce::Status(Status {
+                    calling,
+                    destination: None,
+                    status,
+                    elements,
+                })
+            }
             16 => Cmce::Facility(Facility {
                 elements: if r.flag()? {
                     type3_list(r, &[])
@@ -1293,6 +1407,7 @@ impl Cmce {
             Cmce::TxGranted(_) => 11,
             Cmce::Release { .. } => 6,
             Cmce::SdsData(_) => 15,
+            Cmce::Status(_) => 8,
             Cmce::Facility(_) => 16,
             Cmce::Other { pdu_type, .. } => *pdu_type,
         }
@@ -1312,7 +1427,7 @@ impl Cmce {
             Cmce::Connect(c) => Some(c.call),
             Cmce::TxGranted(t) => Some(t.call),
             Cmce::Release { call, .. } => Some(*call),
-            Cmce::SdsData(_) => None,
+            Cmce::SdsData(_) | Cmce::Status(_) => None,
             Cmce::Facility(_) => None,
             Cmce::Other { call, .. } => *call,
         }
@@ -1372,6 +1487,23 @@ impl Cmce {
                     d.calling,
                     d.data_type + 1
                 )
+            }
+            Cmce::Status(s) => {
+                let to = s.destination.map_or(String::new(), |p| format!("  to {p}"));
+                let elements: Vec<String> = s
+                    .elements
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "  {}",
+                            e.summary_named(CMCE_TYPE3_NAMES[usize::from(e.identifier & 15)])
+                        )
+                    })
+                    .collect();
+                let from = s
+                    .calling
+                    .map_or_else(|| "no address".to_string(), |p| p.to_string());
+                format!("{name}  from {from}{to}  {}{}", s.status, elements.concat())
             }
             Cmce::Other { call, .. } => match call {
                 Some(c) => format!("{name}  call {c}"),
@@ -1671,8 +1803,13 @@ mod tests {
             .collect()
     }
 
+    /// `n` bits of `v`, most significant first (zeros above bit 63, for long padding).
     fn push(b: &mut Vec<u8>, v: u64, n: usize) {
-        b.extend((0..n).rev().map(|k| (v >> k & 1) as u8));
+        b.extend(
+            (0..n)
+                .rev()
+                .map(|k| (v.checked_shr(k as u32).unwrap_or(0) & 1) as u8),
+        );
     }
 
     #[test]
@@ -1881,6 +2018,161 @@ mod tests {
             L3::parse(&b).unwrap().summary(),
             "MM D-LOCATION UPDATE ACCEPT"
         );
+    }
+
+    /// A D-STATUS: calling party, 16-bit status and, with the O-bit, type 3 elements.
+    fn d_status(calling: &[(u64, usize)], status: u16, tail: &[(u64, usize)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        push(&mut b, 2, 3);
+        push(&mut b, 8, 5);
+        for &(v, n) in calling {
+            push(&mut b, v, n);
+        }
+        push(&mut b, u64::from(status), 16);
+        for &(v, n) in tail {
+            push(&mut b, v, n);
+        }
+        b
+    }
+
+    #[test]
+    fn status_pdus() {
+        // SSI 2002, network/user status 0x8001, no O-bit.
+        let b = d_status(&[(1, 2), (2002, 24)], 0x8001, &[(0, 1)]);
+        let L3::Cmce(c) = L3::parse(&b).unwrap() else {
+            panic!()
+        };
+        assert_eq!((c.pdu_type(), c.name(), c.call()), (8, "D-STATUS", None));
+        assert_eq!(
+            c.summary(),
+            "D-STATUS  from SSI 2002  status 0x8001 (network/user 32769)"
+        );
+        let Cmce::Status(s) = c else { panic!() };
+        assert_eq!(s.calling, Some(Party::Ssi(2002)));
+        assert_eq!(s.status, PreCodedStatus::NetworkUser(0x8001));
+        assert!(s.elements.is_empty() && s.destination.is_none());
+
+        // Emergency from a TSI, with the destination filled in (by the upper MAC).
+        let b = d_status(&[(2, 2), (7, 24), (0x3c8, 24)], 0, &[(0, 1)]);
+        let Some(L3::Cmce(Cmce::Status(mut s))) = L3::parse(&b) else {
+            panic!()
+        };
+        assert_eq!(s.calling, Some(Party::Tsi(7, 0x3c8)));
+        s.destination = Some(Party::Ssi(9));
+        assert_eq!(
+            Cmce::Status(s).summary(),
+            "D-STATUS  from SSI 7 est 968  to SSI 9  status 0x0000 (emergency)"
+        );
+
+        // Calling party type 0 (no address) and an SDS-TL short report: message consumed,
+        // reference 0x2A.
+        let b = d_status(&[(0, 2)], 0x7f2a, &[(0, 1)]);
+        let Some(L3::Cmce(c @ Cmce::Status(_))) = L3::parse(&b) else {
+            panic!()
+        };
+        assert_eq!(
+            c.summary(),
+            "D-STATUS  from no address  status 0x7F2A (SDS short report: message consumed, reference 42)"
+        );
+        let Cmce::Status(s) = c else { panic!() };
+        assert_eq!(s.calling, None);
+        assert_eq!(
+            s.status,
+            PreCodedStatus::ShortReport {
+                report_type: 3,
+                reference: 0x2a
+            }
+        );
+        assert_eq!(
+            s.status.to_string(),
+            "status 0x7F2A (SDS short report: message consumed, reference 42)"
+        );
+
+        // The range edges of table 14.72.
+        assert_eq!(
+            PreCodedStatus::from_raw(0x7bff),
+            PreCodedStatus::Reserved(0x7bff)
+        );
+        assert_eq!(PreCodedStatus::from_raw(1), PreCodedStatus::Reserved(1));
+        assert_eq!(
+            PreCodedStatus::from_raw(0x7c00),
+            PreCodedStatus::ShortReport {
+                report_type: 0,
+                reference: 0
+            }
+        );
+        assert_eq!(
+            PreCodedStatus::from_raw(0x7dff),
+            PreCodedStatus::ShortReport {
+                report_type: 1,
+                reference: 0xff
+            }
+        );
+        assert_eq!(
+            PreCodedStatus::from_raw(0x7fff),
+            PreCodedStatus::ShortReport {
+                report_type: 3,
+                reference: 0xff
+            }
+        );
+        assert_eq!(
+            PreCodedStatus::from_raw(0x8000),
+            PreCodedStatus::NetworkUser(0x8000)
+        );
+        for v in [0u16, 1, 0x7bff, 0x7c00, 0x7e05, 0x7fff, 0x8000, 0xffff] {
+            assert_eq!(PreCodedStatus::from_raw(v).raw(), v);
+        }
+        assert_eq!(short_report_type(0), "protocol or encoding not supported");
+        assert_eq!(short_report_type(1), "destination memory full");
+        assert_eq!(short_report_type(2), "message received");
+        assert_eq!(
+            PreCodedStatus::Reserved(5).to_string(),
+            "status 0x0005 (reserved)"
+        );
+
+        // O-bit with two type 3 elements (external subscriber number 12 bits, DM-MS address
+        // 24 bits), then the M-bit at 0.
+        let tail = [
+            (1, 1),
+            (1, 1),
+            (2, 4),
+            (12, 11),
+            (0xabc, 12),
+            (1, 1),
+            (6, 4),
+            (24, 11),
+            (0x123456, 24),
+            (0, 1),
+        ];
+        let b = d_status(&[(1, 2), (2002, 24)], 0x8002, &tail);
+        let L3::Cmce(c) = L3::parse(&b).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            c.summary(),
+            concat!(
+                "D-STATUS  from SSI 2002  status 0x8002 (network/user 32770)",
+                "  external subscriber number (type 2 rep 1 12 bits)",
+                "  DM-MS address (type 6 rep 1 24 bits)"
+            )
+        );
+        // Without the O-bit the same bits are not elements.
+        let mut no_o = tail;
+        no_o[0] = (0, 1);
+        let b = d_status(&[(1, 2), (2002, 24)], 0x8002, &no_o);
+        let Some(L3::Cmce(Cmce::Status(s))) = L3::parse(&b) else {
+            panic!()
+        };
+        assert!(s.elements.is_empty());
+        // Too short (status cut): unreadable.
+        let b = d_status(&[(1, 2), (2002, 24)], 0x8002, &[]);
+        assert_eq!(
+            L3::parse(&b[..b.len() - 1]).unwrap(),
+            L3::Malformed { pdisc: PDISC_CMCE }
+        );
+        // Reserved calling party type: unreadable.
+        let b = d_status(&[(3, 2), (2002, 24)], 0x8002, &[(0, 1)]);
+        assert_eq!(L3::parse(&b).unwrap(), L3::Malformed { pdisc: PDISC_CMCE });
     }
 
     /// The SDS-TL content of a D-SDS-DATA with length, from its bytes.

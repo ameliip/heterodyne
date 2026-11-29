@@ -139,6 +139,61 @@ pub fn sdu_line(s: &TmSdu, sysinfo: Option<&SysInfo>, bits: bool) -> String {
     format!("{mac} | {llc} | {l3}{tm}")
 }
 
+/// Kind of a message line: printed always, like `CALL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    Sds,
+    Status,
+    Mm,
+}
+
+impl MessageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MessageKind::Sds => "SDS",
+            MessageKind::Status => "STATUS",
+            MessageKind::Mm => "MM",
+        }
+    }
+}
+
+/// The message line of a TM-SDU with a D-SDS-DATA, a D-STATUS or an MM PDU: the same layer 3
+/// text as the `--upper` line, without the discriminator.
+pub fn message_line(s: &TmSdu) -> Option<(MessageKind, String)> {
+    let (kind, text) = match s.l3.as_ref()? {
+        L3::Cmce(c @ Cmce::SdsData(_)) => (MessageKind::Sds, c.summary()),
+        L3::Cmce(c @ Cmce::Status(_)) => (MessageKind::Status, c.summary()),
+        L3::Mm(m) => (MessageKind::Mm, m.detail()),
+        _ => return None,
+    };
+    Some((
+        kind,
+        format!(
+            "{}  {}  {text}",
+            prefix(s.at_s, s.slot, s.time),
+            kind.label()
+        ),
+    ))
+}
+
+/// How many message lines of each kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MessageCount {
+    pub sds: usize,
+    pub status: usize,
+    pub mm: usize,
+}
+
+impl MessageCount {
+    fn add(&mut self, kind: MessageKind) {
+        match kind {
+            MessageKind::Sds => self.sds += 1,
+            MessageKind::Status => self.status += 1,
+            MessageKind::Mm => self.mm += 1,
+        }
+    }
+}
+
 fn print_upper(e: &UpperEvent, sysinfo: Option<&SysInfo>, bits: bool) {
     let (at_s, slot, time, text) = match e {
         UpperEvent::Sdu(s) => (s.at_s, s.slot, s.time, sdu_line(s, sysinfo, bits)),
@@ -853,6 +908,7 @@ pub fn tetra(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()
     let mut tevents = Vec::new();
     let mut closed = Vec::new();
     let mut calls = 0usize;
+    let mut messages = MessageCount::default();
     let mut all_calls: Vec<Call> = Vec::new();
     let mut failed: Option<anyhow::Error> = None;
     // The last SYSINFO in block order (the one of the lower MAC may come from the
@@ -912,6 +968,10 @@ pub fn tetra(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()
                             print_upper(&e, sysinfo.as_ref(), options.bits);
                         }
                         if let UpperEvent::Sdu(s) = &e {
+                            if let Some((kind, line)) = message_line(s) {
+                                messages.add(kind);
+                                println!("{line}");
+                            }
                             traffic.sdu(s, &mut tevents);
                             traffic_out(&mut tevents, &mut tracker, sysinfo.as_ref(), failed);
                             tracker.push(s, &mut closed);
@@ -1002,6 +1062,10 @@ pub fn tetra(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()
     print_summary(&stats);
     print_mac_summary(&mac);
     print_upper_summary(&upper, mac.sysinfo().as_ref(), mac.cell(), calls);
+    println!(
+        "Messages   SDS {}, STATUS {}, MM {}",
+        messages.sds, messages.status, messages.mm
+    );
     print_traffic_summary(&traffic);
     if stats.sync.bursts() == 0 {
         bail!("no TETRA burst on {:.4} MHz", channel_hz / 1e6);
@@ -1423,5 +1487,104 @@ mod trunk_tests {
         assert_eq!(trunk.traffic_runs(), 0);
         assert!(trunk.markers.is_empty());
         assert!(trunk.history.len() <= trunk.history_cap);
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+    use heterodyne_decoders::tetra::TdmaTime;
+    use heterodyne_decoders::tetra::l3::{Mm, Party, PreCodedStatus, SdsData, Status};
+
+    fn sdu(l3: Option<L3>) -> TmSdu {
+        TmSdu {
+            at_s: 1.5,
+            slot: 81,
+            time: Some(TdmaTime {
+                tn: 2,
+                fn_: 3,
+                mn: 4,
+            }),
+            channel: Channel::SchF,
+            address: Address::Ssi(9),
+            ssi: Some(9),
+            encryption_mode: 0,
+            fragments: 1,
+            chan_alloc: None,
+            slot_grant: None,
+            bits: Vec::new(),
+            llc: None,
+            l3,
+        }
+    }
+
+    #[test]
+    fn sds_status_and_mm_have_their_own_line() {
+        let status = L3::Cmce(Cmce::Status(Status {
+            calling: Some(Party::Ssi(2002)),
+            destination: Some(Party::Ssi(9)),
+            status: PreCodedStatus::Emergency,
+            elements: Vec::new(),
+        }));
+        let s = sdu(Some(status.clone()));
+        let (kind, line) = message_line(&s).unwrap();
+        assert_eq!(kind, MessageKind::Status);
+        let head = prefix(s.at_s, s.slot, s.time);
+        assert_eq!(
+            line,
+            format!("{head}  STATUS  D-STATUS  from SSI 2002  to SSI 9  status 0x0000 (emergency)")
+        );
+        // The same layer 3 text as the --upper line.
+        assert!(
+            sdu_line(&s, None, false).ends_with(&format!("| CMCE {}", &line[head.len() + 10..]))
+        );
+
+        let sds = L3::Cmce(Cmce::SdsData(Box::new(SdsData {
+            calling: Party::Ssi(2003),
+            destination: Some(Party::Ssi(9)),
+            data_type: 0,
+            data: vec![0; 16],
+            tl: None,
+        })));
+        let (kind, line) = message_line(&sdu(Some(sds))).unwrap();
+        assert_eq!(kind, MessageKind::Sds);
+        assert!(
+            line.ends_with("  SDS  D-SDS-DATA  from SSI 2003  to SSI 9  type 1  user data 0x0000")
+        );
+
+        let (kind, line) = message_line(&sdu(Some(L3::Mm(Mm::Status(42))))).unwrap();
+        assert_eq!(kind, MessageKind::Mm);
+        assert!(line.ends_with("  MM  D-MM STATUS  status 42"), "{line}");
+
+        // Other layer 3 PDUs, or none: no line.
+        assert_eq!(message_line(&sdu(None)), None);
+        let release = L3::Cmce(Cmce::Release {
+            call: 1,
+            cause: 1,
+            notification: None,
+        });
+        assert_eq!(message_line(&sdu(Some(release))), None);
+
+        let mut count = MessageCount::default();
+        for k in [
+            MessageKind::Sds,
+            MessageKind::Mm,
+            MessageKind::Mm,
+            MessageKind::Status,
+        ] {
+            count.add(k);
+        }
+        assert_eq!(
+            count,
+            MessageCount {
+                sds: 1,
+                status: 1,
+                mm: 2
+            }
+        );
+        assert_eq!(
+            [MessageKind::Sds, MessageKind::Status, MessageKind::Mm].map(MessageKind::label),
+            ["SDS", "STATUS", "MM"]
+        );
     }
 }

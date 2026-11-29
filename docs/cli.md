@@ -788,6 +788,18 @@ ACELP voice. Prints a summary with carrier, cell and blocks read.
 heterodyne tetra [OPTIONS] <SOURCE>
 ```
 
+Without any option it prints one line per call (`CALL`), per short data message (`SDS`,
+D-SDS-DATA: text, LIP position, SDS-TL report), per pre-coded status (`STATUS`, D-STATUS:
+emergency, network/user status, SDS-TL short report) and per mobility management PDU (`MM`),
+then the summary with their count (`Messages   SDS n, STATUS n, MM n`). The text after the
+label is the same layer 3 text as the `--upper` line. Example lines (made-up values):
+
+```
+  6.89982 s  slot    487  TN 1 FN 12 MN 11  SDS  D-SDS-DATA  from SSI 1000001  to SSI 2000001  type 4  position 45.0000 N  10.0000 E  5 km/h
+  7.21649 s  slot    509  TN 1 FN  2 MN 12  STATUS  D-STATUS  from SSI 1000002  to SSI 2000001  status 0x8001 (network/user 32769)
+  8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)
+```
+
 | Option | Type | Default | Meaning |
 |---|---|---|---|
 | `--channel <FREQ>` | frequency | center of the recording | Channel frequency |

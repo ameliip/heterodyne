@@ -530,8 +530,10 @@ enum Command {
     /// Read TETRA (continuous downlink): pi/4-DQPSK modem at 18 kbaud, sync (SB) and
     /// normal (NDB, NDB_SF) bursts from the training sequences, low MAC (BSCH with cell
     /// and time, AACH, BNCH and SYSINFO, SCH/HD, SCH/F), high MAC, calls and carrier
-    /// traffic (traffic timeslots per call, slot stealing); prints a summary with the
-    /// carrier, the cell and the blocks read
+    /// traffic (traffic timeslots per call, slot stealing); prints one line per call
+    /// (CALL), per short data message (SDS), per pre-coded status (STATUS) and per
+    /// mobility management PDU (MM), then a summary with the carrier, the cell and the
+    /// blocks read
     Tetra {
         /// Source: a SigMF recording, an SDR# or SDR++ IQ WAV, `rtlsdr[:N]`,
         /// `rtl_tcp` or `rtl_tcp://host:port`

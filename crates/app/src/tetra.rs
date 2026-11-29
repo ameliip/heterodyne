@@ -5,7 +5,7 @@
 //! One event per call, when it closes (D-RELEASE) or, still open, when the decoder closes.
 
 use heterodyne_decoders::tetra::Call;
-use heterodyne_decoders::tetra::l3::{Mm, Party, SdsData, SdsPayload, disconnect_cause};
+use heterodyne_decoders::tetra::l3::{Mm, Party, SdsData, SdsPayload, Status, disconnect_cause};
 use heterodyne_decoders::tetra::pdu::CellCapabilities;
 
 use crate::events::Event;
@@ -147,6 +147,30 @@ pub fn sds_event(sds: &SdsData, freq_hz: f64, unix_s: u64) -> Event {
         text: String::new(),
         content,
         notes,
+    }
+}
+
+/// Event for a pre-coded status (D-STATUS): sender and destination in the detail, the status
+/// in the content, the type 3 elements in the notes.
+pub fn status_event(status: &Status, freq_hz: f64, unix_s: u64) -> Event {
+    let party = |p: Option<Party>| p.map_or_else(|| "-".to_string(), |p| p.to_string());
+    let notes: Vec<String> = status
+        .elements
+        .iter()
+        .map(|e| format!("element {} ({} bits)", e.identifier, e.payload.len()))
+        .collect();
+    Event {
+        unix_s,
+        freq_hz,
+        protocol: "TETRA STATUS",
+        detail: format!(
+            "STATUS  from {}  to {}",
+            party(status.calling),
+            party(status.destination)
+        ),
+        text: String::new(),
+        content: status.status.to_string(),
+        notes: notes.join(", "),
     }
 }
 
@@ -351,11 +375,13 @@ pub struct MmEventData {
     pub detail: String,
 }
 
-/// One row of the unified TETRA activity stream: voice calls, SDS and MM.
+/// One row of the unified TETRA activity stream: voice calls, SDS, pre-coded status and MM.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActivityEvent {
     Voice(TrunkCall),
     Sds(SdsEventData),
+    /// A D-STATUS; shown with the SDS filter (status is part of the short data service).
+    Status(SdsEventData),
     Mm(MmEventData),
 }
 
@@ -363,7 +389,7 @@ impl ActivityEvent {
     pub fn at(&self) -> u64 {
         match self {
             ActivityEvent::Voice(c) => c.unix_s,
-            ActivityEvent::Sds(s) => s.unix_s,
+            ActivityEvent::Sds(s) | ActivityEvent::Status(s) => s.unix_s,
             ActivityEvent::Mm(m) => m.unix_s,
         }
     }
@@ -373,7 +399,10 @@ impl ActivityEvent {
             (filter, self),
             (ActivityFilter::All, _)
                 | (ActivityFilter::Voice, ActivityEvent::Voice(_))
-                | (ActivityFilter::Sds, ActivityEvent::Sds(_))
+                | (
+                    ActivityFilter::Sds,
+                    ActivityEvent::Sds(_) | ActivityEvent::Status(_)
+                )
                 | (ActivityFilter::Mm, ActivityEvent::Mm(_))
         )
     }
@@ -382,7 +411,7 @@ impl ActivityEvent {
     pub fn text(&self) -> String {
         match self {
             ActivityEvent::Voice(c) => c.line(),
-            ActivityEvent::Sds(s) => {
+            ActivityEvent::Sds(s) | ActivityEvent::Status(s) => {
                 let notes = if s.notes.is_empty() {
                     String::new()
                 } else {
@@ -459,7 +488,8 @@ pub struct TetraStatus {
 mod tests {
     use super::*;
     use heterodyne_decoders::tetra::l3::{
-        AttachDetach, BasicService, GroupIdentity, SdsCoding, SdsPayload, SdsTl,
+        AttachDetach, BasicService, GroupIdentity, PreCodedStatus, SdsCoding, SdsPayload, SdsTl,
+        Type3Element,
     };
     use heterodyne_decoders::tetra::pdu::TdmaTime;
 
@@ -587,6 +617,35 @@ mod tests {
     }
 
     #[test]
+    fn a_status_has_its_own_event() {
+        let status = Status {
+            calling: Some(Party::Ssi(1)),
+            destination: Some(Party::Ssi(2)),
+            status: PreCodedStatus::NetworkUser(0x8001),
+            elements: vec![Type3Element {
+                identifier: 2,
+                repeat: 1,
+                payload: vec![0; 12],
+            }],
+        };
+        let e = status_event(&status, 462_475_000.0, 0);
+        assert_eq!(e.protocol, "TETRA STATUS");
+        assert_eq!(e.detail, "STATUS  from SSI 1  to SSI 2");
+        assert_eq!(e.content, "status 0x8001 (network/user 32769)");
+        assert_eq!(e.notes, "element 2 (12 bits)");
+        let unknown = Status {
+            calling: None,
+            destination: None,
+            status: PreCodedStatus::Emergency,
+            elements: Vec::new(),
+        };
+        let e = status_event(&unknown, 462_475_000.0, 0);
+        assert_eq!(e.detail, "STATUS  from -  to -");
+        assert_eq!(e.content, "status 0x0000 (emergency)");
+        assert!(e.notes.is_empty());
+    }
+
+    #[test]
     fn a_released_call_with_traffic_shows_it_and_the_cause() {
         let mut c = call(1952, Some(1000116), Some(2000655));
         c.service = Some(BasicService(0b0000_0100));
@@ -700,6 +759,19 @@ mod tests {
         assert!(mm.matches(ActivityFilter::Mm) && mm.matches(ActivityFilter::All));
         assert_eq!(sds.at(), 6);
         assert!(sds.text().contains("Ciao"), "{}", sds.text());
+        let status = ActivityEvent::Status(SdsEventData {
+            unix_s: 8,
+            detail: "STATUS  from SSI 1  to SSI 2".into(),
+            summary: "status 0x0000 (emergency)".into(),
+            notes: String::new(),
+        });
+        assert!(status.matches(ActivityFilter::Sds) && status.matches(ActivityFilter::All));
+        assert!(!status.matches(ActivityFilter::Voice) && !status.matches(ActivityFilter::Mm));
+        assert_eq!(status.at(), 8);
+        assert_eq!(
+            status.text(),
+            "STATUS  from SSI 1  to SSI 2  status 0x0000 (emergency)"
+        );
         assert_eq!(
             mm.text(),
             "MM D-ATTACH/DETACH GROUP IDENTITY  attach  GSSI 12345 attach"

@@ -1114,7 +1114,8 @@ fn kv(key: &'static str, value: String, color: u32) -> Div {
         .child(div().text_color(rgb(color)).child(value))
 }
 
-/// Activity Stream: voice calls, SDS and MM in one chronological list, with quick filters.
+/// Activity Stream: voice calls, SDS, pre-coded status and MM in one chronological list, with
+/// quick filters (the status rows go with the SDS filter).
 fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
     let filter = ws.activity_filter;
     let activity: Vec<ActivityEvent> = ws
@@ -1249,6 +1250,7 @@ fn activity_row(event: &ActivityEvent) -> Div {
     let (badge, color) = match event {
         ActivityEvent::Voice(_) => ("VOICE", CYAN),
         ActivityEvent::Sds(_) => ("SDS", GREEN),
+        ActivityEvent::Status(_) => ("STATUS", GREEN),
         ActivityEvent::Mm(_) => ("MM", AMBER),
     };
     let stamp = crate::recording::timestamp_utc(event.at());
@@ -1260,7 +1262,7 @@ fn activity_row(event: &ActivityEvent) -> Div {
         .px_3()
         .py_0()
         .text_xs()
-        .child(div().w(px(36.0)).text_color(rgb(color)).child(badge))
+        .child(div().w(px(44.0)).text_color(rgb(color)).child(badge))
         .child(div().w(px(58.0)).text_color(rgb(TEXT_DIM)).child(time))
         .child(
             div()

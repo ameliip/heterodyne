@@ -34,7 +34,7 @@ use crate::iq_history::IqHistory;
 use crate::tetra::{
     ActivityEvent, CellDetails, CurrentCall, MmEventData, NeighbourCellView, SdsEventData,
     TetraLock, TetraStatus, TimeslotKind, TimeslotState, TrunkCall, TrunkReport, event, mm_event,
-    sds_event,
+    sds_event, status_event,
 };
 
 /// Codec output rate (ACELP works at 8 kHz).
@@ -507,6 +507,17 @@ impl TetraRun {
                         let at = unix_s();
                         let ev = sds_event(d, center_freq + self.offset_hz, at);
                         self.push_activity(ActivityEvent::Sds(SdsEventData {
+                            unix_s: at,
+                            detail: ev.detail.clone(),
+                            summary: ev.content.clone(),
+                            notes: ev.notes.clone(),
+                        }));
+                        out.push(ev);
+                    }
+                    if let Some(L3::Cmce(Cmce::Status(st))) = &sdu.l3 {
+                        let at = unix_s();
+                        let ev = status_event(st, center_freq + self.offset_hz, at);
+                        self.push_activity(ActivityEvent::Status(SdsEventData {
                             unix_s: at,
                             detail: ev.detail.clone(),
                             summary: ev.content.clone(),

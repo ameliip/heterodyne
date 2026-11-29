@@ -699,10 +699,12 @@ impl UpperMac {
                 }
             }
         }
-        // The TM-SDU address is the destination of an SDS.
+        // The TM-SDU address is the destination of an SDS or a status.
         let (address, ssi) = (sdu.address, sdu.ssi);
-        if let Some(L3::Cmce(Cmce::SdsData(d))) = &mut sdu.l3 {
-            d.destination = destination(address, ssi);
+        match &mut sdu.l3 {
+            Some(L3::Cmce(Cmce::SdsData(d))) => d.destination = destination(address, ssi),
+            Some(L3::Cmce(Cmce::Status(s))) => s.destination = destination(address, ssi),
+            _ => {}
         }
         out.push(UpperEvent::Sdu(sdu));
     }
@@ -755,6 +757,69 @@ mod tests {
             Some(Party::Ssi(43))
         );
         assert_eq!(destination(Address::Null, None), None);
+    }
+
+    /// A MAC-RESOURCE addressed to an SSI with a BL-UDATA carrying `tl`, in one SCH/F block.
+    fn resource_with(ssi: u64, tl: &[u8]) -> Vec<u8> {
+        let header = 7 + 6 + 3 + 24 + 3;
+        let total = header + 4 + tl.len();
+        let octets = total.div_ceil(8);
+        let mut b = Vec::new();
+        push(&mut b, 0b00_1_0_00_0, 7);
+        push(&mut b, octets as u64, 6);
+        push(&mut b, 1, 3);
+        push(&mut b, ssi, 24);
+        push(&mut b, 0b000, 3);
+        push(&mut b, 2, 4);
+        b.extend(tl);
+        if b.len() < octets * 8 {
+            b.push(1);
+        }
+        b.resize(octets * 8, 0);
+        b.resize(268, 0);
+        b
+    }
+
+    #[test]
+    fn the_destination_of_sds_and_status_is_the_tm_sdu_address() {
+        let mut status = Vec::new();
+        push(&mut status, 2, 3);
+        push(&mut status, 8, 5);
+        push(&mut status, 1, 2);
+        push(&mut status, 2002, 24);
+        push(&mut status, 0x8001, 16);
+        push(&mut status, 0, 1);
+        let mut sds = Vec::new();
+        push(&mut sds, 2, 3);
+        push(&mut sds, 15, 5);
+        push(&mut sds, 1, 2);
+        push(&mut sds, 2003, 24);
+        push(&mut sds, 0, 2);
+        push(&mut sds, 0x1234, 16);
+        let mut mac = UpperMac::new();
+        let mut out = Vec::new();
+        mac.push(
+            &block(10, 1, Channel::SchF, resource_with(4242, &status)),
+            &mut out,
+        );
+        mac.push(
+            &block(14, 1, Channel::SchF, resource_with(4343, &sds)),
+            &mut out,
+        );
+        let l3: Vec<String> = out
+            .iter()
+            .filter_map(|e| match e {
+                UpperEvent::Sdu(s) => s.l3.as_ref().map(L3::summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            l3,
+            [
+                "CMCE D-STATUS  from SSI 2002  to SSI 4242  status 0x8001 (network/user 32769)",
+                "CMCE D-SDS-DATA  from SSI 2003  to SSI 4343  type 1  user data 0x1234"
+            ]
+        );
     }
 
     #[test]
