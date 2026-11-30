@@ -51,9 +51,14 @@ const SOURCE_LABEL_W: f32 = 120.0;
 /// Fixed widths of the host and port fields: room for `255.255.255.255` and `65535`.
 const HOST_W: f32 = 150.0;
 const PORT_W: f32 = 72.0;
+/// Indent of the "Sample rate" label, so it starts under the radio button labels.
+const SAMPLE_RATE_LABEL_INDENT: f32 = 22.0;
 /// Fixed height of every control card, so the six panels line up top and bottom. Kept close to
 /// the tallest card's content so the shorter cards do not collect dead space at the bottom.
 const CARD_H: f32 = 176.0;
+/// Start/Stop height: the same as the small fields above, so the four rows of the Radio card
+/// fit its height.
+const RUN_BUTTON_H: f32 = 24.0;
 /// Fixed width of a decoder toggle, wide enough for the longest label ("POCSAG").
 const DECODER_W: f32 = 100.0;
 /// Width of the Bookmarks card, wide enough for the quick-save row and the row columns.
@@ -412,6 +417,7 @@ fn radio_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
             .flex_col()
             .child(tcp_row(ws, cx))
             .child(dongle_row(ws, cx).mt(px(6.0)))
+            .child(sample_rate_row(ws).mt(px(6.0)))
             .child(start_stop_row(ws, cx).mt(px(8.0))),
     )
 }
@@ -429,6 +435,7 @@ fn tcp_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
         .child(
             Radio::new("source-tcp")
                 .label("RTL TCP")
+                .with_size(Size::Small)
                 .w(px(SOURCE_LABEL_W))
                 .flex_shrink_0()
                 .checked(tcp)
@@ -450,6 +457,7 @@ fn tcp_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                 .child(
                     Input::new(&host)
                         .id("source-host")
+                        .with_size(Size::Small)
                         .w(px(HOST_W))
                         .flex_shrink_0()
                         .bg(rgb(BACKGROUND))
@@ -459,6 +467,7 @@ fn tcp_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                 .child(
                     Input::new(&port)
                         .id("source-port")
+                        .with_size(Size::Small)
                         .w(px(PORT_W))
                         .flex_shrink_0()
                         .bg(rgb(BACKGROUND))
@@ -480,6 +489,7 @@ fn dongle_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
         .child(
             Radio::new("source-usb")
                 .label("SDR Dongle")
+                .with_size(Size::Small)
                 .w(px(SOURCE_LABEL_W))
                 .flex_shrink_0()
                 .checked(usb)
@@ -494,13 +504,39 @@ fn dongle_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
         .child(
             Select::new(&select)
                 .id("source-device")
+                .with_size(Size::Small)
                 .flex_1()
                 .placeholder("No dongles found")
                 .disabled(!usb),
         )
 }
 
-/// Row 3: Start and Stop, disabled when they would be a no-op.
+/// Row 3: the RTL-SDR sample rate, for both rtl_tcp and the dongle; the dropdown lines up with
+/// the fields above. Greyed out while a recording plays.
+fn sample_rate_row(ws: &mut Workspace) -> Div {
+    let select = ws.sample_rate_select.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(SOURCE_LABEL_W))
+                .flex_shrink_0()
+                .pl(px(SAMPLE_RATE_LABEL_INDENT))
+                .text_color(rgb(TEXT_DIM))
+                .child("Sample rate"),
+        )
+        .child(
+            Select::new(&select)
+                .id("source-sample-rate")
+                .with_size(Size::Small)
+                .flex_1()
+                .disabled(!ws.sample_rate_enabled()),
+        )
+}
+
+/// Row 4: Start and Stop, disabled when they would be a no-op.
 fn start_stop_row(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     div()
         .flex()
@@ -603,7 +639,7 @@ fn run_button(
         .flex()
         .items_center()
         .justify_center()
-        .py_1()
+        .h(px(RUN_BUTTON_H))
         .rounded_md()
         .border_1()
         .border_color(rgb(if disabled { GRID } else { ACCENT }))

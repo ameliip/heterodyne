@@ -2,10 +2,10 @@
 //! programs, through `librtlsdr-rs` (a Rust port of librtlsdr).
 //!
 //! A dedicated thread reads the USB without pause and queues the blocks; the commands
-//! (frequency, gain, ppm) leave the thread that owns the source, on another USB endpoint.
+//! (frequency, gain, ppm, sample rate) leave the thread that owns the source, on another USB endpoint.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -16,8 +16,20 @@ use crate::queue::{ChunkReceiver, ChunkSender, chunk_queue};
 use crate::rtl_tcp::{R820T_RANGE_HZ, check_freq, check_sample_rate};
 use crate::{DEFAULT_FREQ_RANGE_HZ, Error, Gain, Result, Source, SourceInfo};
 
-/// Bytes per USB read: the same value used by librtlsdr (131072 samples).
-const CHUNK_BYTES: usize = 16 * 32 * 512;
+/// USB reads per second: each read is a burst for the engine, so the size follows the
+/// sample rate. A fixed size (librtlsdr uses 131072 samples) gives half a second per read
+/// at 250 kS/s, and spectrum, waterfall and audio arrive in jerks.
+const READS_PER_SECOND: f64 = 20.0;
+/// USB bulk packet: the size of every read is a multiple of it.
+const USB_PACKET: usize = 512;
+/// Largest read, as librtlsdr's.
+const MAX_CHUNK_BYTES: usize = 16 * 32 * 512;
+
+/// Bytes per USB read at `sample_rate`: about 1/20 s of signal, in whole USB packets.
+fn chunk_bytes(sample_rate: f64) -> usize {
+    let bytes = (2.0 * sample_rate / READS_PER_SECOND) as usize;
+    (bytes / USB_PACKET * USB_PACKET).clamp(USB_PACKET, MAX_CHUNK_BYTES)
+}
 /// How much signal may stay queued before discarding starts.
 const QUEUE_SECONDS: f64 = 0.75;
 /// Initial reads discarded, while the tuner and filters settle.
@@ -75,6 +87,8 @@ pub struct RtlSdrSource {
     tuner: String,
     chunks: ChunkReceiver,
     stop: Arc<AtomicBool>,
+    /// Size of the next USB reads, changed with the sample rate.
+    read_bytes: Arc<AtomicUsize>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -111,7 +125,15 @@ impl RtlSdrSource {
         let name = format!("rtlsdr {} {}", device.manufacturer(), device.product());
         let tuner_type = device.tuner_type();
         let tuner = format!("{tuner_type:?}");
-        let (tx, chunks) = chunk_queue("rtlsdr", rate as f64, CHUNK_BYTES, QUEUE_SECONDS);
+        let read_bytes = Arc::new(AtomicUsize::new(chunk_bytes(rate as f64)));
+        // The reads always last the same time, so the queue holds the same seconds of
+        // signal at every rate.
+        let (tx, chunks) = chunk_queue(
+            "rtlsdr",
+            rate as f64,
+            chunk_bytes(rate as f64),
+            QUEUE_SECONDS,
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let mut source = RtlSdrSource {
             device,
@@ -125,6 +147,7 @@ impl RtlSdrSource {
             tuner,
             chunks,
             stop: stop.clone(),
+            read_bytes: read_bytes.clone(),
             reader: None,
         };
         source.set_center_freq(config.center_freq)?;
@@ -138,7 +161,7 @@ impl RtlSdrSource {
         source.reader = Some(
             std::thread::Builder::new()
                 .name("rtlsdr".into())
-                .spawn(move || pump(|buf| reader.read_sync(buf), &stop, &tx))
+                .spawn(move || pump(|buf| reader.read_sync(buf), &stop, &read_bytes, &tx))
                 .map_err(|source| Error::Io {
                     what: "reader thread start".into(),
                     source,
@@ -162,11 +185,12 @@ impl RtlSdrSource {
 fn pump<E: std::fmt::Display>(
     mut read: impl FnMut(&mut [u8]) -> std::result::Result<usize, E>,
     stop: &AtomicBool,
+    read_bytes: &AtomicUsize,
     tx: &ChunkSender,
 ) {
     let mut settle = SETTLE_CHUNKS;
     while !stop.load(Ordering::Relaxed) {
-        let mut chunk = vec![0u8; CHUNK_BYTES];
+        let mut chunk = vec![0u8; read_bytes.load(Ordering::Relaxed)];
         match read(&mut chunk) {
             Ok(0) => std::thread::sleep(EMPTY_READ_PAUSE),
             Ok(n) => {
@@ -256,6 +280,20 @@ impl Source for RtlSdrSource {
             .set_freq_correction(ppm)
             .map_err(usb("ppm correction"))
     }
+
+    fn set_sample_rate(&mut self, rate: f64) -> Result<()> {
+        let value = check_sample_rate(rate)?;
+        // Same control path as frequency and gain: the reader thread keeps going.
+        self.device
+            .set_sample_rate(value)
+            .map_err(usb("sample rate"))?;
+        self.info.sample_rate = value as f64;
+        self.read_bytes
+            .store(chunk_bytes(self.info.sample_rate), Ordering::Relaxed);
+        // The queued samples were received at the previous rate.
+        self.chunks.flush();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -275,7 +313,7 @@ mod tests {
 
     #[test]
     fn empty_usb_reads_do_not_spin_the_reader_thread() {
-        let (tx, _chunks) = chunk_queue("test", 2.4e6, CHUNK_BYTES, QUEUE_SECONDS);
+        let (tx, _chunks) = chunk_queue("test", 2.4e6, chunk_bytes(2.4e6), QUEUE_SECONDS);
         let stop = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let thread = {
@@ -285,7 +323,7 @@ mod tests {
                     calls.fetch_add(1, Ordering::Relaxed);
                     Ok::<usize, String>(0)
                 };
-                pump(read, &stop, &tx);
+                pump(read, &stop, &AtomicUsize::new(chunk_bytes(2.4e6)), &tx);
             })
         };
         std::thread::sleep(Duration::from_millis(200));
@@ -298,7 +336,7 @@ mod tests {
 
     #[test]
     fn data_after_empty_reads_reaches_the_queue() {
-        let (tx, mut chunks) = chunk_queue("test", 2.4e6, CHUNK_BYTES, QUEUE_SECONDS);
+        let (tx, mut chunks) = chunk_queue("test", 2.4e6, chunk_bytes(2.4e6), QUEUE_SECONDS);
         let stop = AtomicBool::new(false);
         let mut call = 0u8;
         let read = |buf: &mut [u8]| {
@@ -314,11 +352,46 @@ mod tests {
                 _ => Err("end"),
             }
         };
-        pump(read, &stop, &tx);
+        pump(read, &stop, &AtomicUsize::new(chunk_bytes(2.4e6)), &tx);
         let mut out = [Cf32::new(0.0, 0.0); 4];
         let n = chunks.read(&mut out, Duration::from_secs(1)).unwrap();
         assert_eq!(n, 2);
         assert!(out[0].re > 0.9 && out[0].im < -0.9, "{:?}", out[0]);
         assert!(out[1].re < -0.9 && out[1].im > 0.9, "{:?}", out[1]);
+    }
+
+    #[test]
+    fn a_usb_read_lasts_about_a_twentieth_of_a_second_at_every_rate() {
+        for rate in crate::SAMPLE_RATES {
+            let bytes = chunk_bytes(rate);
+            assert_eq!(bytes % USB_PACKET, 0, "{rate}");
+            let seconds = bytes as f64 / 2.0 / rate;
+            // At 3.2 MS/s the largest read gives 41 ms.
+            assert!((0.04..=0.05).contains(&seconds), "{rate}: {seconds} s");
+        }
+        assert_eq!(chunk_bytes(250_000.0), 24_576);
+        assert_eq!(chunk_bytes(2_400_000.0), 239_616);
+        assert_eq!(chunk_bytes(1e9), MAX_CHUNK_BYTES);
+        assert_eq!(chunk_bytes(1.0), USB_PACKET);
+    }
+
+    #[test]
+    fn the_reads_follow_the_size_set_while_running() {
+        let (tx, _chunks) = chunk_queue("test", 2.4e6, chunk_bytes(2.4e6), QUEUE_SECONDS);
+        let stop = AtomicBool::new(false);
+        let read_bytes = AtomicUsize::new(chunk_bytes(2.4e6));
+        let mut sizes = Vec::new();
+        let read = |buf: &mut [u8]| {
+            sizes.push(buf.len());
+            if sizes.len() == 4 {
+                read_bytes.store(chunk_bytes(250_000.0), Ordering::Relaxed);
+            }
+            if sizes.len() == 6 {
+                return Err("end");
+            }
+            Ok(buf.len())
+        };
+        pump(read, &stop, &read_bytes, &tx);
+        assert_eq!(sizes, [239_616, 239_616, 239_616, 239_616, 24_576, 24_576]);
     }
 }

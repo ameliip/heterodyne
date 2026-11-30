@@ -175,6 +175,57 @@ impl SearchableListItem for Dongle {
     }
 }
 
+/// A sample rate offered by the Radio card dropdown, in S/s.
+#[derive(Clone)]
+pub(crate) struct RateChoice {
+    pub(crate) rate: u32,
+    pub(crate) label: SharedString,
+}
+
+impl SearchableListItem for RateChoice {
+    type Value = u32;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.rate
+    }
+}
+
+/// Text of a sample rate in the dropdown: kS/s below 1 MS/s, MS/s with the digits needed above;
+/// the rates where an RTL-SDR may lose samples are marked.
+pub(crate) fn rate_label(rate: f64) -> String {
+    let text = if rate < 1e6 {
+        format!("{} kS/s", trim_decimals(rate / 1e3))
+    } else {
+        format!("{} MS/s", trim_decimals(rate / 1e6))
+    };
+    if heterodyne_source::is_unstable_sample_rate(rate) {
+        format!("{text}  unstable")
+    } else {
+        text
+    }
+}
+
+/// Up to three decimals, without trailing zeros.
+fn trim_decimals(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The choices of the sample rate dropdown.
+fn rate_choices() -> Vec<RateChoice> {
+    heterodyne_source::SAMPLE_RATES
+        .iter()
+        .map(|rate| RateChoice {
+            rate: *rate as u32,
+            label: rate_label(*rate).into(),
+        })
+        .collect()
+}
+
 /// Lists the RTL-SDR dongles currently plugged in; empty without native USB support or on error.
 #[cfg(feature = "rtlsdr")]
 fn enumerate_dongles() -> Vec<Dongle> {
@@ -452,12 +503,13 @@ impl VfoState {
 
     /// Edges of the received band, as offsets from the band center.
     pub(crate) fn band(&self) -> (f64, f64) {
-        let bw = self.bandwidth_hz();
-        match self.kind {
-            ModeKind::Usb => (self.offset_hz, self.offset_hz + bw),
-            ModeKind::Lsb => (self.offset_hz - bw, self.offset_hz),
-            _ => (self.offset_hz - bw / 2.0, self.offset_hz + bw / 2.0),
-        }
+        self.config().edges_hz()
+    }
+
+    /// The channel lies outside the band sampled at `sample_rate`: the engine does not run the
+    /// VFO (no audio, no decoders) until the band covers it again.
+    pub(crate) fn out_of_band(&self, sample_rate: f64) -> bool {
+        !self.config().fits(sample_rate)
     }
 }
 
@@ -598,6 +650,9 @@ pub struct Workspace {
     pub(crate) source_device_index: u32,
     /// Dropdown state for the dongle picker.
     pub(crate) source_device_select: Entity<SelectState<SearchableVec<Dongle>>>,
+    /// RTL-SDR sample rate chosen in the Radio card, in S/s, and its dropdown.
+    pub(crate) sample_rate: f64,
+    pub(crate) sample_rate_select: Entity<SelectState<SearchableVec<RateChoice>>>,
     /// Whether a source is currently open (drives the Start/Stop buttons).
     pub(crate) running: bool,
     /// Slider states, normalized to 0..1; the real range lives in the views.
@@ -795,6 +850,26 @@ impl Workspace {
             )
         });
 
+        // The saved sample rate; a receiver opened from the command line imposes its own.
+        let sample_rate = if engine.info.live
+            && heterodyne_source::check_sample_rate(engine.info.sample_rate).is_ok()
+        {
+            engine.info.sample_rate
+        } else {
+            config.source.sample_rate()
+        };
+        let rates = rate_choices();
+        let selected_rate = rates
+            .iter()
+            .position(|choice| f64::from(choice.rate) == sample_rate)
+            .map(IndexPath::new);
+        let sample_rate_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(rates), selected_rate, window, cx));
+        // Idle, the band already has the saved width, so the VFOs outside it show at once.
+        if engine.source_is_idle() && engine.info.sample_rate != sample_rate {
+            let _ = engine.commands.send(Command::SampleRate(sample_rate));
+        }
+
         cx.subscribe(&bandwidth_slider, |this, _state, event, cx| {
             if let SliderEvent::Change(SliderValue::Single(frac)) = event {
                 let (list, _) = this.vfos[this.active].kind.bandwidths();
@@ -847,6 +922,13 @@ impl Workspace {
             if let SelectEvent::Confirm(Some(index)) = event {
                 this.source_device_index = *index;
                 this.schedule_save();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&sample_rate_select, |this, _state, event, cx| {
+            if let SelectEvent::Confirm(Some(rate)) = event {
+                this.set_sample_rate(f64::from(*rate));
                 cx.notify();
             }
         })
@@ -1038,6 +1120,8 @@ impl Workspace {
             source_port_input,
             source_device_index,
             source_device_select,
+            sample_rate,
+            sample_rate_select,
             running: engine.info.name != crate::engine::IDLE_SOURCE_NAME,
             bandwidth_slider,
             squelch_slider,
@@ -1069,6 +1153,7 @@ impl Workspace {
                 ppm: self.ppm,
                 agc: self.gain == Gain::Auto,
                 manual_gain_db: self.manual_gain,
+                sample_rate_hz: Some(self.sample_rate),
             },
             radio: radio_config(self.center_freq, self.volume, vfo),
             edacs: EdacsConfig {
@@ -1784,7 +1869,7 @@ impl Workspace {
         };
         let tuning = Tuning {
             center_freq: Some(self.center_freq),
-            sample_rate: None,
+            sample_rate: Some(self.sample_rate),
             gain: self.gain,
             ppm: self.ppm,
         };
@@ -1793,6 +1878,24 @@ impl Workspace {
             .engine
             .commands
             .send(Command::OpenSource { spec, tuning });
+    }
+
+    /// Chooses the RTL-SDR sample rate: applied at once to a running receiver (or to the idle
+    /// band), and used by the next Start. Rates the RTL2832U refuses are ignored.
+    pub(crate) fn set_sample_rate(&mut self, rate: f64) {
+        if heterodyne_source::check_sample_rate(rate).is_err() || !self.sample_rate_enabled() {
+            return;
+        }
+        if rate != self.sample_rate {
+            self.sample_rate = rate;
+            let _ = self.engine.commands.send(Command::SampleRate(rate));
+            self.schedule_save();
+        }
+    }
+
+    /// The sample rate can be chosen: idle or with a receiver, not while a recording plays.
+    pub(crate) fn sample_rate_enabled(&self) -> bool {
+        !self.running || self.source_info.live
     }
 
     /// Closes the current source and brings the engine back to idle.
@@ -2069,8 +2172,8 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        VfoState, Workspace, added_vfo, manual_gain_default, radio_config, saved_vfo_volume,
-        snap_gain, vfo_specs,
+        ModeKind, VfoState, Workspace, added_vfo, manual_gain_default, radio_config, rate_choices,
+        rate_label, saved_vfo_volume, snap_gain, vfo_specs,
     };
     use crate::config::RadioConfig;
 
@@ -2161,5 +2264,48 @@ mod tests {
         assert_eq!(snap_gain(scale, 0.1), 0.0);
         // No scale: keep the requested value so the readout matches the command.
         assert_eq!(snap_gain(&[], 33.3), 33.3);
+    }
+
+    #[test]
+    fn sample_rates_read_as_ks_or_ms_and_the_highest_are_marked_unstable() {
+        assert_eq!(rate_label(250_000.0), "250 kS/s");
+        assert_eq!(rate_label(300_000.0), "300 kS/s");
+        assert_eq!(rate_label(1_024_000.0), "1.024 MS/s");
+        assert_eq!(rate_label(1_400_000.0), "1.4 MS/s");
+        assert_eq!(rate_label(1_920_000.0), "1.92 MS/s");
+        assert_eq!(rate_label(2_400_000.0), "2.4 MS/s");
+        assert_eq!(rate_label(2_560_000.0), "2.56 MS/s");
+        assert_eq!(rate_label(2_880_000.0), "2.88 MS/s  unstable");
+        assert_eq!(rate_label(3_200_000.0), "3.2 MS/s  unstable");
+        let choices = rate_choices();
+        assert_eq!(choices.len(), 10);
+        assert_eq!(choices[0].rate, 250_000);
+        assert_eq!(choices[9].rate, 3_200_000);
+        assert_eq!(choices[6].label.as_ref(), "2.4 MS/s");
+    }
+
+    #[test]
+    fn a_vfo_is_out_of_band_when_its_channel_leaves_the_sampled_band() {
+        // 25 kHz NFM, as for TETRA at 462.475 MHz with the center at 462 MHz.
+        let mut vfo = vfo(1, 1.0, false);
+        vfo.kind = ModeKind::Nfm;
+        vfo.bandwidth_index = 2;
+        vfo.offset_hz = 475_000.0;
+        assert!(!vfo.out_of_band(2_400_000.0));
+        assert!(!vfo.out_of_band(1_024_000.0));
+        assert!(vfo.out_of_band(250_000.0));
+        // The channel edge counts, not just the carrier.
+        vfo.offset_hz = 112_500.0;
+        assert!(!vfo.out_of_band(250_000.0));
+        vfo.offset_hz = 112_600.0;
+        assert!(vfo.out_of_band(250_000.0));
+        vfo.offset_hz = -112_600.0;
+        assert!(vfo.out_of_band(250_000.0));
+        // USB occupies only the upper side.
+        vfo.kind = ModeKind::Usb;
+        vfo.bandwidth_index = 2;
+        vfo.offset_hz = 122_000.0;
+        assert_eq!(vfo.band(), (122_000.0, 125_000.0));
+        assert!(!vfo.out_of_band(250_000.0));
     }
 }

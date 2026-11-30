@@ -133,6 +133,10 @@ pub enum Command {
     /// Closes the current source: the engine goes back to idle, waiting for the next
     /// `OpenSource`.
     CloseSource,
+    /// New sample rate of the receiver, in S/s, applied without closing the source: the VFOs
+    /// keep their frequency and their audio, decoders and the IQ recording start again at the
+    /// new rate. When idle it becomes the rate of the idle band.
+    SampleRate(f64),
 }
 
 /// RDS data of the station a WFM VFO is tuned to.
@@ -226,6 +230,11 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// The engine started without a source.
+    pub fn source_is_idle(&self) -> bool {
+        self.info.name == IDLE_SOURCE_NAME
+    }
+
     /// Starts the processing thread. With `source` set to `None` the engine starts idle and
     /// waits for an `OpenSource` command; otherwise it processes the given source at once.
     pub fn start(
@@ -236,7 +245,10 @@ impl Engine {
     ) -> Result<Engine> {
         let info = match &source {
             Some(source) => source.info().clone(),
-            None => idle_info(tuning.center_freq.unwrap_or(100_000_000.0)),
+            None => idle_info(
+                tuning.center_freq.unwrap_or(100_000_000.0),
+                tuning.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
+            ),
         };
         let gains_db = match &source {
             Some(source) => source.gains_db(),
@@ -388,6 +400,34 @@ impl Slot {
         } else {
             (self.vfo, self.rds) = build_vfo(sample_rate, config, voice, spec.noise_reduction);
         }
+    }
+
+    /// Builds the DSP and the decoders again for a new input sample rate. The recording and
+    /// the queue towards the mixer stay, so listening and the WAV file go on; messages and
+    /// calls still open are closed with `center_freq`.
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild(
+        &mut self,
+        sample_rate: f64,
+        center_freq: f64,
+        table: &LcnTable,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+        acars: &mut Closing<'_>,
+    ) {
+        (self.vfo, self.rds) = build_vfo(
+            sample_rate,
+            self.spec.config,
+            spec_voice(&self.spec),
+            self.spec.noise_reduction,
+        );
+        self.sync_pocsag(sample_rate, center_freq, true, sink, error);
+        self.sync_aprs(sample_rate, true);
+        self.sync_acars(sample_rate, true, acars, sink, error);
+        self.sync_flex(sample_rate, true, error);
+        self.sync_ism(sample_rate, true, error);
+        self.sync_tetra(sample_rate, center_freq, true, sink, error);
+        self.sync_edacs(sample_rate, center_freq, true, table, sink, error);
     }
 
     /// Forgets the station received so far: do this when the VFO changes frequency.
@@ -657,10 +697,10 @@ fn close_all(
 }
 
 /// The source information shown while no source is open.
-fn idle_info(center_freq: f64) -> SourceInfo {
+fn idle_info(center_freq: f64, sample_rate: f64) -> SourceInfo {
     SourceInfo {
         name: IDLE_SOURCE_NAME.to_string(),
-        sample_rate: DEFAULT_SAMPLE_RATE,
+        sample_rate,
         center_freq,
         freq_range_hz: FULL_FREQ_RANGE_HZ,
         live: false,
@@ -932,6 +972,7 @@ fn apply_specs(
     error: &mut Option<String>,
     acars: &mut Closing<'_>,
 ) {
+    let specs = active_specs(specs, sample_rate);
     slots.retain_mut(|slot| {
         let keep = specs.iter().any(|spec| spec.id == slot.spec.id);
         if !keep {
@@ -939,7 +980,7 @@ fn apply_specs(
         }
         keep
     });
-    for spec in specs {
+    for spec in &specs {
         let index = match slots.iter().position(|slot| slot.spec.id == spec.id) {
             Some(index) => {
                 slots[index].set_config(sample_rate, spec);
@@ -971,6 +1012,20 @@ fn apply_specs(
             _ => {}
         }
     }
+}
+
+/// The VFOs the engine runs at `sample_rate`: those whose channel lies inside the sampled band,
+/// with the channel narrowed when it is too wide for the rate. The others keep their frequency
+/// in the UI and wait, without audio or decoders, until the band covers them again.
+fn active_specs(specs: &[VfoSpec], sample_rate: f64) -> Vec<VfoSpec> {
+    specs
+        .iter()
+        .filter(|spec| spec.config.fits(sample_rate))
+        .map(|spec| VfoSpec {
+            config: spec.config.fitted_to(sample_rate),
+            ..*spec
+        })
+        .collect()
 }
 
 /// Status frame sent when the source changes without producing spectrum: it tells the UI
@@ -1053,6 +1108,13 @@ impl Worker {
         let mut info = self.info.clone();
         let mut gains_db = std::mem::take(&mut self.gains_db);
         let mut specs = std::mem::take(&mut self.specs);
+        // Rate of the idle band: the last one asked for, so the next source finds the VFOs
+        // already checked against it.
+        let mut idle_rate = if self.source.is_none() {
+            fs
+        } else {
+            DEFAULT_SAMPLE_RATE
+        };
 
         // The audio stream is born and dies on this thread.
         let mut audio = match AudioOut::open() {
@@ -1123,7 +1185,7 @@ impl Worker {
                     slots.clear();
                     adsb = None;
                     adsb_error = None;
-                    info = idle_info(center_freq);
+                    info = idle_info(center_freq, idle_rate);
                     gains_db = R820T_GAINS_DB.to_vec();
                     fs = info.sample_rate;
                     hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
@@ -1408,6 +1470,104 @@ impl Worker {
                                 // Stays idle: the source did not open.
                                 control_error = Some(error.to_string());
                                 go_idle = Some(None);
+                            }
+                        }
+                    }
+                    Command::SampleRate(rate) => {
+                        let rate = match heterodyne_source::check_sample_rate(rate) {
+                            Ok(rate) => f64::from(rate),
+                            Err(error) => {
+                                control_error = Some(error.to_string());
+                                continue;
+                            }
+                        };
+                        match self.source.as_mut() {
+                            Some(source) => {
+                                if let Err(error) = source.set_sample_rate(rate) {
+                                    control_error = Some(error.to_string());
+                                    continue;
+                                }
+                                info = source.info().clone();
+                            }
+                            None => {
+                                idle_rate = rate;
+                                info = idle_info(center_freq, rate);
+                            }
+                        }
+                        control_error = None;
+                        fs = info.sample_rate;
+                        hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+                        keep = hop.max(FFT_SIZE);
+                        window = vec![Cf32::default(); keep];
+                        block = vec![Cf32::default(); hop];
+                        capture.finish(&mut recording_error);
+                        capture = CallCapture::new(fs);
+                        // A SigMF file declares a single sample rate: the IQ recording goes on
+                        // in a new file.
+                        if iq.is_some() {
+                            finish_iq(&mut iq, &mut recording_error);
+                            match IqRecording::start(&info, center_freq) {
+                                Ok(recording) => iq = Some(recording),
+                                Err(e) => {
+                                    recording_error =
+                                        Some(format!("IQ recording not started: {e:#}"));
+                                }
+                            }
+                        }
+                        if adsb_wanted {
+                            sync_adsb(
+                                &mut adsb,
+                                &mut adsb_error,
+                                true,
+                                true,
+                                fs,
+                                center_freq,
+                                station_position,
+                            );
+                            adsb_notice = adsb.is_none();
+                        }
+                        // The VFOs still inside the band are rebuilt in place; the ones now
+                        // outside are closed and the ones back inside started by apply_specs.
+                        let active = active_specs(&specs, fs);
+                        for slot in &mut slots {
+                            if let Some(spec) = active.iter().find(|spec| spec.id == slot.spec.id) {
+                                slot.spec = *spec;
+                                slot.rebuild(
+                                    fs,
+                                    center_freq,
+                                    &self.edacs_table,
+                                    &mut sink,
+                                    &mut recording_error,
+                                    &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                );
+                            }
+                        }
+                        apply_specs(
+                            &mut slots,
+                            &specs,
+                            fs,
+                            center_freq,
+                            &self.edacs_table,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
+                        // Idle, no spectrum follows: the UI learns the new band from a notice.
+                        if self.source.is_none() {
+                            let frame = notice_frame(
+                                info.clone(),
+                                gains_db.clone(),
+                                center_freq,
+                                false,
+                                control_error.clone(),
+                                None,
+                                recording_error.clone(),
+                                audio.as_ref().map(AudioOut::report),
+                                iq.as_ref().map(IqRecording::seconds),
+                                std::mem::take(&mut sink.events),
+                            );
+                            if self.frames.send_blocking(frame).is_err() {
+                                return;
                             }
                         }
                     }
@@ -1845,6 +2005,296 @@ mod tests {
         }
     }
 
+    /// Live receiver stand-in: a carrier `tone_hz` from the center at whatever rate it is set
+    /// to, the rates it was asked for, and refusal of rates the RTL2832U does not have.
+    struct RtlLike {
+        info: SourceInfo,
+        tone_hz: f64,
+        phase: f64,
+        rates: Arc<std::sync::Mutex<Vec<f64>>>,
+    }
+
+    impl RtlLike {
+        fn start(rate: f64, tone_hz: f64) -> (Box<dyn Source>, Arc<std::sync::Mutex<Vec<f64>>>) {
+            let rates = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let source = RtlLike {
+                info: SourceInfo {
+                    name: "rtl test".into(),
+                    sample_rate: rate,
+                    center_freq: 462_000_000.0,
+                    freq_range_hz: FULL_FREQ_RANGE_HZ,
+                    live: true,
+                },
+                tone_hz,
+                phase: 0.0,
+                rates: rates.clone(),
+            };
+            (Box::new(source), rates)
+        }
+    }
+
+    impl Source for RtlLike {
+        fn info(&self) -> &SourceInfo {
+            &self.info
+        }
+
+        fn read(&mut self, out: &mut [Cf32]) -> heterodyne_source::Result<usize> {
+            let step = std::f64::consts::TAU * self.tone_hz / self.info.sample_rate;
+            for sample in out.iter_mut() {
+                *sample = Cf32::from_polar(0.5, self.phase as f32);
+                self.phase = (self.phase + step) % std::f64::consts::TAU;
+            }
+            // Roughly real time, so the engine does not race through frames.
+            std::thread::sleep(Duration::from_secs_f64(
+                out.len() as f64 / self.info.sample_rate / 4.0,
+            ));
+            Ok(out.len())
+        }
+
+        fn set_sample_rate(&mut self, rate: f64) -> heterodyne_source::Result<()> {
+            let rate = f64::from(heterodyne_source::check_sample_rate(rate)?);
+            self.rates.lock().unwrap().push(rate);
+            self.info.sample_rate = rate;
+            Ok(())
+        }
+    }
+
+    fn wfm_at(id: u32, offset_hz: f64) -> VfoSpec {
+        VfoSpec {
+            config: VfoConfig {
+                bandwidth_hz: Some(250_000.0),
+                ..VfoConfig::new(offset_hz, Mode::Wfm)
+            },
+            ..nfm_at(id, offset_hz)
+        }
+    }
+
+    fn nfm_at(id: u32, offset_hz: f64) -> VfoSpec {
+        VfoSpec {
+            config: VfoConfig {
+                bandwidth_hz: Some(12_500.0),
+                ..VfoConfig::new(
+                    offset_hz,
+                    Mode::Nfm {
+                        deviation_hz: 2_500.0,
+                    },
+                )
+            },
+            ..mix_spec(id, true, 1.0, id == 1)
+        }
+    }
+
+    /// Next frame at `rate` with spectrum, skipping the ones still at the previous rate.
+    fn frame_at(engine: &Engine, rate: f64) -> Frame {
+        // The first frames after a change can still be filling the new window.
+        let _ = next_frame(engine, |f| f.info.sample_rate == rate && !f.vfos.is_empty());
+        next_frame(engine, |f| f.info.sample_rate == rate && !f.vfos.is_empty())
+    }
+
+    fn level(frame: &Frame, id: u32) -> Option<f32> {
+        frame
+            .vfos
+            .iter()
+            .find(|status| status.id == id)
+            .map(|status| status.level_dbfs)
+    }
+
+    #[test]
+    fn a_sample_rate_change_keeps_the_vfos_on_their_frequency() {
+        // Carrier 200 kHz above the center: VFO 1 sits on it, VFO 2 on empty spectrum.
+        let (source, rates) = RtlLike::start(2_400_000.0, 200_000.0);
+        let engine = Engine::start(
+            Some(source),
+            Tuning::default(),
+            vec![nfm_at(1, 200_000.0), nfm_at(2, -50_000.0), wfm_at(3, 0.0)],
+            0.0,
+        )
+        .unwrap();
+        let before = frame_at(&engine, 2_400_000.0);
+        assert!(
+            level(&before, 1).unwrap() > -20.0,
+            "{:?}",
+            level(&before, 1)
+        );
+        assert!(level(&before, 2).unwrap() < -40.0);
+
+        // Built again at 1.024 MS/s, VFO 1 still finds the carrier: with the old filters it
+        // would look 469 kHz away.
+        engine
+            .commands
+            .send(Command::SampleRate(1_024_000.0))
+            .unwrap();
+        let after = frame_at(&engine, 1_024_000.0);
+        assert!(level(&after, 1).unwrap() > -20.0, "{:?}", level(&after, 1));
+        assert!(level(&after, 2).unwrap() < -40.0);
+        assert_eq!(after.db.len(), FFT_SIZE);
+        assert_eq!(after.control_error, None);
+
+        // At 250 kS/s VFO 1 (200 kHz) is outside the ±125 kHz band: it stops, VFO 2 goes on.
+        engine
+            .commands
+            .send(Command::SampleRate(250_000.0))
+            .unwrap();
+        let narrow = frame_at(&engine, 250_000.0);
+        assert_eq!(level(&narrow, 1), None);
+        assert!(level(&narrow, 2).is_some());
+        // The 250 kHz WFM channel fills the band: it is narrowed, not rebuilt as it was.
+        assert!(level(&narrow, 3).is_some());
+
+        // Back to a wide band, VFO 1 starts again on the same frequency.
+        engine
+            .commands
+            .send(Command::SampleRate(2_048_000.0))
+            .unwrap();
+        let wide = frame_at(&engine, 2_048_000.0);
+        assert!(level(&wide, 1).unwrap() > -20.0, "{:?}", level(&wide, 1));
+
+        // A rate the RTL2832U does not have changes nothing and is reported.
+        engine
+            .commands
+            .send(Command::SampleRate(500_000.0))
+            .unwrap();
+        let refused = next_frame(&engine, |f| f.control_error.is_some());
+        assert_eq!(refused.info.sample_rate, 2_048_000.0);
+        assert_eq!(
+            *rates.lock().unwrap(),
+            [1_024_000.0, 250_000.0, 2_048_000.0]
+        );
+    }
+
+    #[test]
+    fn a_source_that_cannot_change_rate_keeps_running_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_tone(dir.path());
+        let engine = Engine::start(
+            None,
+            Tuning::default(),
+            vec![mix_spec(1, true, 1.0, true)],
+            0.0,
+        )
+        .unwrap();
+        engine.commands.send(open_command(path)).unwrap();
+        let _ = next_frame(&engine, |f| {
+            f.info.name != IDLE_SOURCE_NAME && !f.vfos.is_empty()
+        });
+        engine
+            .commands
+            .send(Command::SampleRate(1_024_000.0))
+            .unwrap();
+        let frame = next_frame(&engine, |f| f.control_error.is_some());
+        assert_eq!(frame.info.sample_rate, RATE);
+        assert!(
+            frame.control_error.unwrap().contains("sample rate"),
+            "the error names what could not change"
+        );
+    }
+
+    #[test]
+    fn idle_the_sample_rate_sets_the_band_and_the_vfos_in_it() {
+        let engine =
+            Engine::start(None, Tuning::default(), vec![nfm_at(1, 200_000.0)], 0.0).unwrap();
+        assert_eq!(engine.info.sample_rate, DEFAULT_SAMPLE_RATE);
+        assert!(engine.source_is_idle());
+        engine
+            .commands
+            .send(Command::SampleRate(250_000.0))
+            .unwrap();
+        let frame = next_frame(&engine, |f| f.info.sample_rate == 250_000.0);
+        assert_eq!(frame.info.name, IDLE_SOURCE_NAME);
+        assert_eq!(frame.control_error, None);
+        engine
+            .commands
+            .send(Command::SampleRate(500_000.0))
+            .unwrap();
+        // A rate the RTL2832U does not have never reaches the idle band.
+        engine
+            .commands
+            .send(Command::SampleRate(1_024_000.0))
+            .unwrap();
+        next_frame(&engine, |f| {
+            assert_ne!(f.info.sample_rate, 500_000.0);
+            f.info.sample_rate == 1_024_000.0
+        });
+
+        // After a source closes, the idle band keeps the rate asked for.
+        let dir = tempfile::tempdir().expect("temp dir");
+        engine
+            .commands
+            .send(open_command(write_tone(dir.path())))
+            .unwrap();
+        next_frame(&engine, |f| f.info.name != IDLE_SOURCE_NAME);
+        engine.commands.send(Command::CloseSource).unwrap();
+        let closed = next_frame(&engine, |f| f.info.name == IDLE_SOURCE_NAME);
+        assert_eq!(closed.info.sample_rate, 1_024_000.0);
+    }
+
+    #[test]
+    fn idle_the_engine_starts_at_the_saved_sample_rate() {
+        let tuning = Tuning {
+            sample_rate: Some(1_024_000.0),
+            ..Tuning::default()
+        };
+        let engine = Engine::start(None, tuning, Vec::new(), 0.0).unwrap();
+        assert_eq!(engine.info.sample_rate, 1_024_000.0);
+    }
+
+    #[test]
+    fn active_specs_hold_back_the_vfos_outside_the_band_and_narrow_wide_ones() {
+        let mut wfm = nfm_at(3, 0.0);
+        wfm.config = VfoConfig {
+            bandwidth_hz: Some(250_000.0),
+            ..VfoConfig::new(0.0, Mode::Wfm)
+        };
+        let specs = [nfm_at(1, 200_000.0), nfm_at(2, -50_000.0), wfm];
+        let ids = |rate| -> Vec<u32> { active_specs(&specs, rate).iter().map(|s| s.id).collect() };
+        assert_eq!(ids(2_400_000.0), [1, 2, 3]);
+        assert_eq!(ids(250_000.0), [2, 3]);
+        let narrow = active_specs(&specs, 250_000.0);
+        assert_eq!(narrow[1].config.bandwidth_hz(), 200_000.0);
+        assert_eq!(narrow[0], specs[1], "a VFO that fits is left as it is");
+        assert_eq!(active_specs(&specs, 2_400_000.0)[2], wfm);
+    }
+
+    #[test]
+    fn rebuilding_a_slot_moves_dsp_and_decoders_to_the_new_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = Sink {
+            events: Vec::new(),
+            log: EventLog::new(dir.path().to_path_buf()),
+        };
+        let mut error = None;
+        let mut table = AircraftTable::default();
+        let clock = Instant::now();
+        let mut spec = nfm_at(1, 25_000.0);
+        spec.tetra = true;
+        spec.pocsag = true;
+        let mut slot = Slot::new(spec, 2_400_000.0);
+        slot.sync_tetra(2_400_000.0, 462e6, false, &mut sink, &mut error);
+        slot.sync_pocsag(2_400_000.0, 462e6, false, &mut sink, &mut error);
+        assert_eq!(slot.tetra.as_ref().unwrap().sample_rate(), 2_400_000.0);
+        assert_eq!(slot.vfo.channel_rate(), 50_000.0);
+        slot.writer = Some(WavWriter::create(&dir.path().join("a.wav"), 48_000).unwrap());
+        slot.mix.feed(&[0.25; 64], &[]);
+        let queued = slot.mix.len();
+
+        slot.rebuild(
+            1_024_000.0,
+            462e6,
+            &LcnTable::default(),
+            &mut sink,
+            &mut error,
+            &mut acars_closing(462e6, &clock, &mut table),
+        );
+        assert_eq!(error, None);
+        assert_eq!(slot.tetra.as_ref().unwrap().sample_rate(), 1_024_000.0);
+        assert_eq!(slot.vfo.channel_rate(), 51_200.0);
+        assert!(slot.pocsag.is_some());
+        assert_eq!(slot.vfo.config(), &spec.config);
+        // Listening and the audio file go on.
+        assert!(slot.writer.is_some());
+        assert_eq!(slot.mix.len(), queued);
+    }
+
     /// Counts what reaches the audio device.
     #[derive(Default)]
     struct CountingSink {
@@ -1955,7 +2405,7 @@ mod tests {
 
     #[test]
     fn call_capture_keeps_a_pre_roll_only_while_armed() {
-        let info = idle_info(145e6);
+        let info = idle_info(145e6, DEFAULT_SAMPLE_RATE);
         let block = vec![Cf32::new(0.1, 0.0); 4096];
         let mut error = None;
         let mut capture = CallCapture::new(10_000.0);

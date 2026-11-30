@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use heterodyne_core::Cf32;
 
 pub use file::{FileOptions, FileSource};
-pub use rtl_tcp::{RtlTcpConfig, RtlTcpSource};
+pub use rtl_tcp::{
+    MAX_STABLE_SAMPLE_RATE, RtlTcpConfig, RtlTcpSource, SAMPLE_RATES, check_sample_rate,
+    is_unstable_sample_rate,
+};
 pub use spec::{SourceSpec, Tuning, open};
 
 #[derive(Debug, thiserror::Error)]
@@ -162,6 +165,12 @@ pub trait Source: Send {
     /// Crystal error correction, in parts per million.
     fn set_ppm(&mut self, _ppm: i32) -> Result<()> {
         Err(Error::Unsupported("the ppm correction"))
+    }
+
+    /// Changes the sample rate while the source runs; `info().sample_rate` follows it. The
+    /// samples still queued at the previous rate are discarded.
+    fn set_sample_rate(&mut self, _rate: f64) -> Result<()> {
+        Err(Error::Unsupported("the sample rate"))
     }
 }
 

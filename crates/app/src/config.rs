@@ -52,6 +52,18 @@ pub struct SourceConfig {
     pub ppm: i32,
     pub agc: bool,
     pub manual_gain_db: f64,
+    /// RTL-SDR sample rate in S/s, for USB and rtl_tcp; missing or invalid = the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<f64>,
+}
+
+impl SourceConfig {
+    /// The saved sample rate when the RTL2832U accepts it, otherwise the default one.
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate_hz
+            .and_then(|rate| heterodyne_source::check_sample_rate(rate).ok())
+            .map_or(heterodyne_source::rtl_tcp::DEFAULT_SAMPLE_RATE, f64::from)
+    }
 }
 
 /// Active VFO tuning and audio settings.
@@ -219,6 +231,7 @@ mod tests {
                 ppm: -3,
                 agc: false,
                 manual_gain_db: 25.4,
+                sample_rate_hz: Some(1_024_000.0),
             },
             radio: RadioConfig {
                 center_freq_hz: 433_920_000.0,
@@ -302,5 +315,32 @@ mod tests {
         // And nothing is written for it while it has never been set.
         let text = toml::to_string_pretty(&parsed).expect("serialize");
         assert!(!text.contains("noise_reduction") && !text.contains("nr_level_db"));
+    }
+
+    #[test]
+    fn the_sample_rate_is_saved_and_read_back() {
+        let text = toml::to_string_pretty(&full_config()).expect("serialize");
+        assert!(text.contains("sample_rate_hz = 1024000.0"), "{text}");
+        let parsed = AppConfig::parse(&text);
+        assert_eq!(parsed.source.sample_rate(), 1_024_000.0);
+    }
+
+    #[test]
+    fn a_file_without_the_sample_rate_uses_the_default() {
+        let parsed = AppConfig::parse("[source]\nkind = \"Usb\"\n");
+        assert_eq!(parsed.source.sample_rate_hz, None);
+        assert_eq!(parsed.source.sample_rate(), 2_400_000.0);
+        let text = toml::to_string_pretty(&parsed).expect("serialize");
+        assert!(!text.contains("sample_rate_hz"));
+    }
+
+    #[test]
+    fn an_invalid_saved_sample_rate_falls_back_to_the_default() {
+        for rate in ["500000.0", "4000000.0", "-1.0"] {
+            let parsed = AppConfig::parse(&format!("[source]\nsample_rate_hz = {rate}\n"));
+            assert_eq!(parsed.source.sample_rate(), 2_400_000.0, "{rate}");
+        }
+        let parsed = AppConfig::parse("[source]\nsample_rate_hz = 250000.0\n");
+        assert_eq!(parsed.source.sample_rate(), 250_000.0);
     }
 }

@@ -23,6 +23,30 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:1234";
 /// Sample rate used when none is given.
 pub const DEFAULT_SAMPLE_RATE: f64 = 2_400_000.0;
 
+/// Sample rates offered for an RTL-SDR in the interface, in S/s and in ascending order. All are
+/// accepted by [`check_sample_rate`].
+pub const SAMPLE_RATES: [f64; 10] = [
+    250_000.0,
+    1_024_000.0,
+    1_400_000.0,
+    1_800_000.0,
+    1_920_000.0,
+    2_048_000.0,
+    2_400_000.0,
+    2_560_000.0,
+    2_880_000.0,
+    3_200_000.0,
+];
+
+/// Highest sample rate at which an RTL-SDR usually delivers every sample: above it USB
+/// losses are common.
+pub const MAX_STABLE_SAMPLE_RATE: f64 = 2_560_000.0;
+
+/// True for a sample rate above [`MAX_STABLE_SAMPLE_RATE`], where samples may be lost.
+pub fn is_unstable_sample_rate(rate: f64) -> bool {
+    rate > MAX_STABLE_SAMPLE_RATE
+}
+
 /// R820T tuner gains in dB, as `rtl_test` lists them. They are needed only with
 /// `rtl_tcp`, which reports nothing but the length of the scale.
 pub const R820T_GAINS_DB: [f64; 29] = [
@@ -353,6 +377,15 @@ impl Source for RtlTcpSource {
     fn set_ppm(&mut self, ppm: i32) -> Result<()> {
         self.command(CMD_PPM, ppm as u32)
     }
+
+    fn set_sample_rate(&mut self, rate: f64) -> Result<()> {
+        let value = check_sample_rate(rate)?;
+        self.command(CMD_SAMPLE_RATE, value)?;
+        self.info.sample_rate = value as f64;
+        // The queued samples were received at the previous rate.
+        self.chunks.flush();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -513,6 +546,66 @@ mod tests {
                 (CMD_FREQ, 100_000_000),
             ]
         );
+    }
+
+    #[test]
+    fn sample_rate_changes_while_running_and_bad_values_send_nothing() {
+        let (addr, handle) = server(vec![0u8; CHUNK_BYTES], false);
+        let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
+        // The payload reaches the reader thread first, so closing finds no unread bytes.
+        std::thread::sleep(SETTLE + Duration::from_millis(500));
+
+        src.set_sample_rate(1_024_000.0).unwrap();
+        assert_eq!(src.info().sample_rate, 1_024_000.0);
+        // The block queued at the previous rate is gone.
+        assert_eq!(src.chunks.flush(), 0);
+        assert!(matches!(
+            src.set_sample_rate(500_000.0),
+            Err(Error::Config(_))
+        ));
+        assert_eq!(src.info().sample_rate, 1_024_000.0);
+        src.set_sample_rate(2_880_000.0).unwrap();
+        drop(src);
+
+        let commands = handle.join().unwrap();
+        let rates: Vec<u32> = commands
+            .iter()
+            .filter(|(code, _)| *code == CMD_SAMPLE_RATE)
+            .map(|(_, rate)| *rate)
+            .collect();
+        assert_eq!(rates, [250_000, 1_024_000, 2_880_000]);
+    }
+
+    #[test]
+    fn offered_sample_rates_are_valid_and_only_the_highest_are_unstable() {
+        assert_eq!(
+            SAMPLE_RATES,
+            [
+                250e3, 1.024e6, 1.4e6, 1.8e6, 1.92e6, 2.048e6, 2.4e6, 2.56e6, 2.88e6, 3.2e6
+            ]
+        );
+        for rate in SAMPLE_RATES {
+            assert_eq!(check_sample_rate(rate).unwrap() as f64, rate);
+        }
+        assert!(SAMPLE_RATES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(SAMPLE_RATES.contains(&DEFAULT_SAMPLE_RATE));
+        let unstable: Vec<f64> = SAMPLE_RATES
+            .into_iter()
+            .filter(|rate| is_unstable_sample_rate(*rate))
+            .collect();
+        assert_eq!(unstable, [2_880_000.0, 3_200_000.0]);
+        assert!(!is_unstable_sample_rate(2_560_000.0));
+        assert!(is_unstable_sample_rate(2_560_001.0));
+    }
+
+    #[test]
+    fn sample_rate_limits_of_the_rtl2832u() {
+        for ok in [225_001.0, 250_000.0, 300_000.0, 900_001.0, 3_200_000.0] {
+            assert!(check_sample_rate(ok).is_ok(), "{ok}");
+        }
+        for bad in [225_000.0, 300_001.0, 900_000.0, 3_200_001.0, 0.0, f64::NAN] {
+            assert!(check_sample_rate(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

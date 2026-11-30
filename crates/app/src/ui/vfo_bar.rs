@@ -1,7 +1,7 @@
 //! VFO pills of the top bar and the source readout of the status bar.
 //!
 //! One pill per VFO: colored dot and number, compact frequency, mode, mute, volume and a small
-//! squelch light. A click on the pill selects the VFO; mute, volume and remove do not.
+//! squelch light; a VFO outside the sampled band is greyed out and says so. A click on the pill selects the VFO; mute, volume and remove do not.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::ui::radio::{MAX_DB, MIN_DB};
 use crate::ui::theme::{
-    ACCENT, BACKGROUND, GREEN, GRID, OTHER_VFO, TEXT, TEXT_DIM, vfo_color, with_alpha,
+    ACCENT, AMBER, BACKGROUND, GREEN, GRID, OTHER_VFO, TEXT, TEXT_DIM, vfo_color, with_alpha,
 };
 use crate::ui::workspace::{MAX_VFOS, VFO_VOLUME_STEP, VfoState, Workspace};
 
@@ -28,6 +28,15 @@ pub(crate) fn pill_mode(vfo: &VfoState) -> &'static str {
         "EDACS"
     } else {
         vfo.kind.label()
+    }
+}
+
+/// Text after the frequency in a pill: the mode, or a warning while the VFO is outside the band.
+pub(crate) fn pill_label(vfo: &VfoState, out_of_band: bool) -> &'static str {
+    if out_of_band {
+        "out of band"
+    } else {
+        pill_mode(vfo)
     }
 }
 
@@ -112,7 +121,9 @@ fn pill(ws: &Workspace, index: usize, vfo: &VfoState, cx: &mut Context<Workspace
     } else {
         pill.border_1().border_color(rgb(GRID))
     };
-    if vfo.muted {
+    // Outside the sampled band the VFO keeps its frequency but does not run: greyed out.
+    let out_of_band = vfo.out_of_band(ws.source_info.sample_rate);
+    if vfo.muted || out_of_band {
         pill = pill.opacity(MUTED_OPACITY);
     }
 
@@ -123,8 +134,8 @@ fn pill(ws: &Workspace, index: usize, vfo: &VfoState, cx: &mut Context<Workspace
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(TEXT_DIM))
-                .child(pill_mode(vfo)),
+                .text_color(rgb(if out_of_band { AMBER } else { TEXT_DIM }))
+                .child(pill_label(vfo, out_of_band)),
         )
         .child(mute_button(index, vfo.muted, cx))
         .child(volume_bar(index, vfo.volume, color, cx))
@@ -306,7 +317,7 @@ pub(crate) fn source_readout(ws: &Workspace) -> Div {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the gpui glob would bring in its own `test` attribute.
-    use super::{pill_freq, pill_mode, volume_at, wheel_volume};
+    use super::{pill_freq, pill_label, pill_mode, volume_at, wheel_volume};
     use crate::ui::workspace::Workspace;
 
     #[test]
@@ -338,5 +349,13 @@ mod tests {
         assert_eq!(pill_mode(&vfo), "EDACS");
         assert_eq!(pill_freq(462_025_000.0), "462.0250");
         assert_eq!(pill_freq(145_512_540.0), "145.5125");
+    }
+
+    #[test]
+    fn a_pill_out_of_band_says_so_instead_of_the_mode() {
+        let mut vfo = Workspace::initial_state();
+        vfo.tetra = true;
+        assert_eq!(pill_label(&vfo, false), "TETRA");
+        assert_eq!(pill_label(&vfo, true), "out of band");
     }
 }

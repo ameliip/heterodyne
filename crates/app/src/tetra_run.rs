@@ -174,6 +174,12 @@ pub struct TetraRun {
 
 impl TetraRun {
     /// Channel 30 kHz wide on the VFO (the default width of the decoder).
+    /// Input sample rate the decoder was built for.
+    #[cfg(test)]
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
     pub fn start(sample_rate: f64, offset_hz: f64) -> Result<TetraRun, String> {
         let rx = TetraReceiver::standard(sample_rate, offset_hz)
             .map_err(|e| format!("TETRA not started: {e}"))?;

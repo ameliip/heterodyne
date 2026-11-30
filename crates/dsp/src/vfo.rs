@@ -111,7 +111,38 @@ impl VfoConfig {
         self.bandwidth_hz
             .unwrap_or(self.mode.default_bandwidth_hz())
     }
+
+    /// Edges of the received channel, as offsets from the band center: above the carrier in
+    /// USB, below it in LSB, centered on it otherwise.
+    pub fn edges_hz(&self) -> (f64, f64) {
+        let bw = self.bandwidth_hz();
+        match self.mode {
+            Mode::Usb => (self.offset_hz, self.offset_hz + bw),
+            Mode::Lsb => (self.offset_hz - bw, self.offset_hz),
+            _ => (self.offset_hz - bw / 2.0, self.offset_hz + bw / 2.0),
+        }
+    }
+
+    /// The whole channel lies inside the band sampled at `sample_rate`.
+    pub fn fits(&self, sample_rate: f64) -> bool {
+        let half = sample_rate / 2.0;
+        let (lo, hi) = self.edges_hz();
+        lo >= -half && hi <= half
+    }
+
+    /// The same VFO with the channel narrowed, if needed, to at most
+    /// [`MAX_BANDWIDTH_FRACTION`] of `sample_rate`: a wider channel cannot be filtered.
+    pub fn fitted_to(mut self, sample_rate: f64) -> Self {
+        let max = MAX_BANDWIDTH_FRACTION * sample_rate;
+        if self.bandwidth_hz() > max {
+            self.bandwidth_hz = Some(max);
+        }
+        self
+    }
 }
+
+/// Widest channel a VFO can have, as a fraction of the input sample rate.
+pub const MAX_BANDWIDTH_FRACTION: f64 = 0.8;
 
 enum Detector {
     Fm {
@@ -510,6 +541,69 @@ impl Vfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(offset_hz: f64, mode: Mode, bandwidth_hz: f64) -> VfoConfig {
+        VfoConfig {
+            bandwidth_hz: Some(bandwidth_hz),
+            ..VfoConfig::new(offset_hz, mode)
+        }
+    }
+
+    #[test]
+    fn channel_edges_follow_the_sideband() {
+        assert_eq!(
+            config(1_000.0, Mode::Usb, 3_000.0).edges_hz(),
+            (1_000.0, 4_000.0)
+        );
+        assert_eq!(
+            config(1_000.0, Mode::Lsb, 3_000.0).edges_hz(),
+            (-2_000.0, 1_000.0)
+        );
+        assert_eq!(
+            config(1_000.0, Mode::Am, 10_000.0).edges_hz(),
+            (-4_000.0, 6_000.0)
+        );
+        let nfm = Mode::Nfm {
+            deviation_hz: 2_500.0,
+        };
+        assert_eq!(
+            config(-500.0, nfm, 12_500.0).edges_hz(),
+            (-6_750.0, 5_750.0)
+        );
+    }
+
+    #[test]
+    fn a_vfo_fits_only_with_its_whole_channel_inside_the_band() {
+        let nfm = Mode::Nfm {
+            deviation_hz: 5_000.0,
+        };
+        // 250 kS/s: the band is ±125 kHz.
+        assert!(config(112_500.0, nfm, 25_000.0).fits(250_000.0));
+        assert!(!config(112_501.0, nfm, 25_000.0).fits(250_000.0));
+        assert!(config(-112_500.0, nfm, 25_000.0).fits(250_000.0));
+        assert!(!config(-112_501.0, nfm, 25_000.0).fits(250_000.0));
+        // 475 kHz from the center: inside at 1.024 MS/s, outside at 250 kS/s.
+        assert!(config(475_000.0, nfm, 25_000.0).fits(1_024_000.0));
+        assert!(!config(475_000.0, nfm, 25_000.0).fits(250_000.0));
+        // USB occupies only the upper side.
+        assert!(config(122_000.0, Mode::Usb, 3_000.0).fits(250_000.0));
+        assert!(!config(122_001.0, Mode::Usb, 3_000.0).fits(250_000.0));
+        assert!(config(-122_000.0, Mode::Lsb, 3_000.0).fits(250_000.0));
+        assert!(!config(-122_001.0, Mode::Lsb, 3_000.0).fits(250_000.0));
+    }
+
+    #[test]
+    fn a_channel_too_wide_for_the_rate_is_narrowed() {
+        let wide = config(0.0, Mode::Wfm, 250_000.0);
+        assert_eq!(wide.fitted_to(250_000.0).bandwidth_hz(), 200_000.0);
+        assert_eq!(wide.fitted_to(2_400_000.0), wide);
+        // Exactly at the limit it stays as it is.
+        let edge = config(0.0, Mode::Wfm, 200_000.0);
+        assert_eq!(edge.fitted_to(250_000.0), edge);
+        // A narrowed WFM VFO can be built at 250 kS/s.
+        let mut out = Vec::new();
+        Vfo::new(250_000.0, wide.fitted_to(250_000.0)).process(&[Cf32::default(); 1_000], &mut out);
+    }
     use crate::measure::tone_fit;
     use std::f64::consts::TAU;
 
