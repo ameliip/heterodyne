@@ -8,7 +8,7 @@ use gpui_kit::*;
 use crate::events::PANEL_CAPACITY;
 use crate::tetra::{ActivityEvent, ActivityFilter, TetraLock, TimeslotKind, TrunkCall, copy_all};
 use crate::ui::theme::{
-    ACCENT, AMBER, BACKGROUND, CYAN, GREEN, GRID, PANEL, SURFACE, TEXT, TEXT_DIM, TRACE,
+    ACCENT, AMBER, BACKGROUND, CYAN, FREQ_ZERO, GREEN, GRID, PANEL, SURFACE, TEXT, TEXT_DIM, TRACE,
 };
 use crate::ui::widgets::button;
 use crate::ui::workspace::Workspace;
@@ -1177,6 +1177,14 @@ fn call_log_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
         .child(filter_button(
             ws,
             cx,
+            ActivityFilter::Net,
+            "activity-net",
+            "Net",
+            FREQ_ZERO,
+        ))
+        .child(filter_button(
+            ws,
+            cx,
             ActivityFilter::Data,
             "activity-data",
             "Data",
@@ -1300,6 +1308,8 @@ fn activity_row(
         ActivityEvent::Voice(_) => CYAN,
         ActivityEvent::Sds(_) | ActivityEvent::Status(_) => GREEN,
         ActivityEvent::Mm(_) => AMBER,
+        ActivityEvent::Sec(_) => ACCENT,
+        ActivityEvent::Cell(_) => FREQ_ZERO,
         ActivityEvent::Data(_) => TRACE,
     };
     let line = event.copy_line();

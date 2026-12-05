@@ -22,7 +22,12 @@ pub use super::lip::{
     Altitude, LipElement, LipMessage, LocationReport, LocationSystem, TimeOfPosition,
 };
 use super::lip::{Lip, lip, location_system};
+pub use super::mle::{
+    BroadcastExt, BroadcastRemove, ChannelCharacteristics, ChannelClass, ChannelResponse,
+    IrregularChannel, Mle, MleSdu, NewCell, PrepareFail, Removal,
+};
 use super::reader::Reader;
+pub use super::security::{Authentication, CkChange, Disable, Otar};
 pub use super::sndcp::{IpHeader, SnPdu, Sndcp};
 
 /// Protocol discriminators.
@@ -68,17 +73,6 @@ const CMCE_NAMES: [&str; 17] = [
     "D-CALL RESTORE",
     "D-SDS-DATA",
     "D-FACILITY",
-];
-
-const MLE_NAMES: [&str; 8] = [
-    "D-NEW CELL",
-    "D-PREPARE FAIL",
-    "D-NWRK-BROADCAST",
-    "D-NWRK-BROADCAST EXT",
-    "D-RESTORE ACK",
-    "D-RESTORE FAIL",
-    "D-CHANNEL RESPONSE",
-    "MLE reserved 7",
 ];
 
 /// Address of a party (caller, transmitter): identity type and address.
@@ -448,6 +442,16 @@ pub enum Mm {
     AttachDetach(AttachDetach),
     AttachDetachAck(AttachDetachAck),
     Status(u8),
+    /// D-AUTHENTICATION (EN 300 392-7 A.1).
+    Authentication(Authentication),
+    /// D-OTAR (EN 300 392-7 A.2-A.5).
+    Otar(Otar),
+    /// D-CK CHANGE DEMAND (EN 300 392-7 A.4.1).
+    CkChange(CkChange),
+    /// D-DISABLE or D-ENABLE (EN 300 392-7 A.6).
+    Disable(Disable),
+    /// A PDU of this type shorter than its fields.
+    Truncated(u8),
     Other {
         pdu_type: u8,
         elements: Vec<Type3Element>,
@@ -464,7 +468,17 @@ impl Mm {
             Mm::AttachDetach(_) => 10,
             Mm::AttachDetachAck(_) => 11,
             Mm::Status(_) => 12,
-            Mm::Other { pdu_type, .. } => *pdu_type,
+            Mm::Otar(_) => 0,
+            Mm::Authentication(_) => 1,
+            Mm::CkChange(_) => 2,
+            Mm::Disable(d) => {
+                if d.enable {
+                    4
+                } else {
+                    3
+                }
+            }
+            Mm::Truncated(t) | Mm::Other { pdu_type: t, .. } => *t,
         }
     }
 
@@ -537,6 +551,11 @@ impl Mm {
                 parts.join("  ")
             }
             Mm::Status(status) => format!("{name}  status {status}"),
+            Mm::Authentication(a) => a.to_string(),
+            Mm::Otar(o) => o.to_string(),
+            Mm::CkChange(c) => c.to_string(),
+            Mm::Disable(d) => d.to_string(),
+            Mm::Truncated(_) => format!("{name}  (truncated)"),
             Mm::LocationUpdateCommand | Mm::LocationUpdateProceeding => name.to_string(),
             Mm::Other { elements, .. } => {
                 let mut parts = vec![name.to_string()];
@@ -548,42 +567,38 @@ impl Mm {
         }
     }
 
-    fn parse(pdu_type: u8, r: &mut Reader) -> Mm {
-        match pdu_type {
-            5 => accept(r)
-                .map(Mm::LocationUpdateAccept)
-                .unwrap_or(Mm::Other {
-                    pdu_type,
-                    elements: Vec::new(),
-                }),
-            6 => Mm::LocationUpdateCommand,
-            7 => reject(r)
-                .map(Mm::LocationUpdateReject)
-                .unwrap_or(Mm::Other {
-                    pdu_type,
-                    elements: Vec::new(),
-                }),
-            9 => Mm::LocationUpdateProceeding,
-            10 => attach(r).map(Mm::AttachDetach).unwrap_or(Mm::Other {
+    /// Reads the PDU after its 4-bit type.
+    pub(super) fn parse(pdu_type: u8, r: &mut Reader) -> Mm {
+        let parsed = match pdu_type {
+            0 => Otar::read(r).map(Mm::Otar),
+            1 => Authentication::read(r).map(Mm::Authentication),
+            2 => CkChange::read(r).map(Mm::CkChange),
+            3 | 4 => Disable::read(r, pdu_type == 4).map(Mm::Disable),
+            5 => accept(r).map(Mm::LocationUpdateAccept),
+            6 => Some(Mm::LocationUpdateCommand),
+            7 => reject(r).map(Mm::LocationUpdateReject),
+            9 => Some(Mm::LocationUpdateProceeding),
+            10 => attach(r).map(Mm::AttachDetach),
+            11 => ack(r).map(Mm::AttachDetachAck),
+            12 => r.take(6).map(|status| Mm::Status(status as u8)),
+            _ => Some(Mm::Other {
                 pdu_type,
                 elements: Vec::new(),
             }),
-            11 => ack(r).map(Mm::AttachDetachAck).unwrap_or(Mm::Other {
-                pdu_type,
-                elements: Vec::new(),
-            }),
-            12 => r.take(6).map_or(
-                Mm::Other {
-                    pdu_type,
-                    elements: Vec::new(),
-                },
-                |status| Mm::Status(status as u8),
-            ),
-            _ => Mm::Other {
-                pdu_type,
-                elements: Vec::new(),
-            },
-        }
+        };
+        parsed.unwrap_or(Mm::Truncated(pdu_type))
+    }
+
+    /// True for the security PDUs (authentication, OTAR, CK change, disable, enable).
+    pub fn is_security(&self) -> bool {
+        matches!(
+            self,
+            Mm::Authentication(_)
+                | Mm::Otar(_)
+                | Mm::CkChange(_)
+                | Mm::Disable(_)
+                | Mm::Truncated(0..=4)
+        )
     }
 }
 
@@ -1368,7 +1383,7 @@ fn notification_text(n: Option<u8>) -> String {
 }
 
 impl Cmce {
-    fn parse(r: &mut Reader) -> Option<Cmce> {
+    pub(super) fn parse(r: &mut Reader) -> Option<Cmce> {
         let pdu_type = r.take(5)? as u8;
         Some(match pdu_type {
             7 => {
@@ -2104,7 +2119,7 @@ pub struct NwrkBroadcast {
 }
 
 impl NwrkBroadcast {
-    fn read(r: &mut Reader) -> Option<NwrkBroadcast> {
+    pub(super) fn read(r: &mut Reader) -> Option<NwrkBroadcast> {
         let reselection = r.take(16)? as u16;
         let load = r.take(2)? as u8;
         let mut time = None;
@@ -2127,13 +2142,6 @@ impl NwrkBroadcast {
             cells,
         })
     }
-}
-
-/// MLE PDU.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mle {
-    NwrkBroadcast(NwrkBroadcast),
-    Other(u8),
 }
 
 /// The content of a TL-SDU.
@@ -2174,10 +2182,7 @@ impl L3 {
             PDISC_MM => r.take(4).map(|t| L3::Mm(Mm::parse(t as u8, &mut r))),
             PDISC_CMCE => Cmce::parse(&mut r).map(L3::Cmce),
             PDISC_SNDCP => Sndcp::parse(&mut r).map(L3::Sndcp),
-            PDISC_MLE => r.take(3).and_then(|t| match t {
-                2 => NwrkBroadcast::read(&mut r).map(|b| L3::Mle(Mle::NwrkBroadcast(b))),
-                t => Some(L3::Mle(Mle::Other(t as u8))),
-            }),
+            PDISC_MLE => Mle::parse(&mut r).map(L3::Mle),
             p => Some(L3::Other { pdisc: p }),
         };
         Some(parsed.unwrap_or(L3::Malformed { pdisc }))
@@ -2189,8 +2194,7 @@ impl L3 {
             L3::Mm(m) => MM_NAMES[usize::from(m.pdu_type() & 15)],
             L3::Cmce(c) => c.name(),
             L3::Sndcp(s) => s.pdu.name(),
-            L3::Mle(Mle::NwrkBroadcast(_)) => "D-NWRK-BROADCAST",
-            L3::Mle(Mle::Other(t)) => MLE_NAMES[usize::from(*t & 7)],
+            L3::Mle(m) => m.name(),
             L3::Other { pdisc } => pdisc_name(*pdisc),
             L3::Malformed { .. } => "unreadable",
         }
@@ -2213,7 +2217,7 @@ impl L3 {
                     cells.join(", ")
                 )
             }
-            L3::Mle(Mle::Other(_)) => format!("MLE {}", self.name()),
+            L3::Mle(m) => format!("MLE {}", m.detail()),
             L3::Other { pdisc } => format!("{} (discriminator {pdisc})", pdisc_name(*pdisc)),
             L3::Malformed { pdisc } => format!("{} unreadable", pdisc_name(*pdisc)),
         }
@@ -2474,7 +2478,7 @@ mod tests {
         push(&mut b, 5, 4);
         assert_eq!(
             L3::parse(&b).unwrap().summary(),
-            "MM D-LOCATION UPDATE ACCEPT"
+            "MM D-LOCATION UPDATE ACCEPT  (truncated)"
         );
     }
 

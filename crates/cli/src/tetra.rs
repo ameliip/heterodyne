@@ -145,6 +145,7 @@ pub enum MessageKind {
     Sds,
     Status,
     Mm,
+    Mle,
     Sndcp,
 }
 
@@ -154,18 +155,21 @@ impl MessageKind {
             MessageKind::Sds => "SDS",
             MessageKind::Status => "STATUS",
             MessageKind::Mm => "MM",
+            MessageKind::Mle => "MLE",
             MessageKind::Sndcp => "SNDCP",
         }
     }
 }
 
-/// The message line of a TM-SDU with a D-SDS-DATA, a D-STATUS, an MM or an SNDCP PDU: the same
-/// layer 3 text as the `--upper` line, without the discriminator.
+/// The message line of a TM-SDU with a D-SDS-DATA, a D-STATUS, an MM, an MLE (all but the
+/// periodic D-NWRK-BROADCAST and D-NWRK-BROADCAST EXTENSION) or an SNDCP PDU: the same layer 3
+/// text as the `--upper` line, without the discriminator.
 pub fn message_line(s: &TmSdu) -> Option<(MessageKind, String)> {
     let (kind, text) = match s.l3.as_ref()? {
         L3::Cmce(c @ Cmce::SdsData(_)) => (MessageKind::Sds, c.summary()),
         L3::Cmce(c @ Cmce::Status(_)) => (MessageKind::Status, c.summary()),
         L3::Mm(m) => (MessageKind::Mm, m.detail()),
+        L3::Mle(m) if m.is_event() => (MessageKind::Mle, m.detail()),
         L3::Sndcp(sn) => (MessageKind::Sndcp, sn.summary()),
         _ => return None,
     };
@@ -185,6 +189,7 @@ pub struct MessageCount {
     pub sds: usize,
     pub status: usize,
     pub mm: usize,
+    pub mle: usize,
     pub sndcp: usize,
 }
 
@@ -194,6 +199,7 @@ impl MessageCount {
             MessageKind::Sds => self.sds += 1,
             MessageKind::Status => self.status += 1,
             MessageKind::Mm => self.mm += 1,
+            MessageKind::Mle => self.mle += 1,
             MessageKind::Sndcp => self.sndcp += 1,
         }
     }
@@ -1068,8 +1074,8 @@ pub fn tetra(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()
     print_mac_summary(&mac);
     print_upper_summary(&upper, mac.sysinfo().as_ref(), mac.cell(), calls);
     println!(
-        "Messages   SDS {}, STATUS {}, MM {}, SNDCP {}",
-        messages.sds, messages.status, messages.mm, messages.sndcp
+        "Messages   SDS {}, STATUS {}, MM {}, MLE {}, SNDCP {}",
+        messages.sds, messages.status, messages.mm, messages.mle, messages.sndcp
     );
     print_traffic_summary(&traffic);
     if stats.sync.bursts() == 0 {
@@ -1113,7 +1119,7 @@ fn same_l3(want: &TetraL3Truth, got: Option<&L3>) -> bool {
     match want {
         TetraL3Truth::None => got.is_none(),
         TetraL3Truth::Mm(t) => matches!(got, Some(L3::Mm(m)) if m.pdu_type() == *t),
-        TetraL3Truth::MleOther(t) => got == Some(&L3::Mle(Mle::Other(*t))),
+        TetraL3Truth::MleOther(t) => matches!(got, Some(L3::Mle(m)) if m.pdu_type() == *t),
         TetraL3Truth::NwrkBroadcast { cells, time_2s } => match got {
             Some(L3::Mle(Mle::NwrkBroadcast(b))) => {
                 b.time.map(|t| t.utc_2s) == *time_2s
@@ -1497,7 +1503,7 @@ mod message_tests {
     use super::*;
     use heterodyne_decoders::tetra::TdmaTime;
     use heterodyne_decoders::tetra::l3::{
-        Mm, Party, PreCodedStatus, SdsData, SnPdu, Sndcp, Status,
+        Authentication, Mle, Mm, Party, PreCodedStatus, SdsData, SnPdu, Sndcp, Status,
     };
 
     fn sdu(l3: Option<L3>) -> TmSdu {
@@ -1583,6 +1589,34 @@ mod message_tests {
             sdu_line(&s, None, false)
         );
 
+        // MLE: a line for the PDUs that are events, none for the periodic broadcasts.
+        let restore = L3::Mle(Mle::RestoreFail(3));
+        let (kind, line) = message_line(&sdu(Some(restore))).unwrap();
+        assert_eq!(kind, MessageKind::Mle);
+        assert!(
+            line.ends_with("  MLE  D-RESTORE FAIL  restoration cannot be done on cell"),
+            "{line}"
+        );
+        let ext = L3::Mle(Mle::BroadcastExt(Default::default()));
+        assert_eq!(message_line(&sdu(Some(ext))), None);
+        // MM security PDUs: type and clear fields only.
+        let auth = L3::Mm(Mm::Authentication(Authentication::Reject { reason: 0 }));
+        let (kind, line) = message_line(&sdu(Some(auth))).unwrap();
+        assert_eq!(kind, MessageKind::Mm);
+        assert!(
+            line.ends_with(
+                "  MM  D-AUTHENTICATION REJECT  reason 0 (authentication not supported)"
+            ),
+            "{line}"
+        );
+        let cut = L3::Mm(Mm::Truncated(1));
+        assert!(
+            message_line(&sdu(Some(cut)))
+                .unwrap()
+                .1
+                .ends_with("  MM  D-AUTHENTICATION  (truncated)")
+        );
+
         // Other layer 3 PDUs, or none: no line.
         assert_eq!(message_line(&sdu(None)), None);
         let release = L3::Cmce(Cmce::Release {
@@ -1601,6 +1635,7 @@ mod message_tests {
             MessageKind::Sndcp,
             MessageKind::Sndcp,
             MessageKind::Sndcp,
+            MessageKind::Mle,
         ] {
             count.add(k);
         }
@@ -1610,6 +1645,7 @@ mod message_tests {
                 sds: 1,
                 status: 1,
                 mm: 2,
+                mle: 1,
                 sndcp: 3
             }
         );
@@ -1618,10 +1654,11 @@ mod message_tests {
                 MessageKind::Sds,
                 MessageKind::Status,
                 MessageKind::Mm,
+                MessageKind::Mle,
                 MessageKind::Sndcp
             ]
             .map(MessageKind::label),
-            ["SDS", "STATUS", "MM", "SNDCP"]
+            ["SDS", "STATUS", "MM", "MLE", "SNDCP"]
         );
     }
 }

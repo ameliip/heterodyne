@@ -791,10 +791,12 @@ heterodyne tetra [OPTIONS] <SOURCE>
 Without any option it prints one line per call (`CALL`), per short data message (`SDS`,
 D-SDS-DATA: text, LIP position, request or response, location system NMEA sentences, SDS-TL
 report), per pre-coded status (`STATUS`, D-STATUS:
-emergency, network/user status, SDS-TL short report), per mobility management PDU (`MM`)
-and per packet data PDU (`SNDCP`: PDP context activation, deactivation and reject, SN-DATA and
+emergency, network/user status, SDS-TL short report), per mobility management PDU (`MM`),
+per mobile link entity PDU (`MLE`: D-NEW CELL, D-PREPARE FAIL, D-RESTORE ACK/FAIL,
+D-CHANNEL RESPONSE, D-NWRK-BROADCAST REMOVE; not the periodic D-NWRK-BROADCAST and
+D-NWRK-BROADCAST EXT, which are in `--upper` and in the summary) and per packet data PDU (`SNDCP`: PDP context activation, deactivation and reject, SN-DATA and
 SN-UNITDATA with the IP header), then the summary with their count (`Messages   SDS n,
-STATUS n, MM n, SNDCP n`). The text after the label is the same layer 3 text as the `--upper`
+STATUS n, MM n, MLE n, SNDCP n`). The text after the label is the same layer 3 text as the `--upper`
 line. Example lines (made-up values):
 
 ```
@@ -802,9 +804,27 @@ line. Example lines (made-up values):
   7.10982 s  slot    500  TN 1 FN  9 MN 12  SDS  D-SDS-DATA  from SSI 1000003  to SSI 2000001  type 4  location system NMEA  $GPGLL,1*4D
   7.21649 s  slot    509  TN 1 FN  2 MN 12  STATUS  D-STATUS  from SSI 1000002  to SSI 2000001  status 0x8001 (network/user 32769)
   8.14649 s  slot    575  TN 1 FN 16 MN 12  MM  D-LOCATION UPDATE ACCEPT  roaming  new registered area (type 2 rep 1 18 bits)  groups accepted: GSSI 2000001 attach
+  8.40316 s  slot    593  TN 1 FN 15 MN 12  MLE  D-NEW CELL  change channel immediately  | MM D-LOCATION UPDATE COMMAND
+  8.51649 s  slot    601  TN 1 FN  5 MN 13  MM  D-AUTHENTICATION DEMAND  challenge and seed present
+  8.60649 s  slot    607  TN 1 FN 11 MN 13  MM  D-AUTHENTICATION RESULT  successful
   9.02315 s  slot    637  TN 1 FN  6 MN 13  SNDCP  SN-ACTIVATE PDP CONTEXT ACCEPT  to SSI 1000004  NSAPI 5  IPv4 10.0.1.7 (dynamic)  MTU 1500  priority max 4  ready 10 s  standby 1 h  response wait 1 s
   9.40649 s  slot    664  TN 1 FN 15 MN 13  SNDCP  SN-DATA  to SSI 1000004  NSAPI 5  IPv4 10.0.0.1:5000 -> 10.0.1.7:53  UDP  84 octets
 ```
+
+An `MLE` line names the PDU and its fields: the channel command of D-NEW CELL, the fail
+cause of D-PREPARE FAIL and D-RESTORE FAIL, the outcome, reason and retry delay of
+D-CHANNEL RESPONSE, the cells, channel classes and channels of D-NWRK-BROADCAST REMOVE. The
+SDU carried by D-NEW CELL and D-PREPARE FAIL (an MM PDU) and by D-RESTORE ACK (a CMCE
+D-CALL RESTORE) follows after `|`. D-NWRK-BROADCAST EXT (channel classes of the serving and
+neighbour cells, irregular channels) and D-NWRK-BROADCAST-DA are printed only with `--upper`;
+the fields of D-NWRK-BROADCAST-DA are not decoded.
+
+The MM security PDUs (D-AUTHENTICATION demand, response, result and reject, D-OTAR,
+D-CK CHANGE DEMAND, D-DISABLE, D-ENABLE) show only their type and the fields sent in clear:
+which values are present (challenge, seed, response), the outcome, reject reasons, key
+identifiers and version numbers, the number of keys provided, the TEI and SSI of a disabling.
+Challenges, responses, seeds and sealed keys are skipped, never printed, and nothing is
+decrypted. A PDU cut short ends with `(truncated)`; a reserved value is named as such.
 
 An `SNDCP` line names the SN PDU and the terminal it is addressed to (the MAC address),
 then its fields: the NSAPI, for an activation accept the IPv4 address (static or dynamic),

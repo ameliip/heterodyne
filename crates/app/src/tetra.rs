@@ -6,7 +6,7 @@
 
 use heterodyne_decoders::tetra::Call;
 use heterodyne_decoders::tetra::l3::{
-    Mm, Party, SdsData, SdsPayload, Sndcp, Status, disconnect_cause,
+    Mle, Mm, Party, SdsData, SdsPayload, Sndcp, Status, disconnect_cause,
 };
 use heterodyne_decoders::tetra::pdu::CellCapabilities;
 
@@ -129,6 +129,57 @@ pub fn mm_event(mm: &Mm, freq_hz: f64, unix_s: u64) -> Event {
         content: String::new(),
         notes: String::new(),
     }
+}
+
+/// The activity text of a security PDU: type and clear fields, then the terminal it is
+/// addressed to (the MAC address).
+pub fn security_text(mm: &Mm, ssi: Option<u32>) -> String {
+    match ssi {
+        Some(ssi) => format!("{}  SSI {ssi}", mm.detail()),
+        None => mm.detail(),
+    }
+}
+
+/// True for the security PDUs that go to the event panel: the outcome of an authentication
+/// and the disabling or enabling of a terminal.
+pub fn is_security_event(mm: &Mm) -> bool {
+    match mm {
+        Mm::Authentication(a) => a.is_outcome(),
+        Mm::Disable(_) => true,
+        _ => false,
+    }
+}
+
+/// Event for a security PDU (see [`is_security_event`]): type and clear fields only.
+pub fn security_event(mm: &Mm, ssi: Option<u32>, freq_hz: f64, unix_s: u64) -> Event {
+    Event {
+        unix_s,
+        freq_hz,
+        protocol: "TETRA AUTH",
+        detail: security_text(mm, ssi),
+        text: String::new(),
+        content: String::new(),
+        notes: String::new(),
+    }
+}
+
+/// Event for a cell change announced by MLE (D-NEW CELL, D-PREPARE FAIL) or a new set of
+/// extended neighbour cell data (D-NWRK-BROADCAST EXT).
+pub fn cell_event(mle: &Mle, freq_hz: f64, unix_s: u64) -> Event {
+    Event {
+        unix_s,
+        freq_hz,
+        protocol: "TETRA CELL",
+        detail: mle.detail(),
+        text: String::new(),
+        content: String::new(),
+        notes: String::new(),
+    }
+}
+
+/// True for the MLE PDUs that go to the event panel as soon as they are heard.
+pub fn is_cell_event(mle: &Mle) -> bool {
+    matches!(mle, Mle::NewCell(_) | Mle::PrepareFail(_))
 }
 
 /// Event for a short data message: sender and destination in the detail, the decoded text,
@@ -389,6 +440,8 @@ pub enum ActivityFilter {
     Voice,
     Sds,
     Mm,
+    /// Mobile link entity: announced cell changes, restorations, channel responses.
+    Net,
     Data,
 }
 
@@ -417,6 +470,11 @@ pub enum ActivityEvent {
     /// A D-STATUS; shown with the SDS filter (status is part of the short data service).
     Status(SdsEventData),
     Mm(MmEventData),
+    /// An MM security PDU (authentication, OTAR, CK change, disable, enable): shown with the
+    /// MM filter, only the type and the clear fields.
+    Sec(MmEventData),
+    /// An MLE PDU (cell change, restoration, channel response, broadcast removal).
+    Cell(MmEventData),
     /// An SNDCP PDU: the `--upper` text of the PDU (name, terminal, fields).
     Data(MmEventData),
 }
@@ -426,7 +484,10 @@ impl ActivityEvent {
         match self {
             ActivityEvent::Voice(c) => c.unix_s,
             ActivityEvent::Sds(s) | ActivityEvent::Status(s) => s.unix_s,
-            ActivityEvent::Mm(m) | ActivityEvent::Data(m) => m.unix_s,
+            ActivityEvent::Mm(m)
+            | ActivityEvent::Sec(m)
+            | ActivityEvent::Cell(m)
+            | ActivityEvent::Data(m) => m.unix_s,
         }
     }
 
@@ -439,7 +500,11 @@ impl ActivityEvent {
                     ActivityFilter::Sds,
                     ActivityEvent::Sds(_) | ActivityEvent::Status(_)
                 )
-                | (ActivityFilter::Mm, ActivityEvent::Mm(_))
+                | (
+                    ActivityFilter::Mm,
+                    ActivityEvent::Mm(_) | ActivityEvent::Sec(_)
+                )
+                | (ActivityFilter::Net, ActivityEvent::Cell(_))
                 | (ActivityFilter::Data, ActivityEvent::Data(_))
         )
     }
@@ -451,6 +516,8 @@ impl ActivityEvent {
             ActivityEvent::Sds(_) => "SDS",
             ActivityEvent::Status(_) => "STATUS",
             ActivityEvent::Mm(_) => "MM",
+            ActivityEvent::Sec(_) => "SEC",
+            ActivityEvent::Cell(_) => "CELL",
             ActivityEvent::Data(_) => "DATA",
         }
     }
@@ -478,7 +545,10 @@ impl ActivityEvent {
                 };
                 format!("{}  {}{notes}", s.detail, s.summary)
             }
-            ActivityEvent::Mm(m) | ActivityEvent::Data(m) => m.detail.clone(),
+            ActivityEvent::Mm(m)
+            | ActivityEvent::Sec(m)
+            | ActivityEvent::Cell(m)
+            | ActivityEvent::Data(m) => m.detail.clone(),
         }
     }
 }

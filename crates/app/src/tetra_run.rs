@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use heterodyne_core::Cf32;
 use heterodyne_decoders::tetra::coding::{decode_tch_full, decode_tch_half};
-use heterodyne_decoders::tetra::l3::{Cmce, L3, Mm};
+use heterodyne_decoders::tetra::l3::{Cmce, L3, Mle, Mm};
 use heterodyne_decoders::tetra::voice::AcelpDecoder;
 use heterodyne_decoders::tetra::{
     Burst, Call, CallTracker, Channel, Content, LowerMac, MacBlock, MacPdu, TchBlock,
@@ -33,8 +33,9 @@ use crate::events::{Event, PANEL_CAPACITY};
 use crate::iq_history::IqHistory;
 use crate::tetra::{
     ActivityEvent, CellDetails, CurrentCall, MmEventData, NeighbourCellView, SdsEventData,
-    TetraLock, TetraStatus, TimeslotKind, TimeslotState, TrunkCall, TrunkReport, event, mm_event,
-    sds_event, sndcp_event, status_event,
+    TetraLock, TetraStatus, TimeslotKind, TimeslotState, TrunkCall, TrunkReport, cell_event, event,
+    is_cell_event, is_security_event, mm_event, sds_event, security_event, security_text,
+    sndcp_event, status_event,
 };
 
 /// Codec output rate (ACELP works at 8 kHz).
@@ -168,6 +169,8 @@ pub struct TetraRun {
     closed: Vec<Call>,
     /// Unified stream of calls, SDS and MM, oldest first.
     activity: Vec<ActivityEvent>,
+    /// Text of the last D-NWRK-BROADCAST EXT: an event only when it changes.
+    last_broadcast_ext: Option<String>,
     /// Traffic events of a traffic carrier, collected per block (scratch).
     run_events: Vec<TrafficEvent>,
 }
@@ -211,6 +214,7 @@ impl TetraRun {
             traffic_events: Vec::new(),
             closed: Vec::new(),
             activity: Vec::new(),
+            last_broadcast_ext: None,
             run_events: Vec::new(),
         })
     }
@@ -531,17 +535,7 @@ impl TetraRun {
                         }));
                         out.push(ev);
                     }
-                    if let Some(L3::Mm(mm)) = &sdu.l3
-                        && !matches!(mm, Mm::Other { .. })
-                    {
-                        let at = unix_s();
-                        let ev = mm_event(mm, center_freq + self.offset_hz, at);
-                        self.push_activity(ActivityEvent::Mm(MmEventData {
-                            unix_s: at,
-                            detail: ev.detail.clone(),
-                        }));
-                        out.push(ev);
-                    }
+                    self.mm_and_mle(sdu, center_freq + self.offset_hz, out);
                     // Packet data: every SN PDU in the activity stream; only the PDP context
                     // PDUs (activation, deactivation, reject) in the event panel and log, so
                     // that a data transfer does not flood them.
@@ -818,6 +812,58 @@ impl TetraRun {
     }
 
     /// Appends to the activity stream, dropping the oldest rows beyond the panel capacity.
+    /// MM and MLE PDUs of a TM-SDU: activity stream rows and events.
+    fn mm_and_mle(&mut self, sdu: &TmSdu, freq_hz: f64, out: &mut Vec<Event>) {
+        let at = unix_s();
+        match &sdu.l3 {
+            // Security PDUs: every one in the activity stream (type and clear fields); only
+            // the outcome of an authentication and disable/enable in the event panel.
+            Some(L3::Mm(mm)) if mm.is_security() => {
+                self.push_activity(ActivityEvent::Sec(MmEventData {
+                    unix_s: at,
+                    detail: security_text(mm, sdu.ssi),
+                }));
+                if is_security_event(mm) {
+                    out.push(security_event(mm, sdu.ssi, freq_hz, at));
+                }
+            }
+            // A PDU cut short: in the stream only.
+            Some(L3::Mm(mm @ Mm::Truncated(_))) => {
+                self.push_activity(ActivityEvent::Mm(MmEventData {
+                    unix_s: at,
+                    detail: format!("MM {}", mm.detail()),
+                }));
+            }
+            Some(L3::Mm(mm)) if !matches!(mm, Mm::Other { .. }) => {
+                let ev = mm_event(mm, freq_hz, at);
+                self.push_activity(ActivityEvent::Mm(MmEventData {
+                    unix_s: at,
+                    detail: ev.detail.clone(),
+                }));
+                out.push(ev);
+            }
+            // MLE: the events in the stream, the cell changes in the event panel; the
+            // extended broadcast (periodic) only in the panel, and only when it changes.
+            Some(L3::Mle(mle)) => {
+                if mle.is_event() {
+                    self.push_activity(ActivityEvent::Cell(MmEventData {
+                        unix_s: at,
+                        detail: mle.detail(),
+                    }));
+                }
+                let new_ext = matches!(mle, Mle::BroadcastExt(_))
+                    && self.last_broadcast_ext.as_deref() != Some(mle.detail().as_str());
+                if new_ext {
+                    self.last_broadcast_ext = Some(mle.detail());
+                }
+                if is_cell_event(mle) || new_ext {
+                    out.push(cell_event(mle, freq_hz, at));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn push_activity(&mut self, event: ActivityEvent) {
         self.activity.push(event);
         if self.activity.len() > PANEL_CAPACITY {
@@ -943,6 +989,122 @@ mod tests {
         assert_eq!(run.traffic_runs(), 0);
         assert!(run.voice.is_empty());
         assert!(run.markers.is_empty());
+    }
+
+    #[test]
+    fn mm_and_mle_pdus_go_to_the_right_rows_and_events() {
+        use heterodyne_decoders::tetra::l3::{
+            Authentication, BroadcastExt, ChannelCharacteristics, ChannelClass, L3, Mle, Mm,
+            NewCell, PrepareFail,
+        };
+        use heterodyne_decoders::tetra::pdu::Address;
+
+        let mut run = TetraRun::start(200_000.0, 0.0).unwrap();
+        let sdu = |l3: L3| TmSdu {
+            at_s: 0.0,
+            slot: 0,
+            time: None,
+            channel: Channel::SchF,
+            address: Address::Ssi(1_060_033),
+            ssi: Some(1_060_033),
+            encryption_mode: 0,
+            fragments: 1,
+            chan_alloc: None,
+            slot_grant: None,
+            bits: Vec::new(),
+            llc: None,
+            l3: Some(l3),
+        };
+        let mut out = Vec::new();
+        let feed = |run: &mut TetraRun, l3: L3, out: &mut Vec<Event>| {
+            run.mm_and_mle(&sdu(l3), 462_250_000.0, out);
+        };
+        // Authentication demand: a SEC row with the SSI, no event.
+        let demand = Authentication::Demand {
+            elements: Vec::new(),
+        };
+        feed(&mut run, L3::Mm(Mm::Authentication(demand)), &mut out);
+        assert!(out.is_empty());
+        // Result: row and TETRA AUTH event.
+        let result = Authentication::Result {
+            success: true,
+            mutual: false,
+            elements: Vec::new(),
+        };
+        feed(&mut run, L3::Mm(Mm::Authentication(result)), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].protocol, "TETRA AUTH");
+        assert_eq!(
+            out[0].detail,
+            "D-AUTHENTICATION RESULT  successful  SSI 1060033"
+        );
+        assert_eq!(out[0].freq_hz, 462_250_000.0);
+        // A truncated security PDU is SEC; another truncated MM is MM; neither is an event.
+        feed(&mut run, L3::Mm(Mm::Truncated(1)), &mut out);
+        feed(&mut run, L3::Mm(Mm::Truncated(5)), &mut out);
+        assert_eq!(out.len(), 1);
+        // D-NEW CELL: CELL row and TETRA CELL event; D-RESTORE FAIL: row only.
+        let new_cell = Mle::NewCell(NewCell {
+            channel_command: 1,
+            sdu: None,
+        });
+        feed(&mut run, L3::Mle(new_cell), &mut out);
+        feed(&mut run, L3::Mle(Mle::RestoreFail(3)), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].protocol, "TETRA CELL");
+        assert_eq!(out[1].detail, "D-NEW CELL  change channel immediately");
+        let fail = Mle::PrepareFail(PrepareFail {
+            cause: 2,
+            sdu: None,
+        });
+        feed(&mut run, L3::Mle(fail), &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out.remove(2).detail,
+            "D-PREPARE FAIL  MS not allowed on cell"
+        );
+        // Extended broadcast: no row, an event the first time and when it changes.
+        let ext = BroadcastExt::default();
+        feed(&mut run, L3::Mle(Mle::BroadcastExt(ext.clone())), &mut out);
+        feed(&mut run, L3::Mle(Mle::BroadcastExt(ext.clone())), &mut out);
+        assert_eq!(out.len(), 3);
+        let mut changed = ext;
+        changed.classes.push(ChannelClass {
+            id: 1,
+            characteristics: ChannelCharacteristics {
+                modulation: 0,
+                bandwidth: 0,
+                max_ms_power: 4,
+                min_rx_level: 3,
+            },
+            relative_power: 16,
+        });
+        feed(
+            &mut run,
+            L3::Mle(Mle::BroadcastExt(changed.clone())),
+            &mut out,
+        );
+        feed(&mut run, L3::Mle(Mle::BroadcastExt(changed)), &mut out);
+        assert_eq!(out.len(), 4);
+        assert!(out[3].detail.contains("class 1"), "{}", out[3].detail);
+
+        let rows: Vec<String> = run.activity.iter().map(ActivityEvent::copy_line).collect();
+        let badges: Vec<&str> = run.activity.iter().map(ActivityEvent::badge).collect();
+        assert_eq!(
+            badges,
+            ["SEC", "SEC", "SEC", "MM", "CELL", "CELL", "CELL"],
+            "{rows:?}"
+        );
+        assert!(
+            rows[0].ends_with("D-AUTHENTICATION DEMAND  challenge and seed present  SSI 1060033")
+        );
+        assert!(rows[2].ends_with("D-AUTHENTICATION  (truncated)  SSI 1060033"));
+        assert!(
+            rows[3].ends_with("MM D-LOCATION UPDATE ACCEPT  (truncated)"),
+            "{}",
+            rows[3]
+        );
+        assert!(rows[5].ends_with("D-RESTORE FAIL  restoration cannot be done on cell"));
     }
 
     #[test]
