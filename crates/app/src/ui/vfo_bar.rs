@@ -22,7 +22,9 @@ const MUTED_OPACITY: f32 = 0.45;
 /// Mode shown in a pill: the digital decoder when it takes over the audio, otherwise the
 /// demodulator.
 pub(crate) fn pill_mode(vfo: &VfoState) -> &'static str {
-    if vfo.tetra {
+    if vfo.dmr {
+        "DMR"
+    } else if vfo.tetra {
         "TETRA"
     } else if vfo.edacs {
         "EDACS"

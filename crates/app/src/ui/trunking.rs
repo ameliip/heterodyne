@@ -41,6 +41,9 @@ impl TrunkingView {
         _window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Div {
+        if workspace.vfos[workspace.active].dmr {
+            return render_dmr(workspace, cx);
+        }
         if workspace.vfos[workspace.active].edacs {
             return render_edacs(workspace, cx);
         }
@@ -1637,6 +1640,252 @@ fn edacs_log_panel(ws: &Workspace) -> Div {
     } else {
         div()
             .id("edacs-log")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .children(rows)
+    };
+    panel(
+        panel_header(
+            "Call Log",
+            CYAN,
+            Some(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_DIM))
+                    .child(format!("{count} events")),
+            ),
+        ),
+        body,
+    )
+}
+
+fn render_dmr(workspace: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
+    let ws = workspace;
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(dmr_head(ws))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap_2()
+                .p_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .gap_2()
+                        .child(dmr_calls_panel(ws, cx).flex_grow(1.4))
+                        .child(dmr_site_panel(ws).flex_grow(1.0)),
+                )
+                .child(dmr_log_panel(ws).flex_1()),
+        )
+}
+
+fn dmr_head(ws: &Workspace) -> Div {
+    let vfo = &ws.vfos[ws.active];
+    let status = ws.status.get(&vfo.id).and_then(|s| s.dmr.as_ref());
+    let report = ws.dmr_report.as_ref();
+    let (dot, label) = match status {
+        Some(s) if s.bursts > 0 => (GREEN, "SYNC"),
+        Some(_) => (AMBER, "SEARCHING"),
+        None => (TEXT_DIM, "WAITING"),
+    };
+    let detail = report.map_or_else(
+        || "waiting for the control channel".to_string(),
+        |r| r.site_line(),
+    );
+    let control_freq = format!("{:.4} MHz", (ws.center_freq + vfo.offset_hz) / 1e6);
+    let control_status = status.map_or_else(
+        || "waiting".to_string(),
+        |s| format!("{} bursts · {} messages", s.bursts, s.messages),
+    );
+    let traffic_freq = report
+        .and_then(|r| {
+            let selected = r.selected?;
+            r.tracked
+                .iter()
+                .find(|c| c.call_id() == Some(selected))
+                .and_then(|c| c.freq_hz)
+        })
+        .map_or_else(
+            || "--- MHz".to_string(),
+            |hz| format!("{:.4} MHz", hz / 1e6),
+        );
+    let traffic_status = report.map_or_else(
+        || "following 0 calls".to_string(),
+        |r| format!("following {} calls", r.tracked.len()),
+    );
+    let traffic_color = if report.is_some_and(|r| !r.tracked.is_empty()) {
+        CYAN
+    } else {
+        TEXT_DIM
+    };
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .bg(rgb(PANEL))
+        .border_b_1()
+        .border_color(rgb(GRID))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(rgb(dot)).child("●"))
+                .child(div().text_sm().text_color(rgb(dot)).child(label)),
+        )
+        .child(div().text_sm().text_color(rgb(TEXT_DIM)).child(detail))
+        .child(div().flex_1())
+        .child(vfo_card("Control VFO", control_freq, control_status, AMBER))
+        .child(vfo_card(
+            "Traffic VFO",
+            traffic_freq,
+            traffic_status,
+            traffic_color,
+        ))
+}
+
+fn dmr_calls_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
+    let report = ws.dmr_report.as_ref();
+    let header_text = report.map_or_else(|| "starting".to_string(), |r| r.header());
+    let mut rows = Vec::new();
+    if let Some(report) = report {
+        for call in &report.tracked {
+            if let Some(row) = dmr_call_row(call, cx) {
+                rows.push(row);
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push(hint("waiting for calls"));
+    }
+    panel(
+        panel_header(
+            "Calls",
+            CYAN,
+            Some(div().text_xs().text_color(rgb(CYAN)).child(header_text)),
+        ),
+        div()
+            .id("dmr-calls")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .children(rows),
+    )
+}
+
+fn dmr_call_row(call: &crate::dmr::DmrCallView, cx: &mut Context<Workspace>) -> Option<Div> {
+    let call_id = call.call_id()?;
+    let color = if call.selected { CYAN } else { TEXT };
+    let held = call.hold;
+    let locked = call.lockout;
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(22.0))
+            .border_b_1()
+            .border_color(rgb(GRID))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(color))
+                    .child(call.trunk_line()),
+            )
+            .child(mini(
+                format!("dmr-hold-{call_id}"),
+                "Hold",
+                held,
+                CYAN,
+                cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.set_call_hold(call_id, !held);
+                    cx.notify();
+                }),
+            ))
+            .child(mini(
+                format!("dmr-lock-{call_id}"),
+                "Lock",
+                locked,
+                ACCENT,
+                cx.listener(move |view, _: &ClickEvent, _, cx| {
+                    view.set_call_lockout(call_id, !locked);
+                    cx.notify();
+                }),
+            ))
+            .child(priority_stepper(call_id, call.priority, cx)),
+    )
+}
+
+fn dmr_site_panel(ws: &Workspace) -> Div {
+    let report = ws.dmr_report.as_ref().cloned().unwrap_or_default();
+    let mut body = Vec::new();
+    if let Some(system) = report.system_id {
+        body.push(kv("System", format!("{system:04X}"), TEXT));
+    }
+    if let Some(site) = report.site_id {
+        body.push(kv("Site", site.to_string(), TEXT));
+    }
+    body.push(kv("CSBK", report.csbk_count.to_string(), AMBER));
+    if let Some(last) = &report.last_csbk {
+        body.push(kv("Last", last.clone(), TEXT_DIM));
+    }
+    for (channel, freq) in &report.table {
+        let freq = freq.map_or_else(|| "---".to_string(), |hz| format!("{:.4} MHz", hz / 1e6));
+        body.push(row(format!("CH {channel:>2}  {freq}")));
+    }
+    panel(
+        panel_header("Site · channels", CYAN, None),
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .pt_1()
+            .children(body),
+    )
+}
+
+fn dmr_log_panel(ws: &Workspace) -> Div {
+    let rows: Vec<Div> = ws
+        .events
+        .latest(PANEL_CAPACITY)
+        .filter(|event| event.protocol == "DMR")
+        .take(EDACS_LOG_ROWS)
+        .map(|event| row(event.line()))
+        .collect();
+    let count = rows.len();
+    let body = if rows.is_empty() {
+        div()
+            .id("dmr-log")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .children(vec![hint("waiting for DMR messages")])
+    } else {
+        div()
+            .id("dmr-log")
             .flex()
             .flex_col()
             .flex_1()

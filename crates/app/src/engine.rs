@@ -31,6 +31,8 @@ use crate::adsb_run::{AdsbRun, sync_adsb};
 use crate::aprs::{AprsReport, STATION_TTL_S, StationTable};
 use crate::aprs_run::{AprsRun, sync_aprs};
 use crate::audio::{AudioOut, AudioReport};
+use crate::dmr::{DmrReport, DmrStatus};
+use crate::dmr_run::{DmrRun, sync_dmr};
 use crate::edacs::{EdacsReport, EdacsStatus};
 use crate::edacs_run::{EdacsRun, sync_edacs};
 use crate::events::{Event, EventLog};
@@ -91,6 +93,9 @@ pub struct VfoSpec {
     pub tetra: bool,
     /// Decodes EDACS (GFSK at 9600/4800 baud) and trunk tracking with analog NFM voice.
     pub edacs: bool,
+    /// Decodes DMR (4FSK at 4800 baud, 12.5 kHz channel) on the VFO channel. The default
+    /// build extracts and checks the voice frames but has no AMBE+2 vocoder.
+    pub dmr: bool,
     /// Call to listen to among those followed by the trunk tracker; `None` for the
     /// automatic choice (the highest priority).
     pub selected_call: Option<u16>,
@@ -171,6 +176,8 @@ pub struct VfoStatus {
     pub tetra: Option<TetraStatus>,
     /// EDACS control channel status, when the VFO decodes it.
     pub edacs: Option<EdacsStatus>,
+    /// DMR status, when the VFO decodes it.
+    pub dmr: Option<DmrStatus>,
 }
 
 /// An update from the engine to the UI.
@@ -210,6 +217,8 @@ pub struct Frame {
     pub trunk: Option<TrunkReport>,
     /// System, LCN table and calls of the EDACS trunk tracker of the VFO the panels follow.
     pub edacs: Option<EdacsReport>,
+    /// Latest DMR call of the VFO the panels follow.
+    pub dmr: Option<DmrReport>,
     /// Information about the current source: name, sample rate, center and whether it is
     /// live. When idle the name is "no source".
     pub info: SourceInfo,
@@ -305,6 +314,8 @@ struct Slot {
     tetra: Option<TetraRun>,
     /// EDACS decoding and trunk tracker, if requested.
     edacs: Option<EdacsRun>,
+    /// DMR decoding, if requested (signalling only without a vocoder).
+    dmr: Option<DmrRun>,
     writer: Option<WavWriter>,
     /// The file being written has two channels: the mode decides it at startup.
     writer_stereo: bool,
@@ -362,6 +373,7 @@ impl Slot {
             ism: None,
             tetra: None,
             edacs: None,
+            dmr: None,
             writer: None,
             writer_stereo: false,
             recorded_samples: 0,
@@ -428,6 +440,7 @@ impl Slot {
         self.sync_ism(sample_rate, true, error);
         self.sync_tetra(sample_rate, center_freq, true, sink, error);
         self.sync_edacs(sample_rate, center_freq, true, table, sink, error);
+        self.sync_dmr(sample_rate, center_freq, true, sink, error);
     }
 
     /// Forgets the station received so far: do this when the VFO changes frequency.
@@ -616,6 +629,45 @@ impl Slot {
         }
     }
 
+    /// Brings DMR decoding in line with the request and with the VFO channel; it closes and
+    /// delivers open calls when it moves or turns off.
+    fn sync_dmr(
+        &mut self,
+        sample_rate: f64,
+        center_freq: f64,
+        restart: bool,
+        sink: &mut Sink,
+        error: &mut Option<String>,
+    ) {
+        let mut out = Vec::new();
+        if let Some(e) = sync_dmr(
+            &mut self.dmr,
+            self.spec.dmr,
+            restart,
+            sample_rate,
+            self.spec.config.offset_hz,
+            center_freq,
+            &mut out,
+        ) {
+            *error = Some(e);
+        }
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
+    /// Closes DMR decoding and delivers the calls still open.
+    fn finish_dmr(&mut self, center_freq: f64, sink: &mut Sink, error: &mut Option<String>) {
+        let Some(run) = &mut self.dmr else {
+            return;
+        };
+        let mut out = Vec::new();
+        run.finish(center_freq, &mut out);
+        for event in out {
+            sink.emit(event, error);
+        }
+    }
+
     /// Brings ACARS decoding in line with the request and with the VFO channel. ETB
     /// blocks waiting for the continuation, if decoding closes, come out as events.
     fn sync_acars(
@@ -677,6 +729,7 @@ impl Slot {
         self.finish_acars(acars, sink, error);
         self.finish_tetra(center_freq, sink, error);
         self.finish_edacs(center_freq, sink, error);
+        self.finish_dmr(center_freq, sink, error);
     }
 }
 
@@ -1000,6 +1053,7 @@ fn apply_specs(
         slot.sync_ism(sample_rate, false, error);
         slot.sync_tetra(sample_rate, center_freq, false, sink, error);
         slot.sync_edacs(sample_rate, center_freq, false, table, sink, error);
+        slot.sync_dmr(sample_rate, center_freq, false, sink, error);
         match (spec.record, slot.writer.is_some()) {
             (true, false) => match open_writer(spec, center_freq) {
                 Ok((writer, stereo)) => {
@@ -1060,6 +1114,7 @@ fn notice_frame(
         acars: None,
         trunk: None,
         edacs: None,
+        dmr: None,
         info,
         gains_db,
     }
@@ -1345,6 +1400,13 @@ impl Worker {
                                 &mut sink,
                                 &mut recording_error,
                             );
+                            slot.sync_dmr(
+                                fs,
+                                previous_center,
+                                true,
+                                &mut sink,
+                                &mut recording_error,
+                            );
                         }
                     }
                     Command::Gain(gain) => {
@@ -1397,13 +1459,16 @@ impl Worker {
                         priority,
                     } => {
                         let followed = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| {
-                            spec.tetra || spec.edacs
+                            spec.tetra || spec.edacs || spec.dmr
                         });
                         if let Some(slot) = followed.and_then(|index| slots.get_mut(index)) {
                             if let Some(run) = slot.tetra.as_mut() {
                                 run.apply(call, hold, lockout, priority);
                             }
                             if let Some(run) = slot.edacs.as_mut() {
+                                run.apply(call, hold, lockout, priority);
+                            }
+                            if let Some(run) = slot.dmr.as_mut() {
                                 run.apply(call, hold, lockout, priority);
                             }
                         }
@@ -1703,6 +1768,16 @@ impl Worker {
                     run.audio(&mut pcm);
                     tetra_trigger |= run.take_followed();
                 }
+                if let Some(run) = &mut slot.dmr {
+                    let mut events = Vec::new();
+                    run.process(&block, center_freq, &mut events);
+                    for event in events {
+                        sink.emit(event, &mut recording_error);
+                    }
+                    // Decoded voice (when a vocoder is installed) takes the place of the VFO
+                    // audio; with the default signalling-only build this is silence.
+                    run.audio(&mut pcm);
+                }
                 block_audio.get_or_insert(pcm.len());
                 slot.queue_audio(&pcm);
                 slot.closed_blocks =
@@ -1831,6 +1906,8 @@ impl Worker {
                 .and_then(|index| slots[index].tetra.as_ref().map(TetraRun::report));
             let edacs = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| spec.edacs)
                 .and_then(|index| slots[index].edacs.as_ref().map(EdacsRun::report));
+            let dmr = trunk_index(slots.iter().map(|slot| &slot.spec), |spec| spec.dmr)
+                .and_then(|index| slots[index].dmr.as_ref().map(DmrRun::report));
             // A failed audio stream (device unplugged) plays nothing: try to reopen it, at most
             // once every AUDIO_RETRY.
             if audio.as_ref().is_some_and(AudioOut::failed) && Instant::now() >= audio_retry_at {
@@ -1866,6 +1943,7 @@ impl Worker {
                         stereo: slot.vfo.stereo_locked(),
                         tetra: slot.tetra.as_ref().map(TetraRun::status),
                         edacs: slot.edacs.as_ref().map(EdacsRun::status),
+                        dmr: slot.dmr.as_ref().map(DmrRun::status),
                     })
                     .collect(),
                 recording_error: recording_error.clone(),
@@ -1885,6 +1963,7 @@ impl Worker {
                 acars: acars_report,
                 trunk,
                 edacs,
+                dmr,
                 info: info.clone(),
                 gains_db: gains_db.clone(),
             };
@@ -2001,6 +2080,7 @@ mod tests {
             ism: false,
             tetra: false,
             edacs: false,
+            dmr: false,
             selected_call: None,
         }
     }
@@ -2451,6 +2531,7 @@ mod tests {
             ism: false,
             tetra: false,
             edacs: false,
+            dmr: false,
             selected_call: None,
         };
         let mut slot = Slot::new(spec, fs);

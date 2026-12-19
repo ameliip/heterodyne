@@ -9,6 +9,18 @@ pub const MASK_MBC_HEADER: u16 = 0xAAAA;
 pub const MASK_VOICE_LC: u32 = 0x96_9696;
 /// Reed-Solomon (12,9) mask of the LC of a terminator.
 pub const MASK_TERMINATOR_LC: u32 = 0x99_9999;
+/// CRC-CCITT mask of a privacy indicator header.
+pub const MASK_PI_HEADER: u16 = 0x6969;
+/// CRC-CCITT mask of a data header.
+pub const MASK_DATA_HEADER: u16 = 0xCCCC;
+/// CRC-CCITT mask of a unified single block data burst.
+pub const MASK_USBD: u16 = 0x3333;
+/// CRC-9 mask of a rate 1/2 data continuation block.
+pub const MASK_RATE12: u16 = 0x0F0;
+/// CRC-9 mask of a rate 3/4 data continuation block.
+pub const MASK_RATE34: u16 = 0x1FF;
+/// CRC-9 mask of a rate 1 data continuation block.
+pub const MASK_RATE1: u16 = 0x10F;
 
 /// CRC-CCITT (x^16 + x^12 + x^5 + 1, start 0, inverted) of a bit sequence.
 pub fn crc_ccitt(bits: &[u8]) -> u16 {
@@ -42,12 +54,53 @@ pub fn crc8_remainder(bits: &[u8]) -> u8 {
     crc
 }
 
+/// CRC-9 (x^9 + x^6 + x^4 + x^3 + 1, start 0, final XOR 0x1FF) of a bit sequence
+/// (ETSI TS 102 361-1, B.3.10).
+pub fn crc9(bits: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for b in bits {
+        let top = (crc >> 8 & 1) ^ u16::from(*b & 1);
+        crc = (crc << 1) & 0x1FF;
+        if top == 1 {
+            crc ^= 0x059;
+        }
+    }
+    crc ^ 0x1FF
+}
+
+/// CRC-32 (ETSI TS 102 361-1, B.3.9): polynomial 0x04C11DB7, start 0, no final XOR,
+/// over bytes whose adjacent 16-bit words are byte-swapped before division.
+pub fn crc32(bits: &[u8]) -> u32 {
+    let mut bytes = bits_to_bytes(bits);
+    for i in 0..bytes.len() {
+        if i % 2 == 0 && i + 1 < bytes.len() {
+            bytes.swap(i, i + 1);
+        }
+    }
+    let mut crc = 0u32;
+    for b in bytes {
+        let top = ((crc >> 31) & 1) as u8 ^ ((b >> 7) & 1);
+        crc <<= 1;
+        if top == 1 {
+            crc ^= 0x04C1_1DB7;
+        }
+        // Remaining seven bits of the byte.
+        for bit in 1..8 {
+            let top = ((crc >> 31) & 1) as u8 ^ ((b >> (7 - bit)) & 1);
+            crc <<= 1;
+            if top == 1 {
+                crc ^= 0x04C1_1DB7;
+            }
+        }
+    }
+    crc
+}
+
 /// Bit (0 or 1) → number, first bit most significant.
 pub fn bits_to_u64(bits: &[u8]) -> u64 {
     bits.iter().fold(0, |v, b| v << 1 | u64::from(*b & 1))
 }
 
-#[cfg(test)]
 /// Number → `n` bits, most significant first.
 pub fn u64_to_bits(v: u64, n: usize) -> Vec<u8> {
     (0..n)

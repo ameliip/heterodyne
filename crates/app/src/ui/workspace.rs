@@ -22,6 +22,7 @@ use crate::adsb::AdsbReport;
 use crate::aprs::AprsReport;
 use crate::audio::AudioReport;
 use crate::config::{AppConfig, Bookmark, EdacsConfig, RadioConfig, SourceConfig, StationConfig};
+use crate::dmr::DmrReport;
 use crate::edacs::EdacsReport;
 use crate::engine::{Command, Engine, Frame, VfoSpec, VfoStatus, recordings_dir};
 use crate::events::Panel;
@@ -355,6 +356,8 @@ pub(crate) struct VfoState {
     pub(crate) tetra: bool,
     /// EDACS decoding and trunk tracking on this VFO's channel.
     pub(crate) edacs: bool,
+    /// DMR decoding on this VFO's channel.
+    pub(crate) dmr: bool,
     /// Call to listen to among those followed by the trunk tracker; `None` = automatic.
     pub(crate) selected_call: Option<u16>,
     /// Volume of its audio in the mix, from 0 to 1 (before the master volume).
@@ -389,6 +392,7 @@ pub(crate) fn vfo_specs(vfos: &[VfoState], active: usize) -> Vec<VfoSpec> {
             ism: vfo.ism,
             tetra: vfo.tetra,
             edacs: vfo.edacs,
+            dmr: vfo.dmr,
             selected_call: vfo.selected_call,
         })
         .collect()
@@ -408,6 +412,7 @@ pub(crate) fn added_vfo(from: &VfoState, id: u32, offset_hz: f64) -> VfoState {
         ism: false,
         tetra: false,
         edacs: false,
+        dmr: false,
         selected_call: None,
         ..*from
     }
@@ -592,6 +597,8 @@ pub struct Workspace {
     pub(crate) activity_focus: FocusHandle,
     /// Latest EDACS tracker state of the selected VFO (or the first EDACS one).
     pub(crate) edacs_report: Option<EdacsReport>,
+    /// Latest DMR call state of the selected VFO (or the first DMR one).
+    pub(crate) dmr_report: Option<DmrReport>,
     /// Text-editing state of the EDACS LCN table (`1=866.025, 2=866.0375, ...`).
     pub(crate) edacs_table_input: Entity<InputState>,
     /// Current EDACS LCN table text, kept in sync with the input for the settings snapshot.
@@ -716,6 +723,7 @@ impl Workspace {
             ism: false,
             tetra: false,
             edacs: false,
+            dmr: false,
             selected_call: None,
             volume: 1.0,
             muted: false,
@@ -1077,6 +1085,7 @@ impl Workspace {
             activity_selected: None,
             activity_focus,
             edacs_report: None,
+            dmr_report: None,
             edacs_table_input,
             edacs_table_text,
             top_bar_scroll: ScrollHandle::new(),
@@ -1202,6 +1211,8 @@ impl Workspace {
             "TETRA"
         } else if vfo.edacs {
             "EDACS"
+        } else if vfo.dmr {
+            "DMR"
         } else if vfo.pocsag || vfo.aprs || vfo.acars || vfo.flex {
             "Trunking"
         } else {
@@ -1377,6 +1388,7 @@ impl Workspace {
             // (nothing when no VFO decodes TETRA).
             self.trunk_report = frame.trunk;
             self.edacs_report = frame.edacs;
+            self.dmr_report = frame.dmr;
             // A stopped source leaves the engine idle: the error stays on screen until the next
             // frame, which comes from a new or closed source.
             self.source_error = frame.source_error;
@@ -1553,6 +1565,12 @@ impl Workspace {
     /// Turns EDACS on or off on the active VFO.
     pub(crate) fn toggle_edacs(&mut self) {
         self.vfos[self.active].edacs = !self.vfos[self.active].edacs;
+        self.send_vfo();
+    }
+
+    /// Turns DMR on or off on the active VFO.
+    pub(crate) fn toggle_dmr(&mut self) {
+        self.vfos[self.active].dmr = !self.vfos[self.active].dmr;
         self.send_vfo();
     }
 

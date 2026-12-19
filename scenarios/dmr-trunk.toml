@@ -1,0 +1,26 @@
+# DMR trunking control channel: a repeater carrying Tier III voice and data grants on slot 1
+# and idle on slot 2. The grants announce physical channels 1 and 2, which map to traffic
+# frequencies through the DMR channel table.
+name = "dmr-trunk"
+description = "DMR Tier III control channel with voice and data grants"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 0.8
+seed = 47
+noise_dbfs = -50.0
+
+[[signals]]
+label = "dmr-cc"
+offset_hz = -75000.0
+level_dbfs = -35.0
+start_s = 0.1
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1", "csbk=tdg,200,33,2,2"]
+slot2 = ["idle", "idle"]
+short_lc = "sys"
+net = 7
+site = 2

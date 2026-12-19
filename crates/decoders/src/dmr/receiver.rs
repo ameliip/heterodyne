@@ -8,6 +8,7 @@ use heterodyne_dsp::resample::Resampler;
 use super::calls::{CallTracker, Event};
 use super::decoder::{Burst, DmrDecoder, Polarity, Stats};
 use super::link::FRAME_SYMBOLS;
+use super::voice::Vocoder;
 
 /// Symbols per second.
 pub const DMR_BAUD: f64 = 4800.0;
@@ -366,6 +367,15 @@ impl DmrReceiver {
     pub fn inverted(&self) -> Option<bool> {
         self.core.decoder.inverted()
     }
+
+    /// Installs an optional AMBE+2 vocoder; `None` leaves the default signalling-only state.
+    pub fn set_vocoder(&mut self, vocoder: Option<Box<dyn Vocoder>>) {
+        self.core.calls.set_vocoder(vocoder);
+    }
+
+    pub fn has_vocoder(&self) -> bool {
+        self.core.calls.has_vocoder()
+    }
 }
 
 /// DMR from the audio of an FM discriminator (scanner and SDR program recordings), at any
@@ -430,6 +440,15 @@ impl DmrAudioReceiver {
     /// Input audio rate.
     pub fn audio_rate(&self) -> f64 {
         self.in_rate
+    }
+
+    /// Installs an optional AMBE+2 vocoder; `None` leaves the default signalling-only state.
+    pub fn set_vocoder(&mut self, vocoder: Option<Box<dyn Vocoder>>) {
+        self.core.calls.set_vocoder(vocoder);
+    }
+
+    pub fn has_vocoder(&self) -> bool {
+        self.core.calls.has_vocoder()
     }
 }
 

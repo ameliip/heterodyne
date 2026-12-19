@@ -9,15 +9,20 @@
 //! CACH (TACT and Short LC), the content of data bursts (voice header and terminator with
 //! their LC, CSBK) and the B-F voice bursts of a superframe from their EMB, with the
 //! embedded LC. [`CallTracker`] derives the [`Event`]s from them: a call, a CSBK, a Short LC.
+//! The 216 voice bits of the A-F bursts are de-interleaved and decoded (`voice`) into three
+//! AMBE+2 49-bit payloads per burst, with their Golay error count and the encrypted flag from
+//! the EMB; speech synthesis is not part of the decoder yet.
 //!
 //! Not done yet (later stages): the actual data bursts (header, rate 1/2, 3/4,
-//! PI header), voice.
+//! PI header), speech synthesis (trait and optional vocoder).
 
+mod apps;
 mod bptc;
 mod cach;
 mod calls;
 mod crc;
 mod csbk;
+mod data;
 mod decoder;
 mod emb;
 mod fec;
@@ -26,10 +31,26 @@ mod link;
 mod receiver;
 mod slot_type;
 mod sync;
+mod trellis;
+mod voice;
 
+pub use apps::{
+    DataEvent, DataPacket, LocationReport, LocationSource, LrrpReport, PacketKind, SmsMessage,
+    TelemetryReport,
+};
 pub use cach::{Cach, ShortLc, Tact};
-pub use calls::{CALL_TIMEOUT_S, Call, CallEnd, CallTracker, CsbkEvent, Event, LcSource};
+pub use calls::{
+    CALL_TIMEOUT_S, Call, CallEnd, CallTracker, CsbkEvent, Event, LcSource, MbcEvent, VoiceState,
+};
 pub use csbk::Csbk;
+pub use csbk::{
+    AdjacentSite, BsDownAct, CallEndInfo, CapacityPlus, ConnectPlus, CsbkBody, CsbkMessage,
+    CsbkSystem, CsbkTier, Grant, GrantKind, NackRsp, PreCsbk, UuAnswer, UuVoiceRequest,
+};
+pub use data::{
+    ConfirmedBlock, DataBlock, DataFormat, DataHeader, DataRate, MbcContinuation, PiHeader,
+    UdtFormat, Usbd,
+};
 pub use decoder::{Burst, DmrDecoder, Polarity, Stats};
 pub use emb::Emb;
 pub use lc::{Lc, LcKind};
@@ -41,4 +62,9 @@ pub use slot_type::{DataType, MAX_CORRECTED, SlotType, golay_20_8_decode, golay_
 pub use sync::{
     MAX_SYNC_ERRORS, SYNC_SYMBOLS, Station, SyncMatch, dibit_level, find_sync, invert, level_dibit,
     sync_signs,
+};
+pub use voice::{
+    NoVocoder, VOICE_BITS, VOICE_CHANNEL_BITS, VOICE_FRAME_SAMPLES, VOICE_FRAMES, VOICE_INFO_BITS,
+    VOICE_RATE, Vocoder, VoiceFrame, decode_bits, decode_burst, decode_frame, deinterleave,
+    extract_bits,
 };

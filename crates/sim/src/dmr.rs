@@ -3,7 +3,10 @@
 //! (roll-off 0.2) on the frequency, as in real transmitters.
 
 use crate::dmr_codes::{
-    csbk_burst, emb_word, embedded_lc, full_lc_burst, number_to_bits, short_lc_fragments,
+    bytes_to_bits, confirmed_block, crc32_etsi, csbk_burst, data_header_burst, emb_word,
+    embedded_lc, full_lc_burst, mbc_continuation_burst, mbc_header_burst, number_to_bits,
+    pi_header_burst, rate1_burst, rate12_burst, rate34_burst, set_mbc_crc, short_lc_fragments,
+    usbd_burst, voice_payload,
 };
 use crate::rng::Rng;
 
@@ -58,6 +61,8 @@ pub struct DmrBurstTruth {
     pub content: Option<Vec<u8>>,
     /// LC carried by the E burst (voice burst 4).
     pub embedded_lc: Option<[u8; 9]>,
+    /// Voice bursts only: the three AMBE+2 49-bit payloads carried by the burst.
+    pub voice_payload: Option<[[u8; 49]; 3]>,
 }
 
 impl DmrBurstTruth {
@@ -206,6 +211,10 @@ struct Item {
     encrypted: bool,
     /// CSBK bytes, for `csbk`.
     csbk: Option<[u8; 10]>,
+    /// Pre-encoded information bits for data bursts.
+    data_bits: Option<[u8; 196]>,
+    /// Content bytes of a data burst, as the decoder should report them.
+    content: Option<Vec<u8>>,
 }
 
 impl Item {
@@ -234,6 +243,306 @@ fn parse_number(text: &str, what: &str) -> Result<u32, String> {
         .ok()
         .filter(|v| *v < 1 << 24)
         .ok_or_else(|| format!("{what} is invalid: {text} (from 0 to 16777215)"))
+}
+
+fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let t = text.trim().strip_prefix("hex:").unwrap_or(text.trim());
+    if !t.len().is_multiple_of(2) {
+        return Err(format!("hex payload has an odd number of digits: {t}"));
+    }
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).map_err(|_| format!("invalid hex: {t}")))
+        .collect()
+}
+
+fn bits_to_bytes_sim(bits: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, b) in bits.iter().enumerate() {
+        if *b & 1 == 1 {
+            out[i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    out
+}
+
+fn payload_token(token: &str) -> Result<Vec<u8>, String> {
+    match token.strip_prefix("hex:") {
+        Some(hex) => hex_bytes(hex),
+        None => Ok(token.as_bytes().to_vec()),
+    }
+}
+
+fn pack_iso7(text: &str) -> Vec<u8> {
+    let mut bits = Vec::new();
+    for ch in text.chars() {
+        bits.extend(number_to_bits(u64::from(ch as u32 & 0x7F), 7));
+    }
+    while bits.len() % 8 != 0 {
+        bits.push(0);
+    }
+    bits_to_bytes_sim(&bits)
+}
+
+fn default_lrrp() -> Vec<u8> {
+    let mut v = b"LRRP".to_vec();
+    v.extend(450_000_000i32.to_le_bytes());
+    v.extend(90_000_000i32.to_le_bytes());
+    v.extend(500i16.to_le_bytes());
+    v.extend(1800i16.to_le_bytes());
+    v.extend(120i16.to_le_bytes());
+    v
+}
+
+fn default_nmea() -> Vec<u8> {
+    let head = "GPRMC,123519,A,4807.038,N,01131.000,E";
+    let checksum = head.bytes().fold(0u8, |a, b| a ^ b);
+    format!("${head}*{checksum:02X}").into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_bytes(
+    format: u8,
+    group: bool,
+    a: bool,
+    sap: u8,
+    poc: u8,
+    dst: u32,
+    src: u32,
+    fmf: bool,
+    blocks: u8,
+    byte9: u8,
+) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0] = u8::from(group) << 7 | u8::from(a) << 6 | ((poc >> 4) & 1) << 4 | format & 0x0F;
+    b[1] = (sap & 0x0F) << 4 | poc & 0x0F;
+    b[2..5].copy_from_slice(&dst.to_be_bytes()[1..]);
+    b[5..8].copy_from_slice(&src.to_be_bytes()[1..]);
+    b[8] = u8::from(fmf) << 7 | blocks & 0x7F;
+    b[9] = byte9;
+    b
+}
+
+fn data_item(kind: u8, dst: u32, src: u32, bits: [u8; 196], content: Vec<u8>) -> Item {
+    Item {
+        kind: Kind::Data(kind),
+        dst,
+        src,
+        private: false,
+        emergency: false,
+        encrypted: false,
+        csbk: None,
+        data_bits: Some(bits),
+        content: Some(content),
+    }
+}
+
+/// Encodes a UDT header plus its Rate 1/2 blocks (`data=udt,<format>,<payload>[,...]`).
+fn udt_items(params: &str, options: &DmrOptions) -> Result<Vec<Item>, String> {
+    let parts: Vec<&str> = params.split(',').collect();
+    let fmt_name = parts
+        .get(1)
+        .copied()
+        .unwrap_or("iso8")
+        .trim()
+        .to_ascii_lowercase();
+    let payload_arg = parts.get(2).copied().unwrap_or("");
+    let (udt_format, payload) = match fmt_name.as_str() {
+        "iso8" => (4u8, payload_token(payload_arg)?),
+        "iso7" => (3u8, pack_iso7(payload_arg)),
+        "utf16be" => (
+            7u8,
+            payload_arg
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect(),
+        ),
+        "nmea" => (
+            5u8,
+            if payload_arg.is_empty() {
+                default_nmea()
+            } else {
+                payload_token(payload_arg)?
+            },
+        ),
+        "lrrp" => (
+            0u8,
+            if payload_arg.is_empty() {
+                default_lrrp()
+            } else {
+                payload_token(payload_arg)?
+            },
+        ),
+        "binary" => (0u8, payload_token(payload_arg)?),
+        other => return Err(format!("unknown UDT format: {other}")),
+    };
+    let mut dst = options.dst;
+    let mut src = options.src;
+    let mut protect = false;
+    let mut numeric = 0;
+    for part in parts.iter().skip(3) {
+        let p = part.trim();
+        match p.to_ascii_lowercase().as_str() {
+            "x" => protect = true,
+            "p" => {}
+            _ if !p.is_empty() => {
+                let v = parse_number(p, "destination")?;
+                if numeric == 0 {
+                    dst = v;
+                } else {
+                    src = v;
+                }
+                numeric += 1;
+            }
+            _ => {}
+        }
+    }
+    if payload.len() + 2 > 4 * 12 {
+        return Err("UDT payload is longer than 46 octets".into());
+    }
+    let nblocks = ((payload.len() + 2).div_ceil(12)).max(1);
+    let mut blocks = vec![vec![0xFFu8; 12]; nblocks];
+    for (i, &b) in payload.iter().enumerate() {
+        blocks[i / 12][i % 12] = b;
+    }
+    set_mbc_crc(&mut blocks);
+    let channel_data = nblocks * 12 - 2;
+    if payload.len() > channel_data {
+        return Err("UDT payload does not fit the blocks".into());
+    }
+    let pad_nibbles = (2 * (channel_data - payload.len())) as u8;
+    let mut header = header_bytes(0, true, false, 0, 0, dst, src, false, 0, 0);
+    header[0] = 0x80; // group, no response, no emergency/option, format UDT
+    header[1] = udt_format & 0x0F;
+    header[8] = pad_nibbles << 3 | ((nblocks - 1) as u8 & 3);
+    header[9] = u8::from(protect) << 6 | 0x1A;
+    let mut out = vec![data_item(
+        6,
+        dst,
+        src,
+        data_header_burst(&header),
+        header.to_vec(),
+    )];
+    for block in blocks {
+        let mut raw = [0u8; 12];
+        raw.copy_from_slice(&block);
+        out.push(data_item(7, dst, src, rate12_burst(&raw), raw.to_vec()));
+    }
+    Ok(out)
+}
+
+fn data_rate(name: &str) -> Result<(u8, usize, usize, u16), String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "r12" | "rate12" => Ok((7, 12, 10, 0x0F0)),
+        "r34" | "rate34" => Ok((8, 18, 16, 0x1FF)),
+        "r1" | "rate1" => Ok((10, 24, 22, 0x10F)),
+        other => Err(format!("unknown data rate: {other} (r12, r34, r1)")),
+    }
+}
+
+fn coded_items(params: &str, options: &DmrOptions) -> Result<Vec<Item>, String> {
+    let parts: Vec<&str> = params.split(',').collect();
+    let mode = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+    let rate_name = parts.get(1).copied().unwrap_or("");
+    let payload_arg = parts.get(2).copied().unwrap_or("");
+    let (kind, block_octets, confirmed_octets, mask) = data_rate(rate_name)?;
+    let payload = if payload_arg.is_empty() {
+        Vec::new()
+    } else {
+        payload_token(payload_arg)?
+    };
+    let mut dst = options.dst;
+    let mut src = options.src;
+    let mut numeric = 0;
+    for part in parts.iter().skip(3) {
+        let p = part.trim();
+        let lower = p.to_ascii_lowercase();
+        if p.is_empty() || lower == "x" || lower == "p" {
+            continue;
+        }
+        let v = parse_number(p, "destination")?;
+        if numeric == 0 {
+            dst = v;
+        } else {
+            src = v;
+        }
+        numeric += 1;
+    }
+    let confirmed = mode.eq_ignore_ascii_case("confirmed");
+    let cap = if confirmed {
+        confirmed_octets
+    } else {
+        block_octets
+    };
+    let nblocks = ((payload.len() + 4).div_ceil(cap)).max(1);
+    let pad = nblocks * cap - 4 - payload.len();
+    if pad > 31 {
+        return Err("too many pad octets for the header".into());
+    }
+    let mut stream = payload.clone();
+    stream.resize(stream.len() + pad, 0);
+    let crc = crc32_etsi(&stream);
+    stream.extend(crc.to_le_bytes());
+    let header = if confirmed {
+        header_bytes(
+            3,
+            true,
+            false,
+            0,
+            pad as u8,
+            dst,
+            src,
+            true,
+            nblocks as u8,
+            0,
+        )
+    } else {
+        header_bytes(
+            2,
+            true,
+            false,
+            0,
+            pad as u8,
+            dst,
+            src,
+            true,
+            nblocks as u8,
+            0,
+        )
+    };
+    let mut out = vec![data_item(
+        6,
+        dst,
+        src,
+        data_header_burst(&header),
+        header.to_vec(),
+    )];
+    for (i, chunk) in stream.chunks(cap).enumerate() {
+        let mut raw_vec = if confirmed {
+            confirmed_block(i as u8, chunk, mask)
+        } else {
+            chunk.to_vec()
+        };
+        raw_vec.resize(block_octets, 0);
+        let raw: [u8; 24] = {
+            let mut a = [0u8; 24];
+            a[..block_octets].copy_from_slice(&raw_vec);
+            a
+        };
+        let bits = match kind {
+            7 => rate12_burst(raw[..12].try_into().expect("12")),
+            8 => rate34_burst(raw[..18].try_into().expect("18")),
+            _ => rate1_burst(&raw),
+        };
+        out.push(data_item(
+            kind,
+            dst,
+            src,
+            bits,
+            raw_vec[..block_octets].to_vec(),
+        ));
+    }
+    Ok(out)
 }
 
 /// CSBK bytes from `type[,parameters...]`.
@@ -280,9 +589,31 @@ fn csbk_bytes(spec: &str, options: &DmrOptions) -> Result<[u8; 10], String> {
             data[..5].copy_from_slice(&[1, 2, 3, 0, 0]);
             (0x01, 0x06)
         }
+        // Tier III: group voice grant (dst, src, channel, timeslot).
+        "tvg" => {
+            let channel = parts.get(3).map_or(Ok(1), |t| parse_number(t, "channel"))?;
+            let ts = parts
+                .get(4)
+                .map_or(Ok(1), |t| parse_number(t, "timeslot"))?;
+            data[0] = (channel >> 4) as u8;
+            data[1] = ((channel & 0xF) as u8) << 4 | if ts == 2 { 0x08 } else { 0 };
+            ids(&mut data, 2);
+            (0x31, 0)
+        }
+        // Tier III: group data grant.
+        "tdg" => {
+            let channel = parts.get(3).map_or(Ok(1), |t| parse_number(t, "channel"))?;
+            let ts = parts
+                .get(4)
+                .map_or(Ok(1), |t| parse_number(t, "timeslot"))?;
+            data[0] = (channel >> 4) as u8;
+            data[1] = ((channel & 0xF) as u8) << 4 | if ts == 2 { 0x08 } else { 0 };
+            ids(&mut data, 2);
+            (0x34, 0)
+        }
         other => {
             return Err(format!(
-                "unknown CSBK: {other} (pre, uuv, ans, con01, con03)"
+                "unknown CSBK: {other} (pre, uuv, ans, con01, con03, tvg, tdg)"
             ));
         }
     };
@@ -296,8 +627,8 @@ fn csbk_bytes(spec: &str, options: &DmrOptions) -> Result<[u8; 10], String> {
 fn expand(tokens: &[String], options: &DmrOptions) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     for t in tokens {
-        let t = t.to_ascii_lowercase();
-        let (name, params) = t.split_once('=').map_or((t.as_str(), ""), |(n, p)| (n, p));
+        let (raw_name, params) = t.split_once('=').map_or((t.as_str(), ""), |(n, p)| (n, p));
+        let name = raw_name.to_ascii_lowercase();
         let mut item = Item {
             kind: Kind::Data(0),
             dst: options.dst,
@@ -306,12 +637,153 @@ fn expand(tokens: &[String], options: &DmrOptions) -> Result<Vec<Item>, String> 
             emergency: false,
             encrypted: false,
             csbk: None,
+            data_bits: None,
+            content: None,
         };
         if name == "csbk" {
             item.kind = Kind::Data(3);
             let spec = if params.is_empty() { "pre" } else { params };
             item.csbk = Some(csbk_bytes(spec, options)?);
             out.push(item);
+            continue;
+        }
+        if name == "data" {
+            let first = params.split(',').next().unwrap_or("");
+            let items = match first {
+                "udt" => udt_items(params, options)?,
+                "confirmed" | "unconfirmed" => coded_items(params, options)?,
+                _ => Vec::new(),
+            };
+            if !items.is_empty() {
+                out.extend(items);
+                continue;
+            }
+        }
+        if name == "pi" {
+            let mut data = [0u8; 10];
+            data[0] = 1;
+            data[2] = 2;
+            data[3..7].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+            data[7..10].copy_from_slice(&item.dst.to_be_bytes()[1..]);
+            let bits = pi_header_burst(&data);
+            out.push(data_item(0, item.dst, item.src, bits, data.to_vec()));
+            continue;
+        }
+        if name == "usbd" {
+            let (service, payload) = if params.is_empty() || params == "loc" {
+                let mut payload = [0u8; 10];
+                payload[0..4].copy_from_slice(&450_000_000i32.to_le_bytes());
+                payload[4..8].copy_from_slice(&90_000_000i32.to_le_bytes());
+                (0u8, payload)
+            } else {
+                let p: Vec<&str> = params.split(',').collect();
+                let service = parse_number(p.first().copied().unwrap_or("0"), "service")? as u8;
+                let bytes = hex_bytes(p.get(1).copied().unwrap_or(""))?;
+                let mut payload = [0u8; 10];
+                let n = bytes.len().min(10);
+                payload[..n].copy_from_slice(&bytes[..n]);
+                if p.len() > 2 {
+                    // Optional dst for the LIP service.
+                    let d = parse_number(p[2], "destination")?;
+                    item.dst = d;
+                }
+                (service, payload)
+            };
+            let mut bits = number_to_bits(u64::from(service & 0x0F), 4);
+            bits.extend(bytes_to_bits(&payload).into_iter().take(76));
+            let raw = bits_to_bytes_sim(&bits);
+            let mut data = [0u8; 10];
+            data.copy_from_slice(&raw[..10]);
+            let burst = usbd_burst(&data);
+            out.push(data_item(11, item.dst, item.src, burst, data.to_vec()));
+            continue;
+        }
+        if name == "mbch" {
+            let mut bytes = csbk_bytes(if params.is_empty() { "pre" } else { params }, options)?;
+            bytes[0] &= 0x3F; // not the last block: a continuation follows
+            let bits = mbc_header_burst(&bytes);
+            out.push(data_item(4, item.dst, item.src, bits, bytes.to_vec()));
+            continue;
+        }
+        if name == "mbcc" {
+            let mut data = [0u8; 12];
+            data[0] = (1 << 7) | 0x40; // last block, deterministic payload bit
+            data[1..10].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            data[10..12].copy_from_slice(&[0, 0]);
+            // The last-block flag is not part of the CRC input.
+            let mut crc_in = data;
+            crc_in[0] &= 0x7F;
+            let crc = crate::dmr_codes::crc_ccitt(&bytes_to_bits(&crc_in[..10]));
+            data[10] = (crc >> 8) as u8;
+            data[11] = crc as u8;
+            let bits = mbc_continuation_burst(&data);
+            out.push(data_item(5, item.dst, item.src, bits, data.to_vec()));
+            continue;
+        }
+        if name == "r12" || name == "r34" || name == "r1" {
+            let block_octets = match name.as_str() {
+                "r12" => 12,
+                "r34" => 18,
+                _ => 24,
+            };
+            let (kind, mask) = match name.as_str() {
+                "r12" => (7u8, 0x0F0u16),
+                "r34" => (8, 0x1FF),
+                _ => (10, 0x10F),
+            };
+            let mut raw = vec![0u8; block_octets];
+            if params.is_empty() {
+                for (i, b) in raw.iter_mut().enumerate() {
+                    *b = i as u8 + 1;
+                }
+            } else if let Some(rest) = params.strip_prefix("c,") {
+                let mut it = rest.splitn(2, ',');
+                let dbsn = it
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .ok_or_else(|| "confirmed block needs a DBSN".to_string())?;
+                let user = payload_token(it.next().unwrap_or(""))?;
+                let mut v = confirmed_block(dbsn, &user, mask);
+                if v.len() > block_octets {
+                    return Err("confirmed block user data is too long".into());
+                }
+                v.resize(block_octets, 0);
+                raw = v;
+            } else if let Some(hex) = params.strip_prefix("hex:") {
+                let mut v = hex_bytes(hex)?;
+                if v.len() > block_octets {
+                    return Err("block payload is too long".into());
+                }
+                v.resize(block_octets, 0);
+                raw = v;
+            } else if let Some(rest) = params.strip_prefix("c") {
+                // `r12=c<dbsn>,<hex>` shorthand.
+                let mut it = rest.splitn(2, ',');
+                let dbsn = it
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .ok_or_else(|| "confirmed block needs a DBSN".to_string())?;
+                let user = payload_token(it.next().unwrap_or(""))?;
+                let mut v = confirmed_block(dbsn, &user, mask);
+                if v.len() > block_octets {
+                    return Err("confirmed block user data is too long".into());
+                }
+                v.resize(block_octets, 0);
+                raw = v;
+            } else {
+                let mut v = hex_bytes(params)?;
+                if v.len() > block_octets {
+                    return Err("block payload is too long".into());
+                }
+                v.resize(block_octets, 0);
+                raw = v;
+            }
+            let bits = match name.as_str() {
+                "r12" => rate12_burst(raw[..12].try_into().expect("12")),
+                "r34" => rate34_burst(raw[..18].try_into().expect("18")),
+                _ => rate1_burst(&raw[..24].try_into().expect("24")),
+            };
+            out.push(data_item(kind, item.dst, item.src, bits, raw));
             continue;
         }
         // `=destination,source[,p][,e][,x]`: private, emergency, encrypted.
@@ -377,9 +849,28 @@ pub fn dmr_validate(
     Ok(())
 }
 
+/// Deterministic synthetic AMBE+2 payloads for a voice burst (`seq` is a per-transmission
+/// counter incremented on every voice burst), so tests know the expected 49 bits of each frame.
+fn synthetic_voice_frames(seq: u64) -> [[u8; 49]; 3] {
+    let mut rng = Rng::new(0x12345679 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut frames = [[0u8; 49]; 3];
+    for frame in &mut frames {
+        for bit in frame {
+            *bit = ((rng.next_u64() >> 63) & 1) as u8;
+        }
+    }
+    frames
+}
+
 /// Symbols of a burst: information (real data where present, the rest random), slot type or
 /// voice, sync or EMB with the embedded LC fragment, and so on.
-fn burst_levels(station: &str, color_code: u8, item: &Item, rng: &mut Rng) -> Vec<i8> {
+fn burst_levels(
+    station: &str,
+    color_code: u8,
+    item: &Item,
+    voice_seq: u64,
+    rng: &mut Rng,
+) -> Vec<i8> {
     let mut dibits: Vec<u64> = Vec::with_capacity(BURST_SYMBOLS);
     let random = |n: usize, dibits: &mut Vec<u64>, rng: &mut Rng| {
         for _ in 0..n {
@@ -393,7 +884,7 @@ fn burst_levels(station: &str, color_code: u8, item: &Item, rng: &mut Rng) -> Ve
                 1 => Some(full_lc_burst(&item.lc(), [0x96, 0x96, 0x96])),
                 2 => Some(full_lc_burst(&item.lc(), [0x99, 0x99, 0x99])),
                 3 => item.csbk.as_ref().map(csbk_burst),
-                _ => None,
+                _ => item.data_bits,
             };
             let info_dibits = |range: std::ops::Range<usize>, dibits: &mut Vec<u64>| {
                 for i in range {
@@ -417,7 +908,8 @@ fn burst_levels(station: &str, color_code: u8, item: &Item, rng: &mut Rng) -> Ve
             }
         }
         Kind::Voice(n) => {
-            random(54, &mut dibits, rng);
+            let payload = voice_payload(&synthetic_voice_frames(voice_seq));
+            dibits.extend(payload[..54].iter().map(|&d| u64::from(d)));
             if n == 0 {
                 // The voice sync is the data one with the symbols inverted.
                 let voice = sync ^ 0xAAAA_AAAA_AAAA;
@@ -439,13 +931,20 @@ fn burst_levels(station: &str, color_code: u8, item: &Item, rng: &mut Rng) -> Ve
                         .map(|c| u64::from(c[0]) << 1 | u64::from(c[1])),
                 );
             }
-            random(54, &mut dibits, rng);
+            dibits.extend(payload[54..].iter().map(|&d| u64::from(d)));
         }
     }
     dibits.into_iter().map(level).collect()
 }
 
-fn truth(station: &str, slot: u8, color_code: u8, item: &Item, end: usize) -> DmrBurstTruth {
+fn truth(
+    station: &str,
+    slot: u8,
+    color_code: u8,
+    item: &Item,
+    voice_seq: u64,
+    end: usize,
+) -> DmrBurstTruth {
     let (voice, data_type, voice_index) = match item.kind {
         Kind::Data(dt) => (false, dt, 0),
         Kind::Voice(n) => (true, 0, n),
@@ -453,7 +952,8 @@ fn truth(station: &str, slot: u8, color_code: u8, item: &Item, end: usize) -> Dm
     let content = match item.kind {
         Kind::Data(1 | 2) => Some(item.lc().to_vec()),
         Kind::Data(3) => item.csbk.map(|c| c.to_vec()),
-        _ => None,
+        Kind::Data(_) => item.content.clone(),
+        Kind::Voice(_) => None,
     };
     DmrBurstTruth {
         sync_end_s: end as f64,
@@ -465,6 +965,8 @@ fn truth(station: &str, slot: u8, color_code: u8, item: &Item, end: usize) -> Dm
         data_type,
         content,
         embedded_lc: (item.kind == Kind::Voice(4)).then(|| item.lc()),
+        voice_payload: matches!(item.kind, Kind::Voice(_))
+            .then(|| synthetic_voice_frames(voice_seq)),
     }
 }
 
@@ -545,6 +1047,16 @@ pub fn dmr_transmission(
     let mut levels: Vec<Option<i8>> = Vec::new();
     let mut bursts = Vec::new();
     let mut builders = [CallBuilder::default(), CallBuilder::default()];
+    let mut voice_seq = 0u64;
+    let next_voice_seq = |voice_seq: &mut u64, item: &Item| -> u64 {
+        if matches!(item.kind, Kind::Voice(_)) {
+            let seq = *voice_seq;
+            *voice_seq += 1;
+            seq
+        } else {
+            0
+        }
+    };
     // Symbols from the start of the slot to the end of the sync.
     let to_sync_end = |slot_start: usize, lead: usize| slot_start + lead + 54 + 24;
     if station == "bs" {
@@ -558,6 +1070,8 @@ pub fn dmr_transmission(
             emergency: false,
             encrypted: false,
             csbk: None,
+            data_bits: None,
+            content: None,
         };
         a.resize(n, idle.clone());
         b.resize(n, idle);
@@ -586,13 +1100,14 @@ pub fn dmr_transmission(
                     .into_iter()
                     .map(|d| Some(level(d))),
             );
+            let seq = next_voice_seq(&mut voice_seq, item);
             levels.extend(
-                burst_levels(station, color_code, item, &mut rng)
+                burst_levels(station, color_code, item, seq, &mut rng)
                     .into_iter()
                     .map(Some),
             );
             let end = to_sync_end(start, CACH_SYMBOLS);
-            bursts.push(truth(station, slot, color_code, item, end));
+            bursts.push(truth(station, slot, color_code, item, seq, end));
             builders[usize::from(slot - 1)].burst(slot, color_code, item, end);
         }
     } else {
@@ -603,14 +1118,15 @@ pub fn dmr_transmission(
             }
             let start = levels.len();
             levels.extend(std::iter::repeat_n(Some(0), GUARD_SYMBOLS));
+            let seq = next_voice_seq(&mut voice_seq, &item);
             levels.extend(
-                burst_levels(station, color_code, &item, &mut rng)
+                burst_levels(station, color_code, &item, seq, &mut rng)
                     .into_iter()
                     .map(Some),
             );
             levels.extend(std::iter::repeat_n(Some(0), GUARD_SYMBOLS));
             let end = to_sync_end(start, GUARD_SYMBOLS);
-            bursts.push(truth(station, slot, color_code, &item, end));
+            bursts.push(truth(station, slot, color_code, &item, seq, end));
             builders[0].burst(slot, color_code, &item, end);
             if slot == 1 {
                 levels.extend(std::iter::repeat_n(None, DMR_SLOT_SYMBOLS));
@@ -811,6 +1327,30 @@ mod tests {
             .is_err()
         );
         assert!(dmr_transmission("bs", 1, &tokens(&["boh"]), &[], &DmrOptions::default()).is_err());
+    }
+
+    #[test]
+    fn voice_payloads_are_deterministic() {
+        let tx1 =
+            dmr_transmission("ms", 2, &tokens(&["voice"]), &[], &DmrOptions::default()).unwrap();
+        let tx2 =
+            dmr_transmission("ms", 2, &tokens(&["voice"]), &[], &DmrOptions::default()).unwrap();
+        let p1: Vec<_> = tx1
+            .bursts
+            .iter()
+            .filter(|b| b.voice)
+            .map(|b| b.voice_payload)
+            .collect();
+        let p2: Vec<_> = tx2
+            .bursts
+            .iter()
+            .filter(|b| b.voice)
+            .map(|b| b.voice_payload)
+            .collect();
+        assert_eq!(p1, p2);
+        assert_eq!(p1.len(), 6);
+        assert!(p1.iter().all(Option::is_some));
+        assert_ne!(p1[0], p1[1]);
     }
 
     #[test]

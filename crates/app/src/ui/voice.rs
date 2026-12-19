@@ -134,44 +134,72 @@ fn last_tetra_event(ws: &Workspace) -> Option<&Event> {
 /// Current call · Caller ID: the call the trunk tracker is routing (channel info), the live
 /// caller identity decoded from the control carrier, and the last TETRA event as a fallback.
 fn caller_panel(ws: &Workspace) -> Div {
-    let selected_line = ws.trunk_report.as_ref().and_then(|report| {
-        report.selected.and_then(|id| {
-            report
-                .calls
-                .iter()
-                .find(|call| call.call == id)
-                .map(|call| call.line())
+    let vfo = &ws.vfos[ws.active];
+    let dmr = vfo.dmr;
+    let selected_line = if dmr {
+        ws.dmr_report
+            .as_ref()
+            .and_then(|report| report.current.as_ref())
+            .map(|call| call.line())
+    } else {
+        ws.trunk_report.as_ref().and_then(|report| {
+            report.selected.and_then(|id| {
+                report
+                    .calls
+                    .iter()
+                    .find(|call| call.call == id)
+                    .map(|call| call.line())
+            })
         })
-    });
+    };
 
     let mut body = div().flex_col().flex_1().pt_1();
     match selected_line {
         Some(line) => body = body.child(kv("Selected call", line, TRACE)),
         None => body = body.child(hint("no call selected")),
     }
-    let live = ws
-        .trunk_report
-        .as_ref()
-        .and_then(|report| report.current)
-        .map(|current| {
-            let mut line = current.identity();
-            if let Some(priority) = current.priority {
-                line.push_str(&format!("  priority {priority}"));
-            }
-            if current.encrypted == Some(true) {
-                line.push_str("  encrypted");
-            }
-            line
-        });
+    let live = if dmr {
+        None
+    } else {
+        ws.trunk_report
+            .as_ref()
+            .and_then(|report| report.current)
+            .map(|current| {
+                let mut line = current.identity();
+                if let Some(priority) = current.priority {
+                    line.push_str(&format!("  priority {priority}"));
+                }
+                if current.encrypted == Some(true) {
+                    line.push_str("  encrypted");
+                }
+                line
+            })
+    };
     match live {
         Some(identity) => body = body.child(kv("Caller ID", identity, TEXT)),
-        None => match last_tetra_event(ws) {
-            Some(event) => {
-                body = body.child(kv("Caller ID", event.detail.clone(), TEXT));
-                body = body.child(div().px_3().pt_1().text_xs().child(event.text.clone()));
+        None => {
+            let last = if dmr {
+                ws.events
+                    .latest(PANEL_CAPACITY)
+                    .find(|event| event.protocol.starts_with("DMR"))
+            } else {
+                last_tetra_event(ws)
+            };
+            match last {
+                Some(event) => {
+                    body = body.child(kv("Caller ID", event.detail.clone(), TEXT));
+                    body = body.child(div().px_3().pt_1().text_xs().child(event.text.clone()));
+                }
+                None => {
+                    let waiting = if dmr {
+                        "waiting for DMR calls"
+                    } else {
+                        "waiting for TETRA calls"
+                    };
+                    body = body.child(hint(waiting));
+                }
             }
-            None => body = body.child(hint("waiting for TETRA calls")),
-        },
+        }
     }
     panel(title("Current call · Caller ID"), body.overflow_hidden())
 }
@@ -180,6 +208,33 @@ fn caller_panel(ws: &Workspace) -> Div {
 /// state.
 fn link_quality_panel(ws: &Workspace) -> Div {
     let vfo = &ws.vfos[ws.active];
+    if vfo.dmr {
+        let dmr = ws.status.get(&vfo.id).and_then(|s| s.dmr.as_ref());
+        let (sync, sync_color) = match dmr {
+            Some(status) if status.bursts > 0 => (status.sync_label().to_string(), GREEN),
+            _ => ("waiting".to_string(), TEXT_DIM),
+        };
+        let cc = dmr
+            .and_then(|d| d.last_color_code)
+            .map_or_else(|| "-".to_string(), |cc| cc.to_string());
+        let frames = dmr.map_or_else(|| "-".to_string(), |d| d.voice_frames.to_string());
+        let corrected = dmr.map_or_else(|| "-".to_string(), |d| d.voice_corrected.to_string());
+        let encrypted = dmr.map_or_else(|| "-".to_string(), |d| d.voice_encrypted.to_string());
+        let load = dmr.map_or_else(|| "-".to_string(), |d| format!("{:.1}%", d.load * 100.0));
+        return panel(
+            title("Link quality"),
+            div()
+                .flex_col()
+                .flex_1()
+                .pt_1()
+                .child(kv("Color code", cc, TEXT))
+                .child(kv("Voice frames", frames, TEXT))
+                .child(kv("Bits corrected", corrected, TEXT))
+                .child(kv("Encrypted frames", encrypted, TEXT))
+                .child(kv("Decoder load", load, TEXT))
+                .child(kv("Sync state", sync, sync_color)),
+        );
+    }
     let tetra = ws.status.get(&vfo.id).and_then(|s| s.tetra.as_ref());
 
     let (quality, offset, ber) = match tetra {
@@ -215,10 +270,20 @@ fn link_quality_panel(ws: &Workspace) -> Div {
 fn codec_panel(ws: &Workspace) -> Div {
     let vfo = &ws.vfos[ws.active];
     let tetra = ws.status.get(&vfo.id).and_then(|s| s.tetra.as_ref());
+    let dmr = ws.status.get(&vfo.id).and_then(|s| s.dmr.as_ref());
     let level = ws.status.get(&vfo.id).map_or(MIN_DB, |s| s.level_dbfs);
-    let codec = if vfo.tetra { "ACELP active" } else { "off" };
-    let codec_color = if vfo.tetra { GREEN } else { TEXT_DIM };
-    let load = tetra.map_or("-".to_string(), |t| format!("{:.1}%", t.cpu_load * 100.0));
+    let (codec, codec_color, load) = if vfo.dmr {
+        let enabled = dmr.is_some_and(|d| d.codec_enabled);
+        let label = dmr.map_or("AMBE+2 not enabled (signalling only)", |d| d.codec_label());
+        let color = if enabled { GREEN } else { AMBER };
+        let load = dmr.map_or_else(|| "-".to_string(), |d| format!("{:.1}%", d.load * 100.0));
+        (label.to_string(), color, load)
+    } else {
+        let codec = if vfo.tetra { "ACELP active" } else { "off" };
+        let codec_color = if vfo.tetra { GREEN } else { TEXT_DIM };
+        let load = tetra.map_or("-".to_string(), |t| format!("{:.1}%", t.cpu_load * 100.0));
+        (codec.to_string(), codec_color, load)
+    };
     let audio = ws.audio.map_or("starting".to_string(), |a| {
         if a.failed {
             return "device lost, reopening".to_string();
@@ -268,7 +333,9 @@ fn recording_panel(ws: &Workspace) -> Div {
     };
     let skip = if vfo.skip_silence { "on" } else { "off" };
     let skip_color = if vfo.skip_silence { GREEN } else { TEXT_DIM };
-    let mode = if vfo.tetra {
+    let mode = if vfo.dmr {
+        "dmr"
+    } else if vfo.tetra {
         "tetra"
     } else {
         vfo.config().mode.name()
@@ -292,22 +359,31 @@ fn recording_panel(ws: &Workspace) -> Div {
     panel(title("Recording"), body)
 }
 
-/// Call log: TETRA events from the shared panel, newest first.
+/// Call log: TETRA or DMR events from the shared panel, newest first.
 fn call_log_panel(ws: &Workspace) -> Div {
+    let dmr = ws.vfos[ws.active].dmr;
+    let protocol = if dmr { "DMR" } else { "TETRA" };
     let rows: Vec<Div> = ws
         .events
         .latest(PANEL_CAPACITY)
-        .filter(|event| event.protocol.starts_with("TETRA"))
+        .filter(|event| event.protocol.starts_with(protocol))
         .take(LOG_ROWS)
         .map(|event| row(event.line()))
         .collect();
     let body = if rows.is_empty() {
-        div()
-            .flex_col()
-            .flex_1()
-            .children(vec![hint("waiting for TETRA calls")])
+        let waiting = if dmr {
+            "waiting for DMR calls"
+        } else {
+            "waiting for TETRA calls"
+        };
+        div().flex_col().flex_1().children(vec![hint(waiting)])
     } else {
         div().flex_col().flex_1().overflow_hidden().children(rows)
     };
-    panel(title("Call log · TETRA"), body)
+    let title_text = if dmr {
+        "Call log · DMR"
+    } else {
+        "Call log · TETRA"
+    };
+    panel(title(title_text), body)
 }

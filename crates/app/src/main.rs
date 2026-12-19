@@ -18,6 +18,8 @@ mod aprs_run;
 mod audio;
 mod audio_queue;
 mod config;
+mod dmr;
+mod dmr_run;
 mod edacs;
 mod edacs_run;
 mod engine;

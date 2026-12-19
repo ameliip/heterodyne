@@ -2,14 +2,15 @@
 //! and verification of the simulated DMR signals against the ground truth.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use heterodyne_core::Cf32;
 use heterodyne_core::sigmf::Reader;
-use heterodyne_core::wav::read_wav;
+use heterodyne_core::wav::{WavWriter, read_wav};
 use heterodyne_decoders::dmr::{
-    Call, Content, DmrAudioReceiver, DmrReceiver, Event, Lc, Polarity, Received, Station, Stats,
+    Call, Content, DataEvent, DmrAudioReceiver, DmrReceiver, Event, Lc, Polarity, Received,
+    Station, Stats, VOICE_RATE, VoiceState,
 };
 use heterodyne_sim::{
     DmrBurstTruth, DmrCallTruth, Modulation, Truth, dmr_signal_bursts, dmr_signal_calls,
@@ -27,6 +28,95 @@ pub struct Options {
     pub polarity: Polarity,
     /// Print every burst, even the voice ones without sync.
     pub sync: bool,
+    /// Write per-call 8 kHz WAV files to this directory (needs an enabled AMBE+2 vocoder).
+    pub wav_dir: Option<PathBuf>,
+}
+
+/// Per-call WAV output: writes decoded PCM when a vocoder is available, and otherwise
+/// reports the explicit signalling-only state without creating files.
+struct WavSummary {
+    dir: PathBuf,
+    written: usize,
+    not_enabled: usize,
+    encrypted: usize,
+    no_frames: usize,
+    next_id: u32,
+}
+
+impl WavSummary {
+    fn new(dir: &Path) -> Self {
+        WavSummary {
+            dir: dir.to_path_buf(),
+            written: 0,
+            not_enabled: 0,
+            encrypted: 0,
+            no_frames: 0,
+            next_id: 0,
+        }
+    }
+
+    fn on_event(&mut self, event: &Event) -> Result<()> {
+        let Event::Call(call) = event else {
+            return Ok(());
+        };
+        match call.voice_state {
+            VoiceState::CodecNotEnabled => self.not_enabled += 1,
+            VoiceState::Encrypted => self.encrypted += 1,
+            VoiceState::NoFrames => self.no_frames += 1,
+            VoiceState::Decoded => {
+                if call.pcm.is_empty() {
+                    self.no_frames += 1;
+                    return Ok(());
+                }
+                std::fs::create_dir_all(&self.dir)
+                    .with_context(|| format!("creating {}", self.dir.display()))?;
+                self.next_id += 1;
+                let path = self.dir.join(format!("call_{}.wav", self.next_id));
+                let mut writer = WavWriter::create(&path, VOICE_RATE)
+                    .with_context(|| format!("creating {}", path.display()))?;
+                writer
+                    .write(&call.pcm)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                writer
+                    .finish()
+                    .with_context(|| format!("closing {}", path.display()))?;
+                self.written += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn print(&self) {
+        if self.written > 0 {
+            println!(
+                "Audio      {} calls in {}",
+                self.written,
+                self.dir.display()
+            );
+            return;
+        }
+        let mut parts = Vec::new();
+        if self.not_enabled > 0 {
+            parts.push(format!(
+                "{} calls, codec not enabled (signalling only)",
+                self.not_enabled
+            ));
+        }
+        if self.encrypted > 0 {
+            parts.push(format!("{} encrypted (excluded)", self.encrypted));
+        }
+        if self.no_frames > 0 {
+            parts.push(format!("{} without voice", self.no_frames));
+        }
+        if parts.is_empty() {
+            parts.push("codec not enabled (signalling only)".to_string());
+        }
+        println!(
+            "Audio      {}; no WAV written in {}",
+            parts.join(", "),
+            self.dir.display()
+        );
+    }
 }
 
 pub fn parse_polarity(text: &str) -> Result<Polarity> {
@@ -49,6 +139,15 @@ struct Summary {
     calls: u64,
     csbks: u64,
     short_lcs: u64,
+    data_packets: u64,
+    sms: u64,
+    locations: u64,
+    lrrps: u64,
+    telemetry: u64,
+    mbcs: u64,
+    voice_frames: u64,
+    voice_corrected: u64,
+    voice_encrypted: u64,
 }
 
 impl Summary {
@@ -63,6 +162,13 @@ impl Summary {
                 .entry((st.color_code, st.data_type.label()))
                 .or_default() += 1;
         }
+        if let Some(frames) = &b.voice_frames {
+            self.voice_frames += frames.len() as u64;
+            self.voice_corrected += frames.iter().map(|f| u64::from(f.corrected)).sum::<u64>();
+            if b.emb.as_ref().is_some_and(|e| e.pi) {
+                self.voice_encrypted += frames.len() as u64;
+            }
+        }
     }
 }
 
@@ -72,7 +178,33 @@ impl Summary {
             Event::Call(_) => self.calls += 1,
             Event::Csbk(_) => self.csbks += 1,
             Event::ShortLc { .. } => self.short_lcs += 1,
+            Event::Data(d) => match d {
+                DataEvent::Data(_) => self.data_packets += 1,
+                DataEvent::Sms(_) => self.sms += 1,
+                DataEvent::Location(_) => self.locations += 1,
+                DataEvent::Lrrp(_) => self.lrrps += 1,
+                DataEvent::Telemetry(_) => self.telemetry += 1,
+            },
+            Event::Mbc(_) => self.mbcs += 1,
         }
+    }
+}
+
+fn handle_events(
+    list: Vec<Event>,
+    summary: &mut Summary,
+    wav: &mut Option<WavSummary>,
+    audio_error: &mut Option<anyhow::Error>,
+) {
+    for event in list {
+        if let Some(w) = wav.as_mut()
+            && let Err(err) = w.on_event(&event)
+            && audio_error.is_none()
+        {
+            *audio_error = Some(err);
+        }
+        print_event(&event);
+        summary.add_event(&event);
     }
 }
 
@@ -98,6 +230,82 @@ fn print_event(e: &Event) {
         Event::ShortLc { at_s, slc } => {
             println!("{at_s:9.4} s  BS         SLC   {}", slc.describe());
         }
+        Event::Data(d) => print_data(d),
+        Event::Mbc(m) => println!(
+            "{:9.4} s  {:<3}  {}  MBC   CC {:>2}  {}  {} blocks  {}",
+            m.at_s,
+            m.station.label(),
+            slot_label(m.slot),
+            m.color_code.map_or("?".into(), |cc| cc.to_string()),
+            m.header.name(),
+            m.blocks.len(),
+            if m.crc_ok { "CRC ok" } else { "CRC bad" }
+        ),
+    }
+}
+
+fn print_data(d: &DataEvent) {
+    match d {
+        DataEvent::Data(p) => println!(
+            "{:9.4} s  {:<3}  {}  DATA  CC {:>2}  {}  to {} from {}  SAP {}  {} blocks  {} bytes{}",
+            p.at_s,
+            p.station.label(),
+            slot_label(p.slot),
+            p.color_code.map_or("?".into(), |cc| cc.to_string()),
+            format!("{:?}", p.kind).to_lowercase(),
+            p.dst,
+            p.src,
+            p.sap,
+            p.blocks,
+            p.payload.len(),
+            p.text
+                .as_ref()
+                .map_or(String::new(), |t| format!("  text {t:?}"))
+        ),
+        DataEvent::Sms(s) => println!(
+            "{:9.4} s  {:<3}  {}  SMS   CC {:>2}  to {} from {}  {}  {:?}",
+            s.at_s,
+            s.station.label(),
+            slot_label(s.slot),
+            s.color_code.map_or("?".into(), |cc| cc.to_string()),
+            s.dst,
+            s.src,
+            s.encoding,
+            s.text
+        ),
+        DataEvent::Location(l) => println!(
+            "{:9.4} s  {:<3}  {}  GPS   CC {:>2}  to {} from {}  {:.5}, {:.5}{}",
+            l.at_s,
+            l.station.label(),
+            slot_label(l.slot),
+            l.color_code.map_or("?".into(), |cc| cc.to_string()),
+            l.dst,
+            l.src,
+            l.latitude,
+            l.longitude,
+            l.altitude_m
+                .map_or(String::new(), |a| format!("  {a:.0} m"))
+        ),
+        DataEvent::Lrrp(l) => println!(
+            "{:9.4} s  {:<3}  {}  LRRP  CC {:>2}  to {} from {}  {:.5}, {:.5}",
+            l.at_s,
+            l.station.label(),
+            slot_label(l.slot),
+            l.color_code.map_or("?".into(), |cc| cc.to_string()),
+            l.dst,
+            l.src,
+            l.latitude,
+            l.longitude
+        ),
+        DataEvent::Telemetry(t) => println!(
+            "{:9.4} s  {:<3}  {}  TELEM CC {:>2}  service {}  {} bytes",
+            t.at_s,
+            t.station.label(),
+            slot_label(t.slot),
+            t.color_code.map_or("?".into(), |cc| cc.to_string()),
+            t.service_type,
+            t.payload.len()
+        ),
     }
 }
 
@@ -143,7 +351,20 @@ fn print_burst(r: &Received, hz: bool) {
             .embedded_lc
             .as_ref()
             .map_or(String::new(), |l| format!("  embedded LC: {}", lc_text(l)));
-        format!("{index}{emb}{lc}")
+        let voice = b.voice_frames.map_or(String::new(), |frames| {
+            let corrected: u32 = frames.iter().map(|f| f.corrected).sum();
+            let encrypted = if b.emb.as_ref().is_some_and(|e| e.pi) {
+                "  encrypted"
+            } else {
+                ""
+            };
+            format!(
+                "  {} frames, {} bits corrected{encrypted}",
+                frames.len(),
+                corrected
+            )
+        });
+        format!("{index}{emb}{lc}{voice}")
     } else {
         match &b.slot_type {
             Some(st) => {
@@ -159,6 +380,29 @@ fn print_burst(r: &Received, hz: bool) {
                         format!("  {}", lc_text(lc))
                     }
                     Content::Csbk(c) => format!("  {}", c.describe()),
+                    Content::PiHeader(p) => format!(
+                        "  PI algo {} key {} dest {}",
+                        p.algorithm_id, p.key_id, p.destination
+                    ),
+                    Content::DataHeader(h) => format!(
+                        "  {}  to {} from {}  {} blocks{}",
+                        h.kind_label(),
+                        h.dst,
+                        h.src,
+                        h.blocks,
+                        if h.encrypted() { "  protected" } else { "" }
+                    ),
+                    Content::Usbd(u) => {
+                        let hex: String = u.payload.iter().map(|b| format!("{b:02X}")).collect();
+                        format!("  USBD service {}  {hex}", u.service_type)
+                    }
+                    Content::DataBlock(block) => {
+                        format!("  data {}  {} bytes", block.rate.label(), block.raw.len())
+                    }
+                    Content::MbcContinuation(m) => format!(
+                        "  MBC continuation{}",
+                        if m.last_block { " (last)" } else { "" }
+                    ),
                 };
                 format!(
                     "CC {:>2}  {:<4}{fixed}{detail}",
@@ -220,6 +464,28 @@ fn print_summary(summary: &Summary, stats: Stats, polarity: Polarity, inverted: 
         summary.sync_errors,
         stats.recovered
     );
+    println!(
+        "Voice      {} frames ({} bits corrected), {} encrypted",
+        summary.voice_frames, summary.voice_corrected, summary.voice_encrypted
+    );
+    if summary.data_packets
+        + summary.sms
+        + summary.locations
+        + summary.lrrps
+        + summary.telemetry
+        + summary.mbcs
+        > 0
+    {
+        println!(
+            "Data       packets {}, SMS {}, locations {}, LRRP {}, telemetry {}, MBC {}",
+            summary.data_packets,
+            summary.sms,
+            summary.locations,
+            summary.lrrps,
+            summary.telemetry,
+            summary.mbcs
+        );
+    }
     let stations: Vec<String> = summary
         .stations
         .iter()
@@ -277,18 +543,14 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
     let mut samples = 0u64;
     let mut got = Vec::new();
     let mut summary = Summary::default();
+    let mut wav = options.wav_dir.as_deref().map(WavSummary::new);
+    let mut audio_error = None;
     let emit = |got: &mut Vec<Received>, summary: &mut Summary| {
         for r in got.drain(..) {
             if options.sync {
                 print_burst(&r, true);
             }
             summary.add(&r);
-        }
-    };
-    let events = |list: Vec<Event>, summary: &mut Summary| {
-        for e in list {
-            print_event(&e);
-            summary.add_event(&e);
         }
     };
     while wanted.is_none_or(|w| samples < w) {
@@ -299,12 +561,18 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
         }
         rx.process(&block[..n], &mut got);
         emit(&mut got, &mut summary);
-        events(rx.take_events(), &mut summary);
+        handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
         samples += n as u64;
     }
     rx.finish(&mut got);
     emit(&mut got, &mut summary);
-    events(rx.take_events(), &mut summary);
+    handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
+    if let Some(err) = audio_error {
+        return Err(err);
+    }
+    if let Some(w) = &wav {
+        w.print();
+    }
 
     println!(
         "Duration   {:.2} s of signal",
@@ -338,6 +606,8 @@ pub fn dmr_audio(path: &Path, options: &Options) -> Result<()> {
     );
     let mut got = Vec::new();
     let mut summary = Summary::default();
+    let mut wav = options.wav_dir.as_deref().map(WavSummary::new);
+    let mut audio_error = None;
     for chunk in audio[..wanted].chunks(BLOCK) {
         rx.process(chunk, &mut got);
         for r in got.drain(..) {
@@ -346,10 +616,7 @@ pub fn dmr_audio(path: &Path, options: &Options) -> Result<()> {
             }
             summary.add(&r);
         }
-        for e in rx.take_events() {
-            print_event(&e);
-            summary.add_event(&e);
-        }
+        handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
     }
     rx.finish(&mut got);
     for r in got.drain(..) {
@@ -358,9 +625,12 @@ pub fn dmr_audio(path: &Path, options: &Options) -> Result<()> {
         }
         summary.add(&r);
     }
-    for e in rx.take_events() {
-        print_event(&e);
-        summary.add_event(&e);
+    handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
+    if let Some(err) = audio_error {
+        return Err(err);
+    }
+    if let Some(w) = &wav {
+        w.print();
     }
     print_summary(&summary, rx.stats(), options.polarity, rx.inverted());
     if summary.bursts == 0 {
@@ -392,12 +662,26 @@ fn matches(want: &DmrBurstTruth, got: &Received, strict: bool) -> bool {
             lc.to_bytes().as_slice() == bytes.as_slice()
         }
         (Some(bytes), Content::Csbk(c)) => c.to_bytes().as_slice() == bytes.as_slice(),
+        (Some(bytes), Content::PiHeader(p)) => p.to_bytes().as_slice() == bytes.as_slice(),
+        (Some(bytes), Content::DataHeader(h)) => h.to_bytes().as_slice() == bytes.as_slice(),
+        (Some(bytes), Content::Usbd(u)) => u.to_bytes().as_slice() == bytes.as_slice(),
+        (Some(bytes), Content::DataBlock(block)) => block.raw.as_slice() == bytes.as_slice(),
+        (Some(bytes), Content::MbcContinuation(m)) => m.to_bytes().as_slice() == bytes.as_slice(),
         (Some(_), _) => false,
+    };
+    let payload_ok = match &want.voice_payload {
+        Some(frames) => b.voice_frames.is_some_and(|got| {
+            got.iter()
+                .zip(frames)
+                .all(|(frame, expected)| frame.bits == *expected)
+        }),
+        None => true,
     };
     let voice_ok = !want.voice
         || (b.voice_index == Some(want.voice_index)
             && (want.voice_index == 0 || b.emb.is_some_and(|e| e.color_code == want.color_code))
-            && b.embedded_lc.map(|l| l.to_bytes()) == want.embedded_lc);
+            && b.embedded_lc.map(|l| l.to_bytes()) == want.embedded_lc
+            && payload_ok);
     (0.0..MAX_DELAY_S).contains(&(got.at_s - want.sync_end_s))
         && b.station == station
         && b.voice == want.voice
@@ -552,4 +836,57 @@ pub fn check(path: &Path, truth: &Truth) -> Result<usize> {
         );
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heterodyne_core::wav::read_wav;
+    use heterodyne_decoders::dmr::CallEnd;
+
+    fn call(state: VoiceState, pcm: Vec<f32>) -> Event {
+        Event::Call(Call {
+            slot: Some(0),
+            station: Station::Bs,
+            color_code: Some(1),
+            start_s: 0.0,
+            end_s: 1.0,
+            lc: None,
+            lc_source: None,
+            voice_bursts: 6,
+            header: false,
+            terminator: false,
+            pi: false,
+            end: CallEnd::Terminator,
+            pcm,
+            voice_state: state,
+        })
+    }
+
+    #[test]
+    fn wav_summary_writes_decoded_calls_and_skips_encrypted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("voice");
+        let mut wav = WavSummary::new(&out);
+        wav.on_event(&call(VoiceState::Encrypted, Vec::new()))
+            .unwrap();
+        let pcm = vec![0.25f32; 320];
+        wav.on_event(&call(VoiceState::Decoded, pcm)).unwrap();
+        assert_eq!((wav.written, wav.encrypted), (1, 1));
+        let (rate, samples) = read_wav(&out.join("call_1.wav")).unwrap();
+        assert_eq!(rate, VOICE_RATE);
+        assert_eq!(samples.len(), 320);
+        assert!((samples[0] - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn wav_summary_reports_codec_not_enabled_without_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("voice");
+        let mut wav = WavSummary::new(&out);
+        wav.on_event(&call(VoiceState::CodecNotEnabled, Vec::new()))
+            .unwrap();
+        assert_eq!((wav.written, wav.not_enabled), (0, 1));
+        assert!(!out.exists());
+    }
 }

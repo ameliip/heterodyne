@@ -16,10 +16,15 @@
 //! All of this is pure logic on top of `heterodyne-decoders`; the DSP runs in the decoders.
 //! The `cli` and the app wire the trackers to real receivers.
 
+mod dmr;
 mod edacs;
 mod run;
 mod tracker;
 
+pub use dmr::{
+    DEFAULT_MAX_CHANNELS as DMR_DEFAULT_MAX_CHANNELS, DEFAULT_TIMEOUT_S as DMR_DEFAULT_TIMEOUT_S,
+    DmrAction, DmrCall, DmrChannelTable, DmrFollow, DmrTableError, DmrTracker,
+};
 pub use edacs::{
     DEFAULT_MAX_CHANNELS, DEFAULT_TIMEOUT_S, EdacsAction, EdacsCall, EdacsFollow, EdacsTracker,
     LCN_MAX, LCN_MIN, LcnError, LcnTable,

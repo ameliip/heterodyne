@@ -1124,8 +1124,15 @@ fn decoders_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                 view.activate_adsb_aviation(window, cx);
             }),
         ))
-        // Empty third cell: keeps the 3-column grid aligned with the two rows above.
-        .child(div().w(px(DECODER_W)).h(px(26.0)).flex_shrink_0());
+        .child(decoder_button(
+            "vfo-dmr",
+            "DMR",
+            vfo.dmr,
+            cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.toggle_dmr();
+                cx.notify();
+            }),
+        ));
     card(
         "Decoders",
         div()
@@ -2209,7 +2216,14 @@ fn rds_line(ws: &Workspace) -> Option<String> {
 fn events_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<Div> {
     let active = ws.adsb
         || ws.vfos.iter().any(|vfo| {
-            vfo.pocsag || vfo.aprs || vfo.acars || vfo.flex || vfo.ism || vfo.tetra || vfo.edacs
+            vfo.pocsag
+                || vfo.aprs
+                || vfo.acars
+                || vfo.flex
+                || vfo.ism
+                || vfo.tetra
+                || vfo.edacs
+                || vfo.dmr
         });
     if !active && ws.events.is_empty() {
         return None;

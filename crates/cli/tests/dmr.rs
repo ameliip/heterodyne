@@ -51,6 +51,7 @@ fn dmr_prints_bursts_and_summary() {
         "Con+ voice channel grant group  to 100 from 22  LCN 1 TS 1",
         "SLC C_SYS_Parms: Small  network 3 site 5",
         "Burst      30: data 18 (bad slot type 0, 0 bits corrected), voice 2",
+        "Voice      36 frames (0 bits corrected), 0 encrypted",
         "Stations   BS 30",
         "CC  1      IDLE 13, CSBK 3, TLC 1, VLC 1",
     ] {
@@ -69,6 +70,11 @@ fn dmr_prints_bursts_and_summary() {
         lines[1].contains("data  sync 0") && lines[1].ends_with("VLC   private to 2017 from 3002")
     );
     assert!(lines[2].contains("voice  sync 0"));
+    assert!(
+        lines[2].contains("3 frames, 0 bits corrected"),
+        "{}",
+        lines[2]
+    );
     assert!(lines[3].contains("B  EMB CC 13 LCSS 1"));
     assert!(lines[6].contains("embedded LC: private to 2017 from 3002"));
     assert!(lines[8].ends_with("TLC   private to 2017 from 3002"));
@@ -85,6 +91,36 @@ fn dmr_prints_bursts_and_summary() {
     assert!(
         stdout.contains("Burst      3: data 1 (bad slot type 1, 0 bits corrected), voice 2"),
         "{stdout}"
+    );
+}
+
+#[test]
+fn dmr_wav_reports_the_signalling_only_state_without_writing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    ok(&["sim", "--preset", "dmr", "--out", d]);
+    let rec = dir.path().join("dmr");
+    let wav_dir = dir.path().join("voice");
+    let stdout = ok(&[
+        "dmr",
+        rec.to_str().unwrap(),
+        "--channel",
+        "430.3875M",
+        "--wav",
+        wav_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        stdout.contains("codec not enabled (signalling only)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no WAV written"), "{stdout}");
+    assert!(stdout.contains("Voice      36 frames"), "{stdout}");
+    assert!(
+        !wav_dir.exists()
+            || std::fs::read_dir(&wav_dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "no WAV file expected without a vocoder"
     );
 }
 

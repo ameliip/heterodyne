@@ -511,6 +511,11 @@ enum Command {
         /// the B-F voice ones read from the EMB (with the embedded LC)
         #[arg(long)]
         sync: bool,
+        /// Write each call's decoded voice to an 8 kHz WAV file in this directory;
+        /// needs an enabled AMBE+2 vocoder (default build: codec not enabled,
+        /// signalling only, no files written)
+        #[arg(long)]
+        wav: Option<PathBuf>,
         /// Receiver center frequency (default: 250 kHz from the channel)
         #[arg(long)]
         freq: Option<String>,
@@ -988,6 +993,7 @@ fn main() -> Result<()> {
             audio,
             polarity,
             sync,
+            wav,
             freq,
             rate,
             gain,
@@ -1001,6 +1007,7 @@ fn main() -> Result<()> {
                 duration_s: duration,
                 polarity: dmr::parse_polarity(&polarity)?,
                 sync,
+                wav_dir: wav,
             };
             if audio {
                 return dmr::dmr_audio(&PathBuf::from(source), &options);

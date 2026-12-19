@@ -17,6 +17,7 @@ const EDACS_4800: &str = include_str!("../../../scenarios/edacs-4800.toml");
 const EDACS_TRUNK: &str = include_str!("../../../scenarios/edacs-trunk.toml");
 const ISM: &str = include_str!("../../../scenarios/ism.toml");
 const DMR: &str = include_str!("../../../scenarios/dmr.toml");
+const DMR_TRUNK: &str = include_str!("../../../scenarios/dmr-trunk.toml");
 const VOICE_FILTERS: &str = include_str!("../../../scenarios/voice-filters.toml");
 const VOICE_NR: &str = include_str!("../../../scenarios/voice-nr.toml");
 
@@ -36,6 +37,7 @@ pub const PRESET_NAMES: &[&str] = &[
     "edacs-trunk",
     "ism",
     "dmr",
+    "dmr-trunk",
     "voice-filters",
     "voice-nr",
 ];
@@ -58,6 +60,7 @@ pub fn preset(name: &str) -> Option<Scenario> {
         "edacs-trunk" => EDACS_TRUNK,
         "ism" => ISM,
         "dmr" => DMR,
+        "dmr-trunk" => DMR_TRUNK,
         "voice-filters" => VOICE_FILTERS,
         "voice-nr" => VOICE_NR,
         _ => return None,

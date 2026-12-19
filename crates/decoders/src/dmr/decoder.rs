@@ -9,6 +9,7 @@ use super::lc::Lc;
 use super::link::{BURST_SYMBOLS, CACH_SYMBOLS, Content, FRAME_SYMBOLS, data_content, dibits};
 use super::slot_type::{DataType, SlotType};
 use super::sync::{SYNC_SYMBOLS, Station, SyncMatch, find_sync, level_dibit};
+use super::voice::{self, VOICE_BITS, VOICE_FRAMES, VoiceFrame};
 
 /// Slot type symbols on each side of the sync (10 bits).
 const SLOT_TYPE_SYMBOLS: usize = 5;
@@ -96,6 +97,10 @@ pub struct Burst {
     pub content: Content,
     /// Bits corrected by the content codes.
     pub content_corrected: u32,
+    /// Voice bursts only: the 216 voice bits around sync/EMB, before de-interleaving.
+    pub voice_bits: Option<[u8; VOICE_BITS]>,
+    /// Voice bursts only: the three AMBE+2 49-bit frames of the burst.
+    pub voice_frames: Option<[VoiceFrame; VOICE_FRAMES]>,
 }
 
 impl Burst {
@@ -136,6 +141,11 @@ pub struct Stats {
     /// Synced bursts recovered by re-reading the symbols before the first sync of a
     /// transmission (see [`DmrDecoder::lookback`]).
     pub recovered: u64,
+    /// Voice frames decoded and bits corrected by their Golay codes.
+    pub voice_frames: u64,
+    pub voice_corrected: u64,
+    /// Voice frames in bursts whose EMB marks the call as encrypted (PI).
+    pub voice_encrypted: u64,
 }
 
 /// A sync whose following symbols are awaited (up to the end of the burst).
@@ -545,10 +555,7 @@ impl DmrDecoder {
             VOTE_FAIL
         };
         if let Some(st) = &slot_type
-            && matches!(
-                st.data_type,
-                DataType::VoiceLcHeader | DataType::TerminatorLc | DataType::Csbk
-            )
+            && !matches!(st.data_type, DataType::Idle | DataType::Reserved(_))
         {
             let d = dibits(burst, c.mid, c.half, inverted_if_data);
             if !matches!(data_content(&d, st.data_type).0, Content::Failed) {
@@ -579,6 +586,8 @@ impl DmrDecoder {
             embedded_lc: None,
             content: Content::None,
             content_corrected: 0,
+            voice_bits: None,
+            voice_frames: None,
         };
         self.decide();
         self.pending.push(Pending {
@@ -738,6 +747,10 @@ impl DmrDecoder {
         let frame = &d[CACH_SYMBOLS..];
         if b.voice {
             b.voice_index = Some(0);
+            let encrypted = b.emb.as_ref().is_some_and(|e| e.pi);
+            let (bits, frames) = self.decode_voice(frame, encrypted);
+            b.voice_bits = bits;
+            b.voice_frames = frames;
         } else if let Some(st) = &b.slot_type {
             self.last_color_code = Some(st.color_code);
             let (content, corrected) = data_content(frame, st.data_type);
@@ -899,6 +912,8 @@ impl DmrDecoder {
             if let Some(lc) = embedded_lc {
                 self.stats.embedded_lc += 1;
                 self.stats.voice_tracked += 1;
+                let frame = dibits(&wide[11..143], mid, half, inverted);
+                let (voice_bits, voice_frames) = self.decode_voice(&frame, false);
                 out.push(Burst {
                     at: self.ats[(t.end as usize - 54) % HISTORY],
                     station: t.station,
@@ -916,6 +931,8 @@ impl DmrDecoder {
                     embedded_lc: Some(lc),
                     content: Content::None,
                     content_corrected: 0,
+                    voice_bits,
+                    voice_frames,
                 });
                 t.end += SLOT_PERIOD;
                 t.index = next_index;
@@ -948,6 +965,9 @@ impl DmrDecoder {
         if index == 0 || index == 4 {
             t.have = 0;
         }
+        let frame = dibits(&wide[start..start + 132], mid, half, inverted);
+        let encrypted = emb.as_ref().is_some_and(|e| e.pi);
+        let (voice_bits, voice_frames) = self.decode_voice(&frame, encrypted);
         self.stats.voice_tracked += 1;
         out.push(Burst {
             at,
@@ -966,10 +986,30 @@ impl DmrDecoder {
             embedded_lc,
             content: Content::None,
             content_corrected: 0,
+            voice_bits,
+            voice_frames,
         });
         t.misses = 0;
         t.end = end + SLOT_PERIOD;
         t.index = next_index;
+    }
+
+    /// Extracts and decodes the voice frames of a 132-dibit burst, updating the counters.
+    fn decode_voice(
+        &mut self,
+        frame: &[u8],
+        encrypted: bool,
+    ) -> (Option<[u8; VOICE_BITS]>, Option<[VoiceFrame; VOICE_FRAMES]>) {
+        let Some(bits) = voice::extract_bits(frame) else {
+            return (None, None);
+        };
+        let frames = voice::decode_bits(&bits);
+        self.stats.voice_frames += frames.len() as u64;
+        self.stats.voice_corrected += frames.iter().map(|f| u64::from(f.corrected)).sum::<u64>();
+        if encrypted {
+            self.stats.voice_encrypted += frames.len() as u64;
+        }
+        (Some(bits), Some(frames))
     }
 
     /// End of stream: the bursts still pending come out with the leading polarity (normal on
@@ -1201,5 +1241,33 @@ mod tests {
         let out = run(&mut dec, &symbols);
         assert!(out[..11].iter().all(|b| !b.voice));
         assert!(dec.stats().bad_slot_type >= 10);
+    }
+
+    #[test]
+    fn extracts_the_voice_frames_of_a_superframe_and_marks_encrypted_ones() {
+        use heterodyne_sim::{DmrOptions, dmr_transmission};
+        let tokens = vec!["voice=100,22,x".to_string()];
+        let tx = dmr_transmission("ms", 2, &tokens, &[], &DmrOptions::default()).unwrap();
+        let symbols: Vec<f32> = tx
+            .levels
+            .iter()
+            .map(|l| f32::from(l.unwrap_or(0)) / 3.0)
+            .collect();
+        let mut dec = DmrDecoder::new(Polarity::Normal);
+        let out = run(&mut dec, &symbols);
+        for want in tx.bursts.iter().filter(|b| b.voice) {
+            let got = out
+                .iter()
+                .find(|b| b.voice && b.voice_index == Some(want.voice_index))
+                .expect("voice burst");
+            assert!(got.voice_bits.is_some());
+            let frames = got.voice_frames.expect("frames");
+            assert_eq!(frames.map(|f| f.bits), want.voice_payload.unwrap());
+            assert_eq!(frames.iter().map(|f| f.corrected).sum::<u32>(), 0);
+        }
+        // Six bursts (A-F), three frames each; B-F carry the PI flag in the EMB.
+        assert_eq!(dec.stats().voice_frames, 18);
+        assert_eq!(dec.stats().voice_corrected, 0);
+        assert_eq!(dec.stats().voice_encrypted, 15);
     }
 }
