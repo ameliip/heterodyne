@@ -11,11 +11,12 @@
 //! embedded LC. [`CallTracker`] derives the [`Event`]s from them: a call, a CSBK, a Short LC.
 //! The 216 voice bits of the A-F bursts are de-interleaved and decoded (`voice`) into three
 //! AMBE+2 49-bit payloads per burst, with their Golay error count and the encrypted flag from
-//! the EMB; speech synthesis is not part of the decoder yet.
+//! the EMB; native pure-Rust AMBE+2 speech synthesis is provided by [`AmbeNativeVocoder`].
 //!
 //! Not done yet (later stages): the actual data bursts (header, rate 1/2, 3/4,
-//! PI header), speech synthesis (trait and optional vocoder).
+//! PI header).
 
+pub mod ambe_native;
 mod apps;
 mod bptc;
 mod cach;
@@ -34,6 +35,7 @@ mod sync;
 mod trellis;
 mod voice;
 
+pub use ambe_native::AmbeNativeVocoder;
 pub use apps::{
     DataEvent, DataPacket, LocationReport, LocationSource, LrrpReport, PacketKind, SmsMessage,
     TelemetryReport,

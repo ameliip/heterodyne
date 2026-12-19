@@ -26,10 +26,11 @@ pub const VOICE_RATE: u32 = 8_000;
 /// Samples in one 20 ms voice frame at [`VOICE_RATE`].
 pub const VOICE_FRAME_SAMPLES: usize = 160;
 
-/// Optional speech synthesizer for the 49-bit AMBE+2 payloads. The default build has no
-/// synthesizer: the decoder still extracts and checks every frame, and callers see
-/// [`crate::dmr::VoiceState::CodecNotEnabled`] on calls; an external adapter can be supplied
-/// through [`crate::dmr::DmrReceiver::set_vocoder`] behind an opt-in Cargo feature.
+/// Optional speech synthesizer for the 49-bit AMBE+2 payloads. The decoder extracts and checks
+/// every frame; without a synthesizer callers see [`crate::dmr::VoiceState::CodecNotEnabled`]
+/// on calls. [`crate::dmr::AmbeNativeVocoder`] is the native pure-Rust synthesizer installed
+/// by the CLI and the app through [`crate::dmr::DmrReceiver::set_vocoder`]; [`NoVocoder`]
+/// remains available when only signalling is wanted.
 pub trait Vocoder {
     /// Synthesizes one 20 ms frame: 160 i16 samples at 8 kHz, or `None` if this frame cannot
     /// be decoded. Encrypted calls are filtered out before the vocoder is called.

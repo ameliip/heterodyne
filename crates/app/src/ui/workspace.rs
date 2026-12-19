@@ -21,7 +21,10 @@ use crate::acars::AcarsReport;
 use crate::adsb::AdsbReport;
 use crate::aprs::AprsReport;
 use crate::audio::AudioReport;
-use crate::config::{AppConfig, Bookmark, EdacsConfig, RadioConfig, SourceConfig, StationConfig};
+use crate::config::{
+    AppConfig, Bookmark, DmrConfig, DmrSiteConfig, EdacsConfig, RadioConfig, SourceConfig,
+    StationConfig,
+};
 use crate::dmr::DmrReport;
 use crate::edacs::EdacsReport;
 use crate::engine::{Command, Engine, Frame, VfoSpec, VfoStatus, recordings_dir};
@@ -470,6 +473,39 @@ fn parse_lcn_table(text: &str) -> Result<Vec<(u8, f64)>, String> {
     Ok(entries)
 }
 
+/// Formats channel/frequency entries in the configurable table text format.
+fn format_dmr_entries(entries: impl IntoIterator<Item = (u16, f64)>) -> String {
+    let mut table = heterodyne_trunk::DmrChannelTable::new();
+    for (channel, hz) in entries {
+        let _ = table.set(channel, hz);
+    }
+    table.to_string()
+}
+
+/// Builds engine site profiles from the persisted configuration text.
+fn dmr_sites_from_config(
+    sites: &[DmrSiteConfig],
+) -> Result<Vec<heterodyne_trunk::DmrSite>, String> {
+    let mut out = Vec::new();
+    for site in sites {
+        let table = heterodyne_trunk::DmrChannelTable::parse(&site.table)
+            .map_err(|error| format!("DMR table ({}): {error}", site.name))?;
+        let learned = heterodyne_trunk::DmrChannelTable::parse(&site.learned)
+            .map_err(|error| format!("DMR learned table ({}): {error}", site.name))?;
+        out.push(heterodyne_trunk::DmrSite {
+            name: site.name.clone(),
+            control_hz: site.control_hz,
+            table,
+            learned,
+            learn: site.learn,
+            color_code: site.color_code,
+            network: site.network,
+            site: site.site,
+        });
+    }
+    Ok(out)
+}
+
 impl VfoState {
     /// Noise blanker threshold for the engine; `None` while the blanker is off.
     pub(crate) fn nb_threshold(&self) -> Option<f64> {
@@ -603,6 +639,18 @@ pub struct Workspace {
     pub(crate) edacs_table_input: Entity<InputState>,
     /// Current EDACS LCN table text, kept in sync with the input for the settings snapshot.
     edacs_table_text: String,
+    /// Text-editing state of the DMR channel table (`1=430.1000, 2=430.1125, ...`).
+    pub(crate) dmr_table_input: Entity<InputState>,
+    /// Current DMR channel table text, kept in sync with the input for the settings snapshot.
+    pub(crate) dmr_table_text: String,
+    /// Whether DMR learn mode is enabled for the selected profile.
+    pub(crate) dmr_learn: bool,
+    /// DMR site profiles, one per control channel.
+    pub(crate) dmr_sites: Vec<DmrSiteConfig>,
+    /// Index of the DMR site profile being edited.
+    pub(crate) dmr_selected: usize,
+    /// The table input must be refilled from `dmr_table_text` on the next render.
+    pub(crate) dmr_input_dirty: bool,
     /// Whether the full Bookmark Manager overlay is open.
     pub(crate) bookmark_manager_open: bool,
     /// Keyboard focus of the manager panel, so Esc can close it.
@@ -818,6 +866,15 @@ impl Workspace {
         let edacs_table_text = config.edacs.lcn_table.clone();
         let edacs_table_input =
             cx.new(|cx| InputState::new(window, cx).default_value(edacs_table_text.clone()));
+        let dmr_sites = config.dmr.sites.clone();
+        let dmr_selected = 0;
+        let dmr_table_text = dmr_sites
+            .first()
+            .map(|site| site.table.clone())
+            .unwrap_or_default();
+        let dmr_learn = dmr_sites.first().is_some_and(|site| site.learn);
+        let dmr_table_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(dmr_table_text.clone()));
         let bookmark_search_input = cx.new(|cx| InputState::new(window, cx));
         let bookmark_edit_name_input = cx.new(|cx| InputState::new(window, cx));
         let bookmark_edit_freq_input = cx.new(|cx| InputState::new(window, cx));
@@ -949,6 +1006,13 @@ impl Workspace {
             }
         })
         .detach();
+        cx.subscribe(&dmr_table_input, |this, state, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.dmr_table_text = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
 
         // The repaint starts only when the engine delivers new data.
         let frames = engine.frames.clone();
@@ -1051,6 +1115,9 @@ impl Workspace {
         {
             let _ = engine.commands.send(Command::EdacsTable(entries));
         }
+        if let Ok(sites) = dmr_sites_from_config(&dmr_sites) {
+            let _ = engine.commands.send(Command::DmrSites(sites));
+        }
 
         let initial_vfo = Self::initial_state_from(&config.radio);
         Workspace {
@@ -1088,6 +1155,12 @@ impl Workspace {
             dmr_report: None,
             edacs_table_input,
             edacs_table_text,
+            dmr_table_input,
+            dmr_table_text,
+            dmr_learn,
+            dmr_sites,
+            dmr_selected,
+            dmr_input_dirty: false,
             top_bar_scroll: ScrollHandle::new(),
             top_bar_drag: None,
             top_bar_overflow: false,
@@ -1167,6 +1240,11 @@ impl Workspace {
             radio: radio_config(self.center_freq, self.volume, vfo),
             edacs: EdacsConfig {
                 lcn_table: self.edacs_table_text.clone(),
+            },
+            dmr: DmrConfig {
+                sites: self.dmr_sites.clone(),
+                channel_table: String::new(),
+                learn: false,
             },
             bookmarks: self.config.bookmarks.clone(),
         }
@@ -1584,6 +1662,161 @@ impl Workspace {
             }
             Err(error) => self.control_error = Some(error),
         }
+        self.schedule_save();
+    }
+
+    /// Explicitly saves the control channel shown in the DMR report as a site profile.
+    pub(crate) fn save_dmr_site(&mut self) {
+        let Some(report) = self.dmr_report.clone() else {
+            return;
+        };
+        if report.control_hz <= 0.0 {
+            return;
+        }
+        if !report.is_trunked_control() {
+            self.control_error =
+                Some("Save site: no DMR trunked control signalling heard".to_string());
+            return;
+        }
+        let matching = self.dmr_sites.iter().position(|site| {
+            (site.control_hz - report.control_hz).abs() <= heterodyne_trunk::SITE_MATCH_HZ
+        });
+        let use_input = matching.is_none_or(|index| index == self.dmr_selected);
+        let table = if use_input {
+            if self.dmr_table_text.trim().is_empty() {
+                format_dmr_entries(report.explicit_table.iter().copied())
+            } else {
+                match heterodyne_trunk::DmrChannelTable::parse(&self.dmr_table_text) {
+                    Ok(table) => table.to_string(),
+                    Err(error) => {
+                        self.control_error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.dmr_sites[matching.unwrap()].table.clone()
+        };
+        let learned = format_dmr_entries(report.learned_table.iter().copied());
+        let index = match matching {
+            Some(index) => {
+                let site = &mut self.dmr_sites[index];
+                site.table = table;
+                site.learned = learned;
+                site.learn = report.learn;
+                site.color_code = report.color_code;
+                site.network = report.network;
+                site.site = report.site_id;
+                if site.name.is_empty() && !report.site_name.is_empty() {
+                    site.name = report.site_name.clone();
+                }
+                index
+            }
+            None => {
+                self.dmr_sites.push(DmrSiteConfig {
+                    name: report.site_name.clone(),
+                    control_hz: report.control_hz,
+                    color_code: report.color_code,
+                    network: report.network,
+                    site: report.site_id,
+                    table,
+                    learned,
+                    learn: report.learn,
+                });
+                self.dmr_sites.len() - 1
+            }
+        };
+        self.dmr_selected = index;
+        let site = self.dmr_sites[index].clone();
+        self.dmr_table_text = site.table;
+        self.dmr_learn = site.learn;
+        self.dmr_input_dirty = true;
+        match dmr_sites_from_config(&self.dmr_sites) {
+            Ok(sites) => {
+                self.control_error = None;
+                let _ = self.engine.commands.send(Command::DmrSites(sites));
+            }
+            Err(error) => self.control_error = Some(error),
+        }
+        self.schedule_save();
+    }
+
+    pub(crate) fn select_dmr_site(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(site) = self.dmr_sites.get(index) else {
+            return;
+        };
+        self.dmr_selected = index;
+        self.dmr_table_text = site.table.clone();
+        self.dmr_learn = site.learn;
+        let text = self.dmr_table_text.clone();
+        self.dmr_table_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.dmr_input_dirty = false;
+        let _ = self.engine.commands.send(Command::DmrLearn(self.dmr_learn));
+        self.schedule_save();
+    }
+
+    /// Reads the DMR channel table from its text field and sends all site profiles to the engine.
+    pub(crate) fn apply_dmr_table(&mut self, cx: &mut Context<Self>) {
+        let text = self.dmr_table_input.read(cx).value().to_string();
+        self.dmr_table_text = text.clone();
+        if let Some(site) = self.dmr_sites.get_mut(self.dmr_selected) {
+            if let Err(error) = heterodyne_trunk::DmrChannelTable::parse(&text) {
+                self.control_error = Some(error.to_string());
+                return;
+            }
+            site.table = text;
+        } else {
+            return;
+        }
+        match dmr_sites_from_config(&self.dmr_sites) {
+            Ok(sites) => {
+                self.control_error = None;
+                let _ = self.engine.commands.send(Command::DmrSites(sites));
+            }
+            Err(error) => self.control_error = Some(error),
+        }
+        self.schedule_save();
+    }
+
+    /// Removes the selected DMR site profile and sends the remaining profiles to the engine.
+    pub(crate) fn remove_dmr_site(&mut self) {
+        if self.dmr_selected >= self.dmr_sites.len() {
+            return;
+        }
+        self.dmr_sites.remove(self.dmr_selected);
+        if self.dmr_selected >= self.dmr_sites.len() {
+            self.dmr_selected = self.dmr_sites.len().saturating_sub(1);
+        }
+        if let Some(site) = self.dmr_sites.get(self.dmr_selected) {
+            self.dmr_table_text = site.table.clone();
+            self.dmr_learn = site.learn;
+        } else {
+            self.dmr_table_text.clear();
+            self.dmr_learn = false;
+        }
+        self.dmr_input_dirty = true;
+        if let Ok(sites) = dmr_sites_from_config(&self.dmr_sites) {
+            let _ = self.engine.commands.send(Command::DmrSites(sites));
+        }
+        self.schedule_save();
+    }
+
+    /// Enables or disables DMR channel-table learning for the selected site profile.
+    pub(crate) fn toggle_dmr_learn(&mut self) {
+        self.dmr_learn = !self.dmr_learn;
+        if let Some(site) = self.dmr_sites.get_mut(self.dmr_selected) {
+            site.learn = self.dmr_learn;
+        }
+        if let Ok(sites) = dmr_sites_from_config(&self.dmr_sites) {
+            let _ = self.engine.commands.send(Command::DmrSites(sites));
+        }
+        let _ = self.engine.commands.send(Command::DmrLearn(self.dmr_learn));
         self.schedule_save();
     }
 

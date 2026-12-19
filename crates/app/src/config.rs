@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub source: SourceConfig,
     pub radio: RadioConfig,
     pub edacs: EdacsConfig,
+    pub dmr: DmrConfig,
     pub bookmarks: Vec<Bookmark>,
 }
 
@@ -104,6 +105,40 @@ pub struct EdacsConfig {
     pub lcn_table: String,
 }
 
+/// DMR trunk tracker settings: one profile per control channel.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DmrConfig {
+    /// Per-control-channel site profiles.
+    pub sites: Vec<DmrSiteConfig>,
+    /// Legacy single-table fields, migrated into `sites` on load.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub channel_table: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub learn: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Persisted settings of one DMR control channel.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DmrSiteConfig {
+    pub name: String,
+    /// Control channel frequency in Hz (0 = unbound legacy profile).
+    pub control_hz: f64,
+    pub color_code: Option<u8>,
+    pub network: Option<u16>,
+    pub site: Option<u8>,
+    /// Explicit channel table text (`1=430.1000, 2=430.1125`).
+    pub table: String,
+    /// Automatically learned channel table text.
+    pub learned: String,
+    pub learn: bool,
+}
+
 /// A tuned channel saved for quick recall.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -154,6 +189,19 @@ impl AppConfig {
         }
         self.station_lat = None;
         self.station_lon = None;
+        if self.dmr.sites.is_empty()
+            && (!self.dmr.channel_table.trim().is_empty() || self.dmr.learn)
+        {
+            self.dmr.sites.push(DmrSiteConfig {
+                name: "DMR site".to_string(),
+                control_hz: 0.0,
+                table: std::mem::take(&mut self.dmr.channel_table),
+                learn: self.dmr.learn,
+                ..DmrSiteConfig::default()
+            });
+            self.dmr.learn = false;
+            self.dmr.channel_table.clear();
+        }
     }
 
     /// Writes the settings as readable TOML; a failure is not fatal for the running app.
@@ -213,7 +261,10 @@ pub fn locate_station() -> Result<(f64, f64), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, Bookmark, EdacsConfig, RadioConfig, SourceConfig, StationConfig};
+    use super::{
+        AppConfig, Bookmark, DmrConfig, DmrSiteConfig, EdacsConfig, RadioConfig, SourceConfig,
+        StationConfig,
+    };
 
     fn full_config() -> AppConfig {
         AppConfig {
@@ -252,6 +303,20 @@ mod tests {
             edacs: EdacsConfig {
                 lcn_table: "1=866.025, 2=866.0375".to_string(),
             },
+            dmr: DmrConfig {
+                sites: vec![DmrSiteConfig {
+                    name: "Site 118".to_string(),
+                    control_hz: 420_418_750.0,
+                    color_code: Some(1),
+                    network: Some(2),
+                    site: Some(118),
+                    table: "1=430.1000, 2=430.1125".to_string(),
+                    learned: "3=430.1250".to_string(),
+                    learn: true,
+                }],
+                channel_table: String::new(),
+                learn: false,
+            },
             bookmarks: vec![Bookmark {
                 name: "Repeater".to_string(),
                 freq_hz: 145_500_000.0,
@@ -273,7 +338,20 @@ mod tests {
         assert!(text.contains("[source]"));
         assert!(text.contains("[radio]"));
         assert!(text.contains("[edacs]"));
+        assert!(text.contains("[[dmr.sites]]"));
         assert!(text.contains("[[bookmarks]]"));
+    }
+
+    #[test]
+    fn migrates_the_legacy_single_dmr_table_into_a_site_profile() {
+        let text = "[dmr]\nchannel_table = \"1=430.1000\"\nlearn = true\n";
+        let parsed = AppConfig::parse(text);
+        assert_eq!(parsed.dmr.sites.len(), 1);
+        let site = &parsed.dmr.sites[0];
+        assert_eq!(site.table, "1=430.1000");
+        assert!(site.learn);
+        assert!(parsed.dmr.channel_table.is_empty());
+        assert!(!parsed.dmr.learn);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use heterodyne_source::rtl_tcp::{DEFAULT_SAMPLE_RATE, R820T_GAINS_DB};
 use heterodyne_source::{
     FULL_FREQ_RANGE_HZ, FileOptions, Gain, Source, SourceInfo, SourceSpec, Tuning, open, read_full,
 };
-use heterodyne_trunk::LcnTable;
+use heterodyne_trunk::{DmrSite, LcnTable};
 
 use crate::acars::{AIRCRAFT_TTL_S, AcarsReport, AircraftTable};
 use crate::acars_run::{AcarsRun, Closing, sync_acars};
@@ -93,8 +93,8 @@ pub struct VfoSpec {
     pub tetra: bool,
     /// Decodes EDACS (GFSK at 9600/4800 baud) and trunk tracking with analog NFM voice.
     pub edacs: bool,
-    /// Decodes DMR (4FSK at 4800 baud, 12.5 kHz channel) on the VFO channel. The default
-    /// build extracts and checks the voice frames but has no AMBE+2 vocoder.
+    /// Decodes DMR (4FSK at 4800 baud, 12.5 kHz channel) on the VFO channel with the native
+    /// AMBE+2 vocoder.
     pub dmr: bool,
     /// Call to listen to among those followed by the trunk tracker; `None` for the
     /// automatic choice (the highest priority).
@@ -129,6 +129,10 @@ pub enum Command {
     },
     /// Replaces the EDACS trunk tracker LCN table (`0` as frequency removes the entry).
     EdacsTable(Vec<(u8, f64)>),
+    /// Replaces the DMR control-channel site profiles.
+    DmrSites(Vec<DmrSite>),
+    /// Turns learning on or off for the DMR receivers currently running.
+    DmrLearn(bool),
     /// Opens (or replaces) the source: the engine closes the current one, opens `spec`
     /// with `tuning` and resumes reading.
     OpenSource {
@@ -276,6 +280,7 @@ impl Engine {
             info: info.clone(),
             gains_db: gains_db.clone(),
             edacs_table: LcnTable::default(),
+            dmr_sites: Vec::new(),
         };
         std::thread::Builder::new()
             .name("engine".into())
@@ -314,7 +319,7 @@ struct Slot {
     tetra: Option<TetraRun>,
     /// EDACS decoding and trunk tracker, if requested.
     edacs: Option<EdacsRun>,
-    /// DMR decoding, if requested (signalling only without a vocoder).
+    /// DMR decoding and trunk tracker, if requested.
     dmr: Option<DmrRun>,
     writer: Option<WavWriter>,
     /// The file being written has two channels: the mode decides it at startup.
@@ -423,6 +428,7 @@ impl Slot {
         sample_rate: f64,
         center_freq: f64,
         table: &LcnTable,
+        dmr_sites: &[DmrSite],
         sink: &mut Sink,
         error: &mut Option<String>,
         acars: &mut Closing<'_>,
@@ -440,7 +446,7 @@ impl Slot {
         self.sync_ism(sample_rate, true, error);
         self.sync_tetra(sample_rate, center_freq, true, sink, error);
         self.sync_edacs(sample_rate, center_freq, true, table, sink, error);
-        self.sync_dmr(sample_rate, center_freq, true, sink, error);
+        self.sync_dmr(sample_rate, center_freq, true, dmr_sites, sink, error);
     }
 
     /// Forgets the station received so far: do this when the VFO changes frequency.
@@ -631,14 +637,32 @@ impl Slot {
 
     /// Brings DMR decoding in line with the request and with the VFO channel; it closes and
     /// delivers open calls when it moves or turns off.
+    #[allow(clippy::too_many_arguments)]
     fn sync_dmr(
         &mut self,
         sample_rate: f64,
         center_freq: f64,
         restart: bool,
+        sites: &[DmrSite],
         sink: &mut Sink,
         error: &mut Option<String>,
     ) {
+        let mut site = site_for(sites, center_freq + self.spec.config.offset_hz);
+        if let Some(run) = self.dmr.as_ref() {
+            let current = run.site();
+            if site.learned.is_empty() && current.learn {
+                site.learned = current.learned.clone();
+            }
+            if site.color_code.is_none() {
+                site.color_code = current.color_code;
+            }
+            if site.network.is_none() {
+                site.network = current.network;
+            }
+            if site.site.is_none() {
+                site.site = current.site;
+            }
+        }
         let mut out = Vec::new();
         if let Some(e) = sync_dmr(
             &mut self.dmr,
@@ -647,9 +671,13 @@ impl Slot {
             sample_rate,
             self.spec.config.offset_hz,
             center_freq,
+            site.clone(),
             &mut out,
         ) {
             *error = Some(e);
+        }
+        if let Some(run) = self.dmr.as_mut() {
+            run.set_site(site);
         }
         for event in out {
             sink.emit(event, error);
@@ -823,6 +851,8 @@ struct Worker {
     gains_db: Vec<f64>,
     /// LCN table of the EDACS trunk tracker, shared by all VFOs.
     edacs_table: LcnTable,
+    /// DMR site profiles, keyed by control-channel frequency.
+    dmr_sites: Vec<DmrSite>,
 }
 
 /// Directory of the audio recordings, next to the executable.
@@ -1013,6 +1043,22 @@ fn acars_closing<'a>(
     }
 }
 
+/// Picks the DMR site profile matching a control frequency, auto-creating an empty one.
+fn site_for(sites: &[DmrSite], control_hz: f64) -> DmrSite {
+    if let Some(site) = sites.iter().find(|site| site.matches_control(control_hz)) {
+        return site.clone();
+    }
+    if let Some(site) = sites.iter().find(|site| site.control_hz <= 0.0) {
+        let mut site = site.clone();
+        site.control_hz = control_hz;
+        if site.name == "DMR site" && control_hz > 0.0 {
+            site.name = format!("{:.4} MHz", control_hz / 1e6);
+        }
+        return site;
+    }
+    DmrSite::new(control_hz)
+}
+
 /// Aligns the running VFOs with the requested list, keeping the state of unchanged ones.
 #[allow(clippy::too_many_arguments)]
 fn apply_specs(
@@ -1021,6 +1067,7 @@ fn apply_specs(
     sample_rate: f64,
     center_freq: f64,
     table: &LcnTable,
+    dmr_sites: &[DmrSite],
     sink: &mut Sink,
     error: &mut Option<String>,
     acars: &mut Closing<'_>,
@@ -1053,7 +1100,7 @@ fn apply_specs(
         slot.sync_ism(sample_rate, false, error);
         slot.sync_tetra(sample_rate, center_freq, false, sink, error);
         slot.sync_edacs(sample_rate, center_freq, false, table, sink, error);
-        slot.sync_dmr(sample_rate, center_freq, false, sink, error);
+        slot.sync_dmr(sample_rate, center_freq, false, dmr_sites, sink, error);
         match (spec.record, slot.writer.is_some()) {
             (true, false) => match open_writer(spec, center_freq) {
                 Ok((writer, stereo)) => {
@@ -1198,6 +1245,7 @@ impl Worker {
             fs,
             center_freq,
             &self.edacs_table,
+            &self.dmr_sites,
             &mut sink,
             &mut recording_error,
             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1255,6 +1303,7 @@ impl Worker {
                         fs,
                         center_freq,
                         &self.edacs_table,
+                        &self.dmr_sites,
                         &mut sink,
                         &mut recording_error,
                         &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1321,6 +1370,7 @@ impl Worker {
                             fs,
                             center_freq,
                             &self.edacs_table,
+                            &self.dmr_sites,
                             &mut sink,
                             &mut recording_error,
                             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1404,6 +1454,7 @@ impl Worker {
                                 fs,
                                 previous_center,
                                 true,
+                                &self.dmr_sites,
                                 &mut sink,
                                 &mut recording_error,
                             );
@@ -1485,6 +1536,36 @@ impl Worker {
                         }
                         Err(error) => control_error = Some(format!("LCN table: {error}")),
                     },
+                    Command::DmrSites(sites) => {
+                        self.dmr_sites = sites;
+                        control_error = None;
+                        for slot in &mut slots {
+                            if !slot.spec.dmr {
+                                continue;
+                            }
+                            let site =
+                                site_for(&self.dmr_sites, center_freq + slot.spec.config.offset_hz);
+                            if let Some(run) = slot.dmr.as_mut() {
+                                run.set_site(site);
+                            } else {
+                                slot.sync_dmr(
+                                    fs,
+                                    center_freq,
+                                    false,
+                                    &self.dmr_sites,
+                                    &mut sink,
+                                    &mut recording_error,
+                                );
+                            }
+                        }
+                    }
+                    Command::DmrLearn(enabled) => {
+                        for slot in &mut slots {
+                            if let Some(run) = slot.dmr.as_mut() {
+                                run.set_learn(enabled);
+                            }
+                        }
+                    }
                     Command::OpenSource { spec, tuning } => {
                         // Closes the current source, then opens the requested one.
                         close_all(
@@ -1526,6 +1607,7 @@ impl Worker {
                                     fs,
                                     center_freq,
                                     &self.edacs_table,
+                                    &self.dmr_sites,
                                     &mut sink,
                                     &mut recording_error,
                                     &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1601,6 +1683,7 @@ impl Worker {
                                     fs,
                                     center_freq,
                                     &self.edacs_table,
+                                    &self.dmr_sites,
                                     &mut sink,
                                     &mut recording_error,
                                     &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1613,6 +1696,7 @@ impl Worker {
                             fs,
                             center_freq,
                             &self.edacs_table,
+                            &self.dmr_sites,
                             &mut sink,
                             &mut recording_error,
                             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1774,8 +1858,7 @@ impl Worker {
                     for event in events {
                         sink.emit(event, &mut recording_error);
                     }
-                    // Decoded voice (when a vocoder is installed) takes the place of the VFO
-                    // audio; with the default signalling-only build this is silence.
+                    // Decoded AMBE+2 voice takes the place of the VFO audio when available.
                     run.audio(&mut pcm);
                 }
                 block_audio.get_or_insert(pcm.len());
@@ -2361,6 +2444,7 @@ mod tests {
             1_024_000.0,
             462e6,
             &LcnTable::default(),
+            &[],
             &mut sink,
             &mut error,
             &mut acars_closing(462e6, &clock, &mut table),

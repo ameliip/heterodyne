@@ -511,9 +511,8 @@ enum Command {
         /// the B-F voice ones read from the EMB (with the embedded LC)
         #[arg(long)]
         sync: bool,
-        /// Write each call's decoded voice to an 8 kHz WAV file in this directory;
-        /// needs an enabled AMBE+2 vocoder (default build: codec not enabled,
-        /// signalling only, no files written)
+        /// Write each call's decoded voice (native AMBE+2) to an 8 kHz WAV file
+        /// in this directory
         #[arg(long)]
         wav: Option<PathBuf>,
         /// Receiver center frequency (default: 250 kHz from the channel)
@@ -531,6 +530,13 @@ enum Command {
         /// Duration in seconds (default: 30 for a receiver, the whole file otherwise)
         #[arg(long)]
         duration: Option<f64>,
+        /// DMR channel table: `CHANNEL=FREQUENCY_MHZ`, comma separated
+        /// (for example `1=430.1000,2=430.1125`)
+        #[arg(long)]
+        table: Option<String>,
+        /// Learn the DMR channel table from grants and traffic seen on the wideband
+        #[arg(long)]
+        learn: bool,
     },
     /// Read TETRA (continuous downlink): pi/4-DQPSK modem at 18 kbaud, sync (SB) and
     /// normal (NDB, NDB_SF) bursts from the training sequences, low MAC (BSCH with cell
@@ -999,8 +1005,15 @@ fn main() -> Result<()> {
             gain,
             ppm,
             duration,
+            table,
+            learn,
         } => {
             let channel_hz = channel.as_deref().map(rx::parse_freq).transpose()?;
+            let table = table
+                .as_deref()
+                .map(heterodyne_trunk::DmrChannelTable::parse)
+                .transpose()
+                .context("invalid DMR channel table")?;
             let options = dmr::Options {
                 channel_hz,
                 bandwidth_hz: rx::parse_freq(&bw)?,
@@ -1008,6 +1021,8 @@ fn main() -> Result<()> {
                 polarity: dmr::parse_polarity(&polarity)?,
                 sync,
                 wav_dir: wav,
+                table,
+                learn,
             };
             if audio {
                 return dmr::dmr_audio(&PathBuf::from(source), &options);

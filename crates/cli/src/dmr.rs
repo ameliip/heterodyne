@@ -9,14 +9,17 @@ use heterodyne_core::Cf32;
 use heterodyne_core::sigmf::Reader;
 use heterodyne_core::wav::{WavWriter, read_wav};
 use heterodyne_decoders::dmr::{
-    Call, Content, DataEvent, DmrAudioReceiver, DmrReceiver, Event, Lc, Polarity, Received,
-    Station, Stats, VOICE_RATE, VoiceState,
+    AmbeNativeVocoder, Call, Content, DataEvent, DmrAudioReceiver, DmrReceiver, Event, Lc,
+    Polarity, Received, Station, Stats, VOICE_RATE, VoiceState,
 };
 use heterodyne_sim::{
     DmrBurstTruth, DmrCallTruth, Modulation, Truth, dmr_signal_bursts, dmr_signal_calls,
     dmr_signal_short_lc,
 };
 use heterodyne_source::{FileOptions, SourceSpec, Tuning, open};
+use heterodyne_trunk::{
+    DMR_DEFAULT_MAX_CHANNELS, DmrChannelTable, DmrLearnerScanner, DmrTracker, DmrTraffic,
+};
 
 use crate::fsk::{BLOCK, LIVE_DEFAULT_SECONDS};
 
@@ -30,6 +33,10 @@ pub struct Options {
     pub sync: bool,
     /// Write per-call 8 kHz WAV files to this directory (needs an enabled AMBE+2 vocoder).
     pub wav_dir: Option<PathBuf>,
+    /// Explicit channel table (channel -> frequency in Hz).
+    pub table: Option<DmrChannelTable>,
+    /// Learn the channel table from grants and traffic on the wideband.
+    pub learn: bool,
 }
 
 /// Per-call WAV output: writes decoded PCM when a vocoder is available, and otherwise
@@ -523,6 +530,7 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
         options.bandwidth_hz,
         options.polarity,
     )?;
+    rx.set_vocoder(Some(Box::new(AmbeNativeVocoder::new())));
     println!(
         "Source     {}   centre {:.4} MHz   {:.1} kS/s",
         info.name,
@@ -534,6 +542,18 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
         channel_hz / 1e6,
         options.bandwidth_hz / 1e3
     );
+    if let Some(table) = &options.table {
+        println!("Table      {table}");
+    }
+    let explicit = options.table.clone().unwrap_or_default();
+    let mut scanner = options.learn.then(|| {
+        let mut scanner = DmrLearnerScanner::new();
+        scanner.set_known(explicit.clone());
+        scanner
+    });
+    let mut tracker = (options.learn || options.table.is_some())
+        .then(|| DmrTracker::new(explicit.clone(), DMR_DEFAULT_MAX_CHANNELS));
+    let mut traffic: Option<DmrTraffic> = None;
 
     let seconds = options
         .duration_s
@@ -560,13 +580,99 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
             break;
         }
         rx.process(&block[..n], &mut got);
+        if let Some(scanner) = scanner.as_mut() {
+            scanner.process(
+                info.sample_rate,
+                &block[..n],
+                info.center_freq,
+                channel_hz - info.center_freq,
+                samples as f64 / info.sample_rate,
+            );
+            let mut learned_changed = false;
+            for (channel, hz) in scanner.take_learned() {
+                println!("Learned    CH {channel}  {:.4} MHz", hz / 1e6);
+                learned_changed = true;
+            }
+            if learned_changed
+                && let Some(tracker) = tracker.as_mut()
+                && let Ok(table) = scanner.learner().merged(&explicit)
+            {
+                tracker.set_table(table);
+            }
+        }
         emit(&mut got, &mut summary);
-        handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
+        let events = rx.take_events();
+        if let (Some(scanner), Some(tracker)) = (scanner.as_mut(), tracker.as_mut()) {
+            let mut actions = Vec::new();
+            for event in &events {
+                if let Event::Csbk(csbk) = event {
+                    tracker.push(csbk, &mut actions);
+                }
+            }
+            let unmapped: Vec<_> = tracker
+                .calls()
+                .filter(|call| call.freq_hz.is_none())
+                .map(|call| {
+                    (
+                        call.channel,
+                        call.timeslot,
+                        call.target,
+                        call.source,
+                        call.last_s,
+                    )
+                })
+                .collect();
+            for (channel, timeslot, target, source, at_s) in unmapped {
+                scanner.observe_grant(channel, timeslot, target, source, at_s);
+            }
+        }
+        handle_events(events, &mut summary, &mut wav, &mut audio_error);
+        if let Some(tracker) = tracker.as_ref() {
+            let wanted = tracker
+                .calls()
+                .filter(|call| call.playable())
+                .filter_map(|call| call.freq_hz.map(|hz| (call.priority, call.last_s, hz)))
+                .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                .map(|(_, _, hz)| hz);
+            let changed = match (wanted, traffic.as_ref().map(DmrTraffic::freq_hz)) {
+                (Some(hz), Some(current)) => (hz - current).abs() > 100.0,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if changed {
+                if let Some(mut old) = traffic.take() {
+                    let mut old_events = Vec::new();
+                    old.finish(&mut old_events);
+                    handle_events(old_events, &mut summary, &mut wav, &mut audio_error);
+                }
+                if let Some(hz) = wanted {
+                    match DmrTraffic::new(info.sample_rate, info.center_freq, hz) {
+                        Ok(new) => {
+                            println!("Traffic    {:.4} MHz", hz / 1e6);
+                            traffic = Some(new);
+                        }
+                        Err(error) => {
+                            audio_error.get_or_insert_with(|| anyhow::anyhow!(error));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(traffic) = traffic.as_mut() {
+            let mut traffic_events = Vec::new();
+            traffic.process(&block[..n], &mut traffic_events);
+            handle_events(traffic_events, &mut summary, &mut wav, &mut audio_error);
+        }
         samples += n as u64;
     }
     rx.finish(&mut got);
     emit(&mut got, &mut summary);
     handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
+    if let Some(mut traffic) = traffic.take() {
+        let mut traffic_events = Vec::new();
+        traffic.finish(&mut traffic_events);
+        handle_events(traffic_events, &mut summary, &mut wav, &mut audio_error);
+    }
     if let Some(err) = audio_error {
         return Err(err);
     }
@@ -593,8 +699,12 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
 
 /// DMR from the audio of a discriminator in a 16-bit WAV.
 pub fn dmr_audio(path: &Path, options: &Options) -> Result<()> {
+    if options.learn {
+        bail!("--learn needs an IQ source, not discriminator audio");
+    }
     let (rate, audio) = read_wav(path).with_context(|| format!("reading {}", path.display()))?;
     let mut rx = DmrAudioReceiver::new(f64::from(rate), options.polarity)?;
+    rx.set_vocoder(Some(Box::new(AmbeNativeVocoder::new())));
     let wanted = options.duration_s.map_or(audio.len(), |s| {
         ((s * f64::from(rate)) as usize).min(audio.len())
     });
@@ -604,6 +714,9 @@ pub fn dmr_audio(path: &Path, options: &Options) -> Result<()> {
         rate,
         audio.len() as f64 / f64::from(rate)
     );
+    if let Some(table) = &options.table {
+        println!("Table      {table}");
+    }
     let mut got = Vec::new();
     let mut summary = Summary::default();
     let mut wav = options.wav_dir.as_deref().map(WavSummary::new);

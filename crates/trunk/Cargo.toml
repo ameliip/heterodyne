@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 heterodyne-core.workspace = true
 heterodyne-decoders.workspace = true
+heterodyne-dsp.workspace = true
 
 [lints]
 workspace = true

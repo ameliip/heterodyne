@@ -175,11 +175,13 @@ pub struct CallTracker {
     /// Slot 1, slot 2 and no slot.
     open: [Option<Open>; 3],
     last_short_lc: Option<String>,
-    /// Optional speech synthesizer (none in the default build: signalling only).
+    /// Optional speech synthesizer (the CLI and app install the native AMBE+2 vocoder).
     vocoder: Option<Box<dyn Vocoder>>,
     data: [Option<OpenData>; 3],
     mbc: [Option<OpenMbc>; 3],
     encrypted: [bool; 3],
+    /// PCM decoded in real time, for live playback while calls are still open.
+    live_pcm: Vec<f32>,
 }
 
 fn same_talk(a: &Lc, b: &Lc) -> bool {
@@ -314,6 +316,11 @@ impl CallTracker {
 
     pub fn has_vocoder(&self) -> bool {
         self.vocoder.is_some()
+    }
+
+    /// Takes the PCM decoded since the last call, for live playback.
+    pub fn take_pcm(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.live_pcm)
     }
 
     fn key(slot: Option<u8>) -> usize {
@@ -665,15 +672,27 @@ impl CallTracker {
                 }
             }
             _ if b.voice => {
+                // Embedded signalling also carries talker-alias blocks (FLCO outside the
+                // voice call opcodes): only a voice LC identifies the call and can replace
+                // it. Alias blocks must not split the call or mark it encrypted.
                 if let (Some(lc), Some(o)) = (&b.embedded_lc, &self.open[key])
-                    && o.call.lc.as_ref().is_some_and(|l| !same_talk(l, lc))
+                    && lc.is_voice()
+                    && o.call
+                        .lc
+                        .as_ref()
+                        .is_some_and(|l| l.is_voice() && !same_talk(l, lc))
                 {
                     self.close(key, CallEnd::Replaced, Some(t), out);
                 }
                 if self.open[key].is_none() {
                     self.open_call(key, b, t, None);
                 }
-                let Self { open, vocoder, .. } = self;
+                let Self {
+                    open,
+                    vocoder,
+                    live_pcm,
+                    ..
+                } = self;
                 let o = open[key].as_mut().expect("open");
                 o.last_s = t;
                 o.call.end_s = t;
@@ -685,12 +704,16 @@ impl CallTracker {
                     o.call.pi = true;
                 }
                 if o.call.lc.is_none()
-                    && let Some(lc) = b.embedded_lc
+                    && let Some(lc) = b.embedded_lc.filter(|l| l.is_voice())
                 {
                     o.call.lc = Some(lc);
                     o.call.lc_source = Some(LcSource::Embedded);
                 }
-                let encrypted_lc = o.call.lc.as_ref().is_some_and(|l| l.encrypted());
+                let encrypted_lc = o
+                    .call
+                    .lc
+                    .as_ref()
+                    .is_some_and(|l| l.is_voice() && l.encrypted());
                 if o.call.pi || encrypted_lc {
                     o.call.voice_state = VoiceState::Encrypted;
                     o.call.pcm.clear();
@@ -698,9 +721,10 @@ impl CallTracker {
                     let mut decoded = false;
                     for frame in frames {
                         if let Some(samples) = vocoder.decode(&frame.bits) {
-                            o.call
-                                .pcm
-                                .extend(samples.iter().map(|&s| f32::from(s) / 32768.0));
+                            let samples: Vec<f32> =
+                                samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                            o.call.pcm.extend_from_slice(&samples);
+                            live_pcm.extend_from_slice(&samples);
                             decoded = true;
                         }
                     }
@@ -735,6 +759,7 @@ impl CallTracker {
 #[cfg(test)]
 mod tests {
     use super::super::emb::Emb;
+    use super::super::lc::FLCO_GROUP_VOICE;
     use super::super::slot_type::SlotType;
     use super::super::voice::{VOICE_FRAME_SAMPLES, VoiceFrame};
     use super::*;
@@ -833,6 +858,61 @@ mod tests {
         assert!(call.pi);
         assert_eq!(call.voice_state, VoiceState::Encrypted);
         assert!(call.pcm.is_empty());
+    }
+
+    #[test]
+    fn talker_alias_blocks_do_not_split_or_encrypt_a_voice_call() {
+        let mut tracker = CallTracker::default();
+        tracker.set_vocoder(Some(Box::new(TestVocoder)));
+        let mut out = Vec::new();
+        let mut first = voice_burst(false);
+        first.embedded_lc = Some(Lc {
+            protect: false,
+            flco: FLCO_GROUP_VOICE,
+            fid: 0,
+            options: 0,
+            dst: 222,
+            src: 2233191,
+        });
+        tracker.push(
+            &Received {
+                at_s: 0.0,
+                burst: first,
+            },
+            &mut out,
+        );
+        // A talker-alias block arrives in the embedded signalling container with a
+        // non-voice FLCO and the encrypted bit set by the text bytes.
+        let mut alias = voice_burst(false);
+        alias.embedded_lc = Some(Lc {
+            protect: true,
+            flco: 4,
+            fid: 0,
+            options: 0x40,
+            dst: 4805939,
+            src: 4672834,
+        });
+        tracker.push(
+            &Received {
+                at_s: 0.24,
+                burst: alias,
+            },
+            &mut out,
+        );
+        // Audio is available live, before the call closes.
+        assert_eq!(tracker.take_pcm().len(), 6 * VOICE_FRAME_SAMPLES);
+        tracker.finish(&mut out);
+        let calls: Vec<Call> = out
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Call(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].voice_state, VoiceState::Decoded);
+        assert_eq!(calls[0].pcm.len(), 6 * VOICE_FRAME_SAMPLES);
+        assert_eq!(calls[0].lc.map(|l| l.dst), Some(222));
     }
 
     fn tokens(t: &[&str]) -> Vec<String> {

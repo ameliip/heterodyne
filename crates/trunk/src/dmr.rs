@@ -17,11 +17,12 @@ pub const DEFAULT_MAX_CHANNELS: usize = 4;
 /// A call with no grants for this long is considered over.
 pub const DEFAULT_TIMEOUT_S: f64 = 2.0;
 
-/// Error of a channel table update.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Error of a channel table update or of its textual form.
+#[derive(Debug, Clone, PartialEq)]
 pub enum DmrTableError {
     ZeroChannel,
     InvalidFrequency(f64),
+    Parse(String),
 }
 
 impl fmt::Display for DmrTableError {
@@ -29,6 +30,7 @@ impl fmt::Display for DmrTableError {
         match self {
             DmrTableError::ZeroChannel => write!(f, "DMR channel must be greater than zero"),
             DmrTableError::InvalidFrequency(hz) => write!(f, "invalid DMR channel frequency: {hz}"),
+            DmrTableError::Parse(message) => write!(f, "{message}"),
         }
     }
 }
@@ -57,6 +59,28 @@ impl DmrChannelTable {
     }
 
     /// A table for channels `start..start + count` at `base_hz + n * step_hz`.
+    /// Parses a table in the format `1=430.1000, 2=430.1125` (frequencies in MHz).
+    pub fn parse(text: &str) -> Result<DmrChannelTable, DmrTableError> {
+        let mut table = DmrChannelTable::new();
+        for item in text.split([',', ';', '\n']) {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let (channel, freq) = item.split_once('=').ok_or_else(|| {
+                DmrTableError::Parse(format!("invalid DMR entry: {item} (expected CHANNEL=MHz)"))
+            })?;
+            let channel: u16 = channel.trim().parse().map_err(|_| {
+                DmrTableError::Parse(format!("invalid DMR channel: {}", channel.trim()))
+            })?;
+            let mhz: f64 = freq.trim().parse().map_err(|_| {
+                DmrTableError::Parse(format!("invalid DMR frequency: {}", freq.trim()))
+            })?;
+            table.set(channel, mhz * 1e6)?;
+        }
+        Ok(table)
+    }
+
     pub fn linear(
         start: u16,
         count: usize,
@@ -103,6 +127,14 @@ impl DmrChannelTable {
     }
 }
 
+impl std::str::FromStr for DmrChannelTable {
+    type Err = DmrTableError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
 impl fmt::Display for DmrChannelTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
@@ -114,6 +146,59 @@ impl fmt::Display for DmrChannelTable {
             write!(f, "{channel}={:.4}", hz / 1e6)?;
         }
         Ok(())
+    }
+}
+
+/// Control channels closer than this are considered the same site profile.
+pub const SITE_MATCH_HZ: f64 = 6_250.0;
+
+/// Configuration and learned data of one DMR control channel (site profile).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmrSite {
+    pub name: String,
+    pub control_hz: f64,
+    /// User-locked channel table (wins over learned entries).
+    pub table: DmrChannelTable,
+    /// Frequencies learned automatically for this control channel.
+    pub learned: DmrChannelTable,
+    pub learn: bool,
+    pub color_code: Option<u8>,
+    pub network: Option<u16>,
+    pub site: Option<u8>,
+}
+
+impl DmrSite {
+    /// A profile keyed by control frequency with an empty table.
+    pub fn new(control_hz: f64) -> Self {
+        let name = if control_hz > 0.0 {
+            format!("{:.4} MHz", control_hz / 1e6)
+        } else {
+            "DMR site".to_string()
+        };
+        DmrSite {
+            name,
+            control_hz,
+            table: DmrChannelTable::new(),
+            learned: DmrChannelTable::new(),
+            learn: false,
+            color_code: None,
+            network: None,
+            site: None,
+        }
+    }
+
+    /// True when `hz` falls on this profile's control channel.
+    pub fn matches_control(&self, hz: f64) -> bool {
+        self.control_hz > 0.0 && (self.control_hz - hz).abs() <= SITE_MATCH_HZ
+    }
+
+    /// Explicit table plus learned entries (explicit wins).
+    pub fn effective_table(&self) -> DmrChannelTable {
+        let mut table = self.table.clone();
+        for (channel, hz) in self.learned.entries() {
+            if table.get(channel).is_none() && table.set(channel, hz).is_ok() {}
+        }
+        table
     }
 }
 
@@ -211,6 +296,9 @@ impl DmrTracker {
     }
 
     pub fn set_table(&mut self, table: DmrChannelTable) {
+        for call in self.calls.values_mut() {
+            call.freq_hz = table.get(call.channel);
+        }
         self.table = table;
     }
 
@@ -575,6 +663,10 @@ mod tests {
         let mut bad = DmrChannelTable::new();
         assert!(bad.set(0, 1.0).is_err());
         assert!(bad.set(1, f64::NAN).is_err());
+        let parsed = DmrChannelTable::parse("1=430.1000, 2=430.1125").unwrap();
+        assert_eq!(parsed.to_string(), "1=430.1000, 2=430.1125");
+        assert!(DmrChannelTable::parse("1").is_err());
+        assert!(DmrChannelTable::parse("0=430.1").is_err());
         let _ = CallEndInfo {
             source: 0,
             target: 0,

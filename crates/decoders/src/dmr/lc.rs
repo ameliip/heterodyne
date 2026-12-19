@@ -83,6 +83,12 @@ impl Lc {
         self.flco == FLCO_GROUP_VOICE
     }
 
+    /// A voice call link control (group or unit-to-unit), as opposed to an embedded
+    /// talker-alias block that shares the embedded signalling container.
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind(), LcKind::GroupVoice | LcKind::UnitToUnitVoice)
+    }
+
     pub fn emergency(&self) -> bool {
         self.options & 0x80 != 0
     }

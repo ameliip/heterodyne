@@ -221,17 +221,33 @@ pub struct DmrLogEntry {
 pub struct DmrReport {
     pub current: Option<DmrCallView>,
     pub calls: u64,
+    /// Bursts actually decoded from the control channel (0 while only tuned/waiting).
+    pub bursts: u64,
     pub tracked: Vec<DmrCallView>,
     pub selected: Option<u16>,
     pub system_id: Option<u16>,
     pub site_id: Option<u8>,
     pub last_csbk: Option<String>,
     pub csbk_count: u64,
+    pub short_lc_count: u64,
     pub table: Vec<(u16, Option<f64>)>,
+    pub explicit_table: Vec<(u16, f64)>,
+    pub learned_table: Vec<(u16, f64)>,
+    pub learn: bool,
+    pub site_name: String,
+    pub control_hz: f64,
+    pub color_code: Option<u8>,
+    pub network: Option<u16>,
     pub log: Vec<DmrLogEntry>,
 }
 
 impl DmrReport {
+    /// True when the receiver heard trunking signalling (CSBK or Short LC), not just a
+    /// direct-mode voice call.
+    pub fn is_trunked_control(&self) -> bool {
+        self.csbk_count > 0 || self.short_lc_count > 0
+    }
+
     pub fn header(&self) -> String {
         match self.tracked.len() {
             0 => "DMR calls   waiting for grants".to_string(),

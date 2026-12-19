@@ -38,11 +38,11 @@ impl TrunkingView {
     /// forward commands.
     pub(crate) fn render(
         workspace: &mut Workspace,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Div {
         if workspace.vfos[workspace.active].dmr {
-            return render_dmr(workspace, cx);
+            return render_dmr(workspace, window, cx);
         }
         if workspace.vfos[workspace.active].edacs {
             return render_edacs(workspace, cx);
@@ -1662,7 +1662,14 @@ fn edacs_log_panel(ws: &Workspace) -> Div {
     )
 }
 
-fn render_dmr(workspace: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
+fn render_dmr(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> Div {
+    if workspace.dmr_input_dirty {
+        let text = workspace.dmr_table_text.clone();
+        workspace.dmr_input_dirty = false;
+        workspace
+            .dmr_table_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
     let ws = workspace;
     div()
         .flex()
@@ -1683,7 +1690,7 @@ fn render_dmr(workspace: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                         .flex_1()
                         .gap_2()
                         .child(dmr_calls_panel(ws, cx).flex_grow(1.4))
-                        .child(dmr_site_panel(ws).flex_grow(1.0)),
+                        .child(dmr_site_panel(ws, cx).flex_grow(1.0)),
                 )
                 .child(dmr_log_panel(ws).flex_1()),
         )
@@ -1835,9 +1842,49 @@ fn dmr_call_row(call: &crate::dmr::DmrCallView, cx: &mut Context<Workspace>) -> 
     )
 }
 
-fn dmr_site_panel(ws: &Workspace) -> Div {
+fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     let report = ws.dmr_report.as_ref().cloned().unwrap_or_default();
     let mut body = Vec::new();
+    if !ws.dmr_sites.is_empty() {
+        let selected = ws.dmr_selected;
+        let tabs = ws
+            .dmr_sites
+            .iter()
+            .enumerate()
+            .map(|(index, site)| {
+                let freq_label = format!("{:.4} MHz", site.control_hz / 1e6);
+                let label = if site.control_hz <= 0.0 || site.name == freq_label {
+                    site.name.clone()
+                } else {
+                    format!("{} · {}", site.name, freq_label)
+                };
+                let active = index == selected;
+                div()
+                    .id(SharedString::from(format!("dmr-site-{index}")))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT } else { GRID }))
+                    .bg(rgb(if active { 0x3a1f1d } else { BACKGROUND }))
+                    .cursor_pointer()
+                    .text_sm()
+                    .child(label)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.select_dmr_site(index, window, cx);
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        body.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .px_3()
+                .pt_2()
+                .children(tabs),
+        );
+    }
     if let Some(system) = report.system_id {
         body.push(kv("System", format!("{system:04X}"), TEXT));
     }
@@ -1848,6 +1895,60 @@ fn dmr_site_panel(ws: &Workspace) -> Div {
     if let Some(last) = &report.last_csbk {
         body.push(kv("Last", last.clone(), TEXT_DIM));
     }
+    let input = ws.dmr_table_input.clone();
+    let learn = ws.dmr_learn;
+    body.push(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pt_2()
+            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child("CH / MHz"))
+            .child(
+                Input::new(&input)
+                    .id("dmr-channel-map")
+                    .flex_1()
+                    .bg(rgb(BACKGROUND))
+                    .border_color(rgb(GRID)),
+            )
+            .child(button(
+                "dmr-channel-apply",
+                "Apply",
+                false,
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    view.apply_dmr_table(cx);
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "dmr-learn-toggle",
+                if learn { "Learn on" } else { "Learn off" },
+                learn,
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    view.toggle_dmr_learn();
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "dmr-site-save",
+                "Save site",
+                false,
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    view.save_dmr_site();
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "dmr-site-delete",
+                "Delete",
+                false,
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    view.remove_dmr_site();
+                    cx.notify();
+                }),
+            )),
+    );
     for (channel, freq) in &report.table {
         let freq = freq.map_or_else(|| "---".to_string(), |hz| format!("{:.4} MHz", hz / 1e6));
         body.push(row(format!("CH {channel:>2}  {freq}")));

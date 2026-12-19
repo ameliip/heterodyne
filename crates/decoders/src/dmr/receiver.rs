@@ -368,13 +368,18 @@ impl DmrReceiver {
         self.core.decoder.inverted()
     }
 
-    /// Installs an optional AMBE+2 vocoder; `None` leaves the default signalling-only state.
+    /// Installs an optional AMBE+2 vocoder; `None` leaves the signalling-only state.
     pub fn set_vocoder(&mut self, vocoder: Option<Box<dyn Vocoder>>) {
         self.core.calls.set_vocoder(vocoder);
     }
 
     pub fn has_vocoder(&self) -> bool {
         self.core.calls.has_vocoder()
+    }
+
+    /// Takes the PCM decoded since the last call, for live playback.
+    pub fn take_pcm(&mut self) -> Vec<f32> {
+        self.core.calls.take_pcm()
     }
 }
 
@@ -449,6 +454,11 @@ impl DmrAudioReceiver {
 
     pub fn has_vocoder(&self) -> bool {
         self.core.calls.has_vocoder()
+    }
+
+    /// Takes the PCM decoded since the last call, for live playback.
+    pub fn take_pcm(&mut self) -> Vec<f32> {
+        self.core.calls.take_pcm()
     }
 }
 

@@ -1,19 +1,19 @@
 //! DMR on a VFO of the engine: the receiver, the per-call voice buffer and the decode events.
-//! The default build has no AMBE+2 vocoder: calls are reported with the explicit
-//! signalling-only state and no PCM is invented. When a vocoder is installed (future opt-in
-//! adapter) its 8 kHz PCM is resampled to the engine rate and buffered per call, like TETRA
-//! and EDACS.
+//! The native pure-Rust AMBE+2 vocoder synthesizes 8 kHz PCM, resampled to the engine rate and
+//! buffered per call, like TETRA and EDACS.
 
 use std::collections::BTreeSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use heterodyne_core::Cf32;
 use heterodyne_decoders::dmr::{
-    DEFAULT_BANDWIDTH_HZ, DmrReceiver, Event as DmrEvent, Polarity, VOICE_RATE, VoiceState,
+    AmbeNativeVocoder, DEFAULT_BANDWIDTH_HZ, DmrReceiver, Event as DmrEvent, Polarity, VOICE_RATE,
 };
 use heterodyne_dsp::AUDIO_RATE;
 use heterodyne_dsp::resample::Resampler;
-use heterodyne_trunk::{DmrAction, DmrCall, DmrChannelTable, DmrTracker};
+use heterodyne_trunk::{
+    DmrAction, DmrCall, DmrChannelTable, DmrLearnerScanner, DmrSite, DmrTracker, DmrTraffic,
+};
 
 use crate::dmr::{DmrCallView, DmrLogEntry, DmrReport, DmrStatus, event as dmr_event};
 use crate::events::Event;
@@ -36,7 +36,7 @@ fn unix_s() -> u64 {
 }
 
 /// Per-call voice buffer: 8 kHz PCM decoded from DMR calls is resampled to [`AUDIO_RATE`]
-/// and kept until played. With the default signalling-only build it stays empty.
+/// and kept until played.
 struct VoiceBuffer {
     resampler: Resampler,
     pcm8: Vec<f32>,
@@ -75,6 +75,12 @@ impl VoiceBuffer {
         out[n..].fill(0.0);
         self.pending.drain(..n);
     }
+
+    fn clear(&mut self) {
+        self.pcm8.clear();
+        self.resampled.clear();
+        self.pending.clear();
+    }
 }
 
 /// DMR decoding in flight on the channel of a VFO.
@@ -84,6 +90,7 @@ pub struct DmrRun {
     sample_rate: f64,
     load: f32,
     calls: u64,
+    short_lc_count: u64,
     current: Option<DmrCallView>,
     voice: VoiceBuffer,
     closed: bool,
@@ -96,19 +103,31 @@ pub struct DmrRun {
     elapsed_s: f64,
     followed_freq_hz: Option<f64>,
     log: Vec<DmrLogEntry>,
+    /// Site profile (control frequency, explicit/learned tables, metadata).
+    site: DmrSite,
+    /// Wideband traffic scanner used by learn mode.
+    scanner: DmrLearnerScanner,
+    /// Receiver tuned to the effective traffic frequency, when a call is followed.
+    traffic: Option<DmrTraffic>,
 }
 
 impl DmrRun {
-    pub fn start(sample_rate: f64, offset_hz: f64) -> Result<DmrRun, String> {
-        let rx = DmrReceiver::new(sample_rate, offset_hz, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
+    pub fn start(sample_rate: f64, offset_hz: f64, site: DmrSite) -> Result<DmrRun, String> {
+        let mut rx = DmrReceiver::new(sample_rate, offset_hz, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
             .map_err(|e| format!("DMR not started: {e}"))?;
-        let table = DmrChannelTable::linear(1, 16, 450_000_000.0, 12_500.0).unwrap_or_default();
+        rx.set_vocoder(Some(Box::new(AmbeNativeVocoder::new())));
+        let mut scanner = DmrLearnerScanner::new();
+        scanner.set_known(site.table.clone());
+        scanner.seed_learned(site.learned.clone());
+        scanner.set_color_code(site.color_code);
+        let table = site.effective_table();
         Ok(DmrRun {
             rx,
             offset_hz,
             sample_rate,
             load: 0.0,
             calls: 0,
+            short_lc_count: 0,
             current: None,
             voice: VoiceBuffer::new(),
             closed: false,
@@ -120,6 +139,9 @@ impl DmrRun {
             elapsed_s: 0.0,
             followed_freq_hz: None,
             log: Vec::new(),
+            site,
+            scanner,
+            traffic: None,
         })
     }
 
@@ -127,11 +149,56 @@ impl DmrRun {
         self.offset_hz
     }
 
-    /// Replaces the channel table used to map grants to traffic frequencies.
+    pub fn site(&self) -> &DmrSite {
+        &self.site
+    }
+
+    /// Replaces the site profile (explicit table, learned entries, metadata and learn flag).
+    pub fn set_site(&mut self, site: DmrSite) {
+        if self.site == site {
+            return;
+        }
+        let mut site = site;
+        if site.learned.is_empty() && self.site.learn && !self.site.learned.is_empty() {
+            site.learned = self.site.learned.clone();
+        }
+        if self.site == site {
+            return;
+        }
+        let table_changed = self.site.table != site.table || self.site.learned != site.learned;
+        self.site = site;
+        self.scanner.set_known(self.site.table.clone());
+        self.scanner.seed_learned(self.site.learned.clone());
+        self.scanner.set_color_code(self.site.color_code);
+        if table_changed {
+            self.sync_effective_table();
+            self.selected = None;
+        }
+    }
+
+    /// Legacy helper: replaces the explicit table of the current profile.
     #[allow(dead_code)]
     pub fn set_table(&mut self, table: DmrChannelTable) {
-        self.tracker.set_table(table);
-        self.selected = None;
+        let mut site = self.site.clone();
+        site.table = table;
+        self.set_site(site);
+    }
+
+    /// Enables or disables learning the channel table from traffic.
+    #[allow(dead_code)]
+    pub fn set_learn(&mut self, learn: bool) {
+        let mut site = self.site.clone();
+        site.learn = learn;
+        self.set_site(site);
+    }
+
+    fn sync_effective_table(&mut self) {
+        let effective = self
+            .scanner
+            .learner()
+            .merged(&self.site.table)
+            .unwrap_or_else(|_| self.site.table.clone());
+        self.tracker.set_table(effective);
     }
 
     pub fn table(&self) -> &DmrChannelTable {
@@ -254,16 +321,39 @@ impl DmrRun {
         match event {
             DmrEvent::Call(call) => {
                 self.calls += 1;
-                if call.voice_state == VoiceState::Decoded {
-                    self.voice.push_pcm(&call.pcm);
-                }
                 let view = DmrCallView::from_call(call);
                 self.push_log(call.start_s, view.line());
                 self.current = Some(view);
             }
             DmrEvent::Csbk(c) => {
+                if let Some(color_code) = c.color_code {
+                    self.site.color_code = Some(color_code);
+                    self.scanner.set_color_code(self.site.color_code);
+                }
                 if self.tracker.push(c, actions) {
                     self.push_log(c.at_s, format!("CSBK {}", c.csbk.describe()));
+                }
+                self.site.network = self.tracker.system_id();
+                self.site.site = self.tracker.site_id();
+                if self.site.learn {
+                    let unmapped: Vec<_> = self
+                        .tracker
+                        .calls()
+                        .filter(|call| call.freq_hz.is_none())
+                        .map(|call| {
+                            (
+                                call.channel,
+                                call.timeslot,
+                                call.target,
+                                call.source,
+                                call.last_s,
+                            )
+                        })
+                        .collect();
+                    for (channel, timeslot, target, source, at_s) in unmapped {
+                        self.scanner
+                            .observe_grant(channel, timeslot, target, source, at_s);
+                    }
                 }
             }
             DmrEvent::Data(data) => {
@@ -275,7 +365,12 @@ impl DmrRun {
                     format!("MBC {} CRC {}", mbc.header.describe(), mbc.blocks.len()),
                 );
             }
-            DmrEvent::ShortLc { .. } => {}
+            DmrEvent::ShortLc { slc, .. } => {
+                // Only system/trunking Short LC types, not null/activity SLC of a repeater.
+                if matches!(slc.slco, 2 | 3 | 9 | 0xA) {
+                    self.short_lc_count += 1;
+                }
+            }
         }
         out.push(dmr_event(event, freq_hz, now));
     }
@@ -285,8 +380,30 @@ impl DmrRun {
         self.received.clear();
         self.rx.process(block, &mut self.received);
         self.received.clear();
+        if self.site.learn {
+            self.scanner.process(
+                self.sample_rate,
+                block,
+                center_freq,
+                self.offset_hz,
+                self.elapsed_s,
+            );
+            let changed = self.scanner.take_learned();
+            for (channel, hz) in changed {
+                self.push_log(
+                    self.elapsed_s,
+                    format!("Learned CH {channel} = {:.4} MHz", hz / 1e6),
+                );
+            }
+            let learned = self.scanner.learner().table().clone();
+            if learned != self.site.learned {
+                self.site.learned = learned;
+                self.sync_effective_table();
+            }
+        }
         let block_s = block.len() as f64 / self.sample_rate.max(f64::EPSILON);
         self.drain(center_freq + self.offset_hz, out);
+        self.sync_traffic(block, center_freq, out);
         self.elapsed_s += block_s;
         let used = start.elapsed().as_secs_f64() / block_s.max(f64::EPSILON);
         self.load = 0.9 * self.load + 0.1 * used as f32;
@@ -298,8 +415,84 @@ impl DmrRun {
         for event in self.rx.take_events() {
             self.handle_event(&event, freq_hz, now, out, &mut actions);
         }
+        let pcm = self.rx.take_pcm();
+        if !pcm.is_empty() {
+            self.voice.push_pcm(&pcm);
+        }
         self.tracker.advance(self.elapsed_s, &mut actions);
         self.apply_actions(&actions);
+    }
+
+    fn sync_traffic(&mut self, block: &[Cf32], center_freq: f64, out: &mut Vec<Event>) {
+        let wanted = self.effective().and_then(|id| {
+            self.tracker
+                .calls()
+                .find(|call| call_id(call) == id && call.playable())
+                .and_then(|call| call.freq_hz.map(|hz| (call.channel, call.timeslot, hz)))
+        });
+        let current = self.traffic.as_ref().map(DmrTraffic::freq_hz);
+        let changed = match (wanted, current) {
+            (Some((_, _, hz)), Some(cur)) => (hz - cur).abs() > 100.0,
+            (Some(_), None) => true,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        let now = unix_s();
+        if changed {
+            if let Some(mut old) = self.traffic.take() {
+                let mut events = Vec::new();
+                old.finish(&mut events);
+                self.handle_traffic_events(events, old.freq_hz(), now, out);
+                self.followed_freq_hz = None;
+            }
+            self.voice.clear();
+            if let Some((channel, timeslot, freq_hz)) = wanted {
+                match DmrTraffic::new(self.sample_rate, center_freq, freq_hz) {
+                    Ok(traffic) => {
+                        self.push_log(
+                            self.elapsed_s,
+                            format!(
+                                "Traffic CH {channel} TS{timeslot} = {:.4} MHz",
+                                freq_hz / 1e6
+                            ),
+                        );
+                        self.traffic = Some(traffic);
+                        self.followed_freq_hz = Some(freq_hz);
+                    }
+                    Err(error) => self.push_log(self.elapsed_s, error),
+                }
+            }
+        }
+        if let Some(traffic) = self.traffic.as_mut() {
+            let mut events = Vec::new();
+            traffic.process(block, &mut events);
+            let pcm = traffic.take_pcm();
+            if !pcm.is_empty() {
+                self.voice.push_pcm(&pcm);
+            }
+            let freq = traffic.freq_hz();
+            self.handle_traffic_events(events, freq, now, out);
+        }
+    }
+
+    fn handle_traffic_events(
+        &mut self,
+        events: Vec<DmrEvent>,
+        freq_hz: f64,
+        now: u64,
+        out: &mut Vec<Event>,
+    ) {
+        for event in &events {
+            if let DmrEvent::Call(call) = event {
+                self.calls += 1;
+                let view = DmrCallView::from_call(call);
+                self.push_log(call.start_s, format!("Traffic {}", view.line()));
+                self.current = Some(view);
+            }
+        }
+        for event in &events {
+            out.push(dmr_event(event, freq_hz, now));
+        }
     }
 
     pub fn finish(&mut self, center_freq: f64, out: &mut Vec<Event>) {
@@ -311,6 +504,16 @@ impl DmrRun {
         self.rx.finish(&mut self.received);
         self.received.clear();
         self.drain(center_freq + self.offset_hz, out);
+        if let Some(mut traffic) = self.traffic.take() {
+            let mut events = Vec::new();
+            traffic.finish(&mut events);
+            let pcm = traffic.take_pcm();
+            if !pcm.is_empty() {
+                self.voice.push_pcm(&pcm);
+            }
+            let freq = traffic.freq_hz();
+            self.handle_traffic_events(events, freq, unix_s(), out);
+        }
     }
 
     /// Replaces the VFO audio with the decoded DMR voice when available; otherwise silence.
@@ -339,6 +542,8 @@ impl DmrRun {
 
     pub fn report(&self) -> DmrReport {
         let selected = self.effective();
+        let stats = self.rx.stats();
+        let bursts = stats.data + stats.voice + stats.voice_tracked + stats.voice_missed;
         let tracked = self
             .tracker
             .calls()
@@ -355,17 +560,26 @@ impl DmrRun {
         DmrReport {
             current: self.current.clone(),
             calls: self.calls,
+            bursts,
             tracked,
             selected,
             system_id: self.tracker.system_id(),
             site_id: self.tracker.site_id(),
             last_csbk: self.tracker.last_csbk().map(str::to_string),
             csbk_count: self.tracker.csbk_count(),
+            short_lc_count: self.short_lc_count,
             table: self
                 .table()
                 .entries()
                 .map(|(channel, hz)| (channel, Some(hz)))
                 .collect(),
+            explicit_table: self.site.table.entries().collect(),
+            learned_table: self.site.learned.entries().collect(),
+            learn: self.site.learn,
+            site_name: self.site.name.clone(),
+            control_hz: self.site.control_hz,
+            color_code: self.site.color_code,
+            network: self.site.network,
             log: self.log.clone(),
         }
     }
@@ -380,6 +594,7 @@ pub fn sync_dmr(
     sample_rate: f64,
     offset_hz: f64,
     center_freq: f64,
+    site: DmrSite,
     out: &mut Vec<Event>,
 ) -> Option<String> {
     let moved = run
@@ -396,7 +611,7 @@ pub fn sync_dmr(
     if run.is_some() {
         return None;
     }
-    match DmrRun::start(sample_rate, offset_hz) {
+    match DmrRun::start(sample_rate, offset_hz, site) {
         Ok(new) => {
             *run = Some(new);
             None
@@ -417,7 +632,9 @@ mod tests {
         let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
         let mut reader = Reader::open(&out.meta).unwrap();
         let fs = reader.sample_rate();
-        let mut run = DmrRun::start(fs, -75_000.0).unwrap();
+        let mut site = DmrSite::new(450_425_000.0);
+        site.table = DmrChannelTable::parse("1=450.0000, 2=450.0125").unwrap();
+        let mut run = DmrRun::start(fs, -75_000.0, site).unwrap();
         let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
         let mut events = Vec::new();
         loop {
@@ -431,6 +648,8 @@ mod tests {
         assert!(!events.is_empty());
 
         let report = run.report();
+        assert!(report.bursts > 0);
+        assert!(report.is_trunked_control());
         assert_eq!(report.csbk_count, 2);
         assert!(report.last_csbk.is_some());
         assert_eq!(report.tracked.len(), 2);
@@ -481,5 +700,85 @@ mod tests {
         assert!(!locked.hold);
         assert!(locked.lockout);
         assert_eq!(locked.priority, 9);
+    }
+
+    #[test]
+    fn dmr_site_learns_traffic_frequency_and_plays_traffic_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = heterodyne_sim::Scenario::from_toml(
+            r#"
+name = "dmr-app-learn"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 1.2
+seed = 47
+noise_dbfs = -50.0
+
+[[signals]]
+label = "dmr-cc"
+offset_hz = -75000.0
+level_dbfs = -35.0
+start_s = 0.05
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1"]
+slot2 = ["idle"]
+
+[[signals]]
+label = "dmr-traffic"
+offset_hz = 75000.0
+level_dbfs = -35.0
+start_s = 0.2
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["voice=100,22", "voice=100,22", "voice=100,22"]
+slot2 = ["idle"]
+"#,
+        )
+        .unwrap();
+        let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
+        let mut reader = Reader::open(&out.meta).unwrap();
+        let fs = reader.sample_rate();
+        let mut site = DmrSite::new(450_425_000.0);
+        site.learn = true;
+        let mut run = DmrRun::start(fs, -75_000.0, site).unwrap();
+        let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
+        let mut events = Vec::new();
+        let mut pcm = Vec::new();
+        loop {
+            let n = reader.read(&mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            run.process(&block[..n], 450_500_000.0, &mut events);
+            let mut audio = vec![0.0f32; 1024];
+            run.audio(&mut audio);
+            pcm.extend_from_slice(&audio);
+        }
+        run.finish(450_500_000.0, &mut events);
+        let report = run.report();
+        assert!(
+            report
+                .learned_table
+                .iter()
+                .any(|(ch, hz)| *ch == 1 && (*hz - 450_575_000.0).abs() < 5_000.0),
+            "{:?}",
+            report.learned_table
+        );
+        assert!(
+            run.status()
+                .followed_freq_hz
+                .is_some_and(|hz| (hz - 450_575_000.0).abs() < 5_000.0),
+            "{:?}",
+            run.status().followed_freq_hz
+        );
+        assert!(pcm.iter().any(|s| s.abs() > 0.001));
+        assert!(!events.is_empty());
     }
 }

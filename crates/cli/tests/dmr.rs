@@ -95,7 +95,7 @@ fn dmr_prints_bursts_and_summary() {
 }
 
 #[test]
-fn dmr_wav_reports_the_signalling_only_state_without_writing_files() {
+fn dmr_wav_writes_the_native_ambe_voice_of_each_call() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap();
     ok(&["sim", "--preset", "dmr", "--out", d]);
@@ -110,18 +110,98 @@ fn dmr_wav_reports_the_signalling_only_state_without_writing_files() {
         wav_dir.to_str().unwrap(),
     ]);
     assert!(
-        stdout.contains("codec not enabled (signalling only)"),
+        stdout.contains(&format!("Audio      1 calls in {}", wav_dir.display())),
         "{stdout}"
     );
-    assert!(stdout.contains("no WAV written"), "{stdout}");
     assert!(stdout.contains("Voice      36 frames"), "{stdout}");
-    assert!(
-        !wav_dir.exists()
-            || std::fs::read_dir(&wav_dir)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(true),
-        "no WAV file expected without a vocoder"
-    );
+    let (rate, samples) = heterodyne_core::wav::read_wav(&wav_dir.join("call_1.wav")).unwrap();
+    assert_eq!(rate, 8_000);
+    assert_eq!(samples.len(), 36 * 160);
+    assert!(samples.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn dmr_learn_discovers_a_traffic_channel_and_accepts_an_explicit_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let scenario = r#"
+name = "dmr-learn"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 1.2
+seed = 47
+noise_dbfs = -50.0
+
+[[signals]]
+label = "dmr-cc"
+offset_hz = -75000.0
+level_dbfs = -35.0
+start_s = 0.05
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1"]
+slot2 = ["idle"]
+short_lc = "sys"
+net = 7
+site = 2
+
+[[signals]]
+label = "dmr-traffic"
+offset_hz = 75000.0
+level_dbfs = -35.0
+start_s = 0.2
+
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["voice=100,22", "voice=100,22", "voice=100,22"]
+slot2 = ["idle"]
+"#;
+    let scenario_path = dir.path().join("learn.toml");
+    std::fs::write(&scenario_path, scenario).unwrap();
+    let out_dir = dir.path().join("rec");
+    ok(&[
+        "sim",
+        "--scenario",
+        scenario_path.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    let rec = dir.path().join("rec").join("dmr-learn");
+    let wav_dir = dir.path().join("voice");
+    let stdout = ok(&[
+        "dmr",
+        rec.to_str().unwrap(),
+        "--channel",
+        "450.425M",
+        "--table",
+        "2=450.5000",
+        "--learn",
+        "--wav",
+        wav_dir.to_str().unwrap(),
+    ]);
+    assert!(stdout.contains("Table      2=450.5000"), "{stdout}");
+    let learned = stdout
+        .lines()
+        .find(|line| line.starts_with("Learned"))
+        .unwrap_or_else(|| panic!("no learned channel in output:\n{stdout}"));
+    assert!(learned.contains("CH 1"), "{learned}");
+    let mhz: f64 = learned
+        .split_whitespace()
+        .nth_back(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((mhz - 450.575).abs() < 0.005, "{learned}");
+    assert!(stdout.contains("Traffic    "), "{stdout}");
+    assert!(stdout.contains("Audio      "), "{stdout}");
+    let (rate, samples) = heterodyne_core::wav::read_wav(&wav_dir.join("call_1.wav")).unwrap();
+    assert_eq!(rate, 8_000);
+    assert!(!samples.is_empty());
+    assert!(samples.iter().all(|s| s.is_finite()));
 }
 
 #[test]
