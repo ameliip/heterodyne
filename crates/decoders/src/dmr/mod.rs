@@ -12,9 +12,9 @@
 //! The 216 voice bits of the A-F bursts are de-interleaved and decoded (`voice`) into three
 //! AMBE+2 49-bit payloads per burst, with their Golay error count and the encrypted flag from
 //! the EMB; native pure-Rust AMBE+2 speech synthesis is provided by [`AmbeNativeVocoder`].
-//!
-//! Not done yet (later stages): the actual data bursts (header, rate 1/2, 3/4,
-//! PI header).
+//! Data bursts are decoded too: PI header, data header (all formats), USBD, multi-block CSBK
+//! headers/continuations, and rate 1/2, 3/4 and 1 data blocks; clear application payloads
+//! (text/SMS, UDT, defined short data, GPS/NMEA, LRRP and telemetry) become structured events.
 
 pub mod ambe_native;
 mod apps;

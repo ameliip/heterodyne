@@ -45,6 +45,8 @@ pub struct DataPacket {
     pub dst: u32,
     pub blocks: u8,
     pub emergency: bool,
+    /// Manufacturer ID, for [`PacketKind::Proprietary`] headers.
+    pub mfid: Option<u8>,
     pub payload: Vec<u8>,
     pub text: Option<String>,
     pub corrected: u32,

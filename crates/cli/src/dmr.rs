@@ -253,6 +253,23 @@ fn print_event(e: &Event) {
 
 fn print_data(d: &DataEvent) {
     match d {
+        DataEvent::Data(p) if p.kind == heterodyne_decoders::dmr::PacketKind::Proprietary => {
+            println!(
+                "{:9.4} s  {:<3}  {}  DATA  CC {:>2}  proprietary  SAP {}  MFID 0x{:02X}  {} bytes  {}",
+                p.at_s,
+                p.station.label(),
+                slot_label(p.slot),
+                p.color_code.map_or("?".into(), |cc| cc.to_string()),
+                p.sap,
+                p.mfid.unwrap_or(0),
+                p.payload.len(),
+                p.payload
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        }
         DataEvent::Data(p) => println!(
             "{:9.4} s  {:<3}  {}  DATA  CC {:>2}  {}  to {} from {}  SAP {}  {} blocks  {} bytes{}",
             p.at_s,

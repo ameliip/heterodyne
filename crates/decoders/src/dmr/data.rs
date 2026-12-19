@@ -379,6 +379,10 @@ pub fn decode_data_header_bits(bits: &[u8; 96]) -> Option<DataHeader> {
         }
         DataFormat::Proprietary => {
             h.sap = b(0) >> 4;
+            h.group = false;
+            h.response_requested = false;
+            h.dst = 0;
+            h.src = 0;
             h.mfid = Some(b(1));
             let mut data = [0u8; 6];
             data.copy_from_slice(&bytes[2..8]);
@@ -725,6 +729,33 @@ mod tests {
         let mut bad = block.clone();
         bad.raw[5] ^= 1;
         assert!(bad.confirmed().is_none());
+    }
+
+    #[test]
+    fn proprietary_header_exposes_mfid_and_manufacturer_data_without_addresses() {
+        let bytes = [0x4F, 0x68, 0x51, 0x02, 0x00, 0x00, 0x4B, 0x60, 0x00, 0x00];
+        let mut bits = [0u8; 96];
+        for (i, byte) in bytes.iter().enumerate() {
+            for k in 0..8 {
+                bits[i * 8 + k] = (byte >> (7 - k)) & 1;
+            }
+        }
+        let crc = crc_ccitt(&bits[..80]) ^ MASK_DATA_HEADER;
+        for (k, bit) in crc.to_be_bytes().iter().enumerate() {
+            for j in 0..8 {
+                bits[80 + k * 8 + j] = (bit >> (7 - j)) & 1;
+            }
+        }
+        let header = decode_data_header_bits(&bits).expect("valid header");
+        assert_eq!(header.format, DataFormat::Proprietary);
+        assert_eq!(header.sap, 4);
+        assert_eq!(header.mfid, Some(0x68));
+        assert_eq!(
+            header.manufacturer_data,
+            Some([0x51, 0x02, 0x00, 0x00, 0x4B, 0x60])
+        );
+        assert_eq!((header.dst, header.src), (0, 0));
+        assert_eq!(header.to_bytes(), bytes);
     }
 
     #[test]

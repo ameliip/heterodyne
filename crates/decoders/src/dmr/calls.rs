@@ -238,6 +238,7 @@ fn emit_packet(
         dst: header.dst,
         blocks: header.blocks,
         emergency: header.emergency,
+        mfid: header.mfid,
         payload,
         text: text.clone(),
         corrected,
@@ -1165,6 +1166,62 @@ mod tests {
         assert_eq!(packets[3].blocks, 3);
         assert_eq!(packets[4].blocks, 3);
         assert_eq!(packets[5].blocks, 4);
+    }
+
+    #[test]
+    fn proprietary_packet_keeps_mfid_and_does_not_invent_addresses() {
+        let header = DataHeader {
+            format: DataFormat::Proprietary,
+            group: false,
+            response_requested: false,
+            sap: 4,
+            pad_octet_count: 0,
+            dst: 0,
+            src: 0,
+            fmf: false,
+            blocks: 0,
+            ns: None,
+            resync: false,
+            fsn: 0,
+            udt_format: None,
+            emergency: false,
+            appended_blocks: 0,
+            pad_nibbles: 0,
+            protect: false,
+            opcode: None,
+            defined_data: None,
+            response_class: None,
+            response_type: None,
+            response_status: None,
+            source_port: None,
+            destination_port: None,
+            sarq: false,
+            status_precoded: None,
+            mfid: Some(0x68),
+            manufacturer_data: Some([0x51, 0x02, 0x00, 0x00, 0x4B, 0x60]),
+        };
+        let mut out = Vec::new();
+        emit_packet(
+            &voice_burst(false),
+            1.0,
+            &header,
+            PacketKind::Proprietary,
+            header.manufacturer_data.unwrap().to_vec(),
+            5,
+            &mut out,
+        );
+        let packet = out
+            .iter()
+            .find_map(|event| match event {
+                Event::Data(DataEvent::Data(packet)) => Some(packet),
+                _ => None,
+            })
+            .expect("proprietary packet");
+        assert_eq!(packet.kind, PacketKind::Proprietary);
+        assert_eq!(packet.mfid, Some(0x68));
+        assert_eq!((packet.dst, packet.src), (0, 0));
+        assert_eq!(packet.payload, [0x51, 0x02, 0x00, 0x00, 0x4B, 0x60]);
+        assert_eq!(packet.corrected, 5);
     }
 
     #[test]

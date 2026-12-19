@@ -360,6 +360,34 @@ pub fn event(event: &DmrEvent, freq_hz: f64, unix_s: u64) -> Event {
             content: String::new(),
             notes: String::new(),
         },
+        DmrEvent::Data(DataEvent::Data(p))
+            if p.kind == heterodyne_decoders::dmr::PacketKind::Proprietary =>
+        {
+            Event {
+                unix_s,
+                freq_hz,
+                protocol: "DMR",
+                detail: "data proprietary".to_string(),
+                text: format!(
+                    "{:.2} s  SAP {}  MFID 0x{:02X}  {} bytes  {}",
+                    p.at_s,
+                    p.sap,
+                    p.mfid.unwrap_or(0),
+                    p.payload.len(),
+                    p.payload
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+                content: String::new(),
+                notes: if p.corrected > 0 {
+                    format!("{} bits corrected", p.corrected)
+                } else {
+                    String::new()
+                },
+            }
+        }
         DmrEvent::Data(DataEvent::Data(p)) => Event {
             unix_s,
             freq_hz,
