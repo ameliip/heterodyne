@@ -734,7 +734,12 @@ $ heterodyne ism out/ism --pulses --duration 1.5
 ## dmr
 
 Reads DMR Tier I/II from IQ or from FM discriminator audio: bursts, slot types, CACH/Short LC,
-voice headers and terminators, CSBK, embedded LC; prints calls and a summary.
+voice headers and terminators, CSBK (standard, Tier III, Connect Plus, Capacity Plus), embedded
+LC, data headers and data blocks (PI header, formats, USBD, MBC and rate 1/2, 3/4, 1). Clear
+application payloads are decoded too: text/SMS (ISO-8, ISO-7, UTF-16BE, defined short data),
+GPS/NMEA, LRRP and telemetry (`DATA`, `SMS`, `GPS`, `LRRP`, `TELEM`, `MBC`). Proprietary data
+headers show `SAP`, `MFID` and the raw payload in hex. Voice is synthesized with the built-in
+pure-Rust AMBE+2 3600x2450 vocoder and can be saved per call as 8 kHz WAV.
 
 ```
 heterodyne dmr [OPTIONS] <SOURCE>
@@ -747,8 +752,20 @@ heterodyne dmr [OPTIONS] <SOURCE>
 | `--audio` | flag | off | `<SOURCE>` is a 16-bit discriminator WAV (≥ 8 kHz) |
 | `--polarity <P>` | `auto` \| `normal` \| `inverted` | `auto` | Symbol polarity (auto from slot types) |
 | `--sync` | flag | off | Print every burst |
+| `--wav <DIR>` | folder | - | Write each call's decoded AMBE+2 voice to an 8 kHz WAV (`call_<n>.wav`) |
+| `--table <TABLE>` | text | - | Explicit channel table `CHANNEL=FREQUENCY_MHZ`, comma separated (`1=430.1000,2=430.1125`) |
+| `--learn` | flag | off | Learn missing channel frequencies from control-channel grants and wideband traffic |
 
 Plus the [receiver options](#common-conventions). Exits non-zero when no DMR sync is found.
+`--learn` needs an IQ source and cannot be combined with `--audio`.
+
+With `--wav`, every decoded call is written as `call_<n>.wav` at 8 kHz (the native DMR voice
+rate); encrypted calls and calls without decoded frames produce no file. With `--table` and/or
+`--learn`, the DMR trunk tracker follows voice/data grants and prints `Table`,
+`Learned CH <channel>  <MHz>` and `Traffic    <MHz>` lines; a traffic receiver is tuned to the
+selected call and `--wav` also saves the traffic calls it decodes. `--learn` scans the wideband
+around the control channel for candidate traffic carriers; explicit entries in `--table` are
+never overwritten by learning.
 
 ```console
 $ heterodyne dmr out/dmr --channel 430.3875M
@@ -776,6 +793,25 @@ $ heterodyne dmr out/dmr --channel 430.625M --sync
    ...
    0.6284 s  MS        voice  no sync  dev 1756 Hz  off    -8 Hz  E  EMB CC 13 LCSS 2  embedded LC: private to 2017 from 3002
    ...
+```
+
+Data and proprietary examples (fields are illustrative):
+
+```console
+$ heterodyne dmr out/dmr --channel 430.3875M
+   1.2500 s  BS   TS1  DATA  CC  1  Udt  to 100 from 22  SAP 0  2 blocks  10 bytes  text "HELLO"
+   1.3100 s  BS   TS1  DATA  CC  1  proprietary  SAP 4  MFID 0x68  6 bytes  51 02 00 00 4B 60
+   1.3700 s  BS   TS1  SMS   CC  1  to 100 from 22  ISO-8  "HELLO"
+```
+
+Trunking example:
+
+```console
+$ heterodyne dmr out/trunk --channel 450.425M --table "2=450.5000" --learn --wav calls
+Table      2=450.5000
+Learned    CH 1  450.5750 MHz
+Traffic    450.5750 MHz
+Audio      1 calls in calls
 ```
 
 ## tetra
