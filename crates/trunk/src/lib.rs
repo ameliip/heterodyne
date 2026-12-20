@@ -27,7 +27,9 @@ pub use dmr::{
     DmrAction, DmrCall, DmrChannelTable, DmrDataRevert, DmrFollow, DmrNeighbor, DmrPreamble,
     DmrSite, DmrTableError, DmrTracker, SITE_MATCH_HZ,
 };
-pub use dmr_learn::{DmrLearner, DmrLearnerScanner, DmrTraffic};
+pub use dmr_learn::{
+    DmrLearner, DmrLearnerScanner, DmrObservation, DmrTraffic, DmrWidebandScanner,
+};
 pub use edacs::{
     DEFAULT_MAX_CHANNELS, DEFAULT_TIMEOUT_S, EdacsAction, EdacsCall, EdacsFollow, EdacsTracker,
     LCN_MAX, LCN_MIN, LcnError, LcnTable,

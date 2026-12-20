@@ -213,18 +213,191 @@ impl DmrLearner {
     }
 }
 
+/// A voice-LC observation on a traffic carrier found by the wideband scanner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DmrObservation {
+    pub timeslot: u8,
+    pub dst: u32,
+    pub src: u32,
+    pub freq_hz: f64,
+    pub at_s: f64,
+    pub color_code: Option<u8>,
+}
+
 struct Candidate {
     offset_hz: f64,
     rx: DmrReceiver,
     last_seen_s: f64,
 }
 
-/// Wideband DMR traffic scanner feeding a [`DmrLearner`].
-pub struct DmrLearnerScanner {
+/// Wideband FFT and candidate traffic receivers, shared by any number of DMR control channels.
+pub struct DmrWidebandScanner {
     scanner: Spectrum,
     db: Vec<f32>,
     iq: Vec<Cf32>,
     candidates: Vec<Candidate>,
+}
+
+impl DmrWidebandScanner {
+    pub fn new() -> Self {
+        DmrWidebandScanner {
+            scanner: Spectrum::new(FFT_SIZE),
+            db: vec![0.0; FFT_SIZE],
+            iq: Vec::new(),
+            candidates: Vec::new(),
+        }
+    }
+
+    /// Drops buffered IQ and candidate receivers (call when center or sample rate changes).
+    pub fn clear(&mut self) {
+        self.iq.clear();
+        self.candidates.clear();
+    }
+
+    /// Feeds one wideband block once, excluding every control offset, and returns the traffic
+    /// voice-LC observations heard on the candidate carriers.
+    pub fn process(
+        &mut self,
+        sample_rate: f64,
+        input: &[Cf32],
+        center_freq: f64,
+        control_offsets_hz: &[f64],
+        now_s: f64,
+    ) -> Vec<DmrObservation> {
+        let mut observations = Vec::new();
+        if input.is_empty() || sample_rate <= 0.0 {
+            return observations;
+        }
+        self.iq.extend_from_slice(input);
+        if self.iq.len() >= FFT_SIZE {
+            let start = self.iq.len() - FFT_SIZE;
+            let window = self.iq[start..].to_vec();
+            self.iq.clear();
+            self.scanner.process(&window, &mut self.db);
+            let peaks = self.find_peaks(sample_rate, control_offsets_hz);
+            self.update_candidates(sample_rate, &peaks, now_s);
+        }
+        let mut received = Vec::new();
+        for candidate in &mut self.candidates {
+            received.clear();
+            candidate.rx.process(input, &mut received);
+            let freq_hz = center_freq + candidate.offset_hz;
+            for r in &received {
+                let lc = match &r.burst.content {
+                    Content::VoiceHeader(lc) if lc.is_voice() => Some(lc),
+                    _ => r.burst.embedded_lc.as_ref().filter(|lc| lc.is_voice()),
+                };
+                let Some(lc) = lc else {
+                    continue;
+                };
+                let timeslot = r.burst.slot.map_or(0, |slot| slot + 1);
+                let color_code = r
+                    .burst
+                    .emb
+                    .as_ref()
+                    .map(|emb| emb.color_code)
+                    .or_else(|| r.burst.slot_type.as_ref().map(|st| st.color_code));
+                observations.push(DmrObservation {
+                    timeslot,
+                    dst: lc.dst,
+                    src: lc.src,
+                    freq_hz,
+                    at_s: now_s,
+                    color_code,
+                });
+            }
+        }
+        observations
+    }
+
+    fn find_peaks(&self, sample_rate: f64, control_offsets_hz: &[f64]) -> Vec<f64> {
+        let mut sorted = self.db.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let noise = sorted[sorted.len() / 2];
+        let threshold = noise + PEAK_THRESHOLD_DB;
+        let mut peaks = Vec::new();
+        let len = self.db.len();
+        for i in 2..len - 2 {
+            let value = self.db[i];
+            if value < threshold
+                || value < self.db[i - 1]
+                || value < self.db[i + 1]
+                || value < self.db[i - 2]
+                || value < self.db[i + 2]
+            {
+                continue;
+            }
+            let offset = self.scanner.bin_freq(i, sample_rate);
+            if control_offsets_hz
+                .iter()
+                .any(|control| (offset - control).abs() < CONTROL_EXCLUDE_HZ)
+            {
+                continue;
+            }
+            peaks.push((value, offset));
+        }
+        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut chosen: Vec<f64> = Vec::new();
+        for (_, offset) in peaks {
+            if chosen
+                .iter()
+                .any(|other| (offset - other).abs() < CANDIDATE_SPACING_HZ)
+            {
+                continue;
+            }
+            chosen.push(offset);
+            if chosen.len() >= MAX_CANDIDATES {
+                break;
+            }
+        }
+        chosen
+    }
+
+    fn update_candidates(&mut self, sample_rate: f64, peaks: &[f64], now_s: f64) {
+        self.candidates
+            .retain(|c| now_s - c.last_seen_s <= CANDIDATE_TTL_S);
+        for &offset in peaks {
+            if let Some(candidate) = self
+                .candidates
+                .iter_mut()
+                .find(|c| (c.offset_hz - offset).abs() < CANDIDATE_MATCH_HZ)
+            {
+                candidate.last_seen_s = now_s;
+                continue;
+            }
+            if self.candidates.len() >= MAX_CANDIDATES {
+                let oldest = self
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.last_seen_s.total_cmp(&b.last_seen_s))
+                    .map(|(index, _)| index);
+                if let Some(index) = oldest {
+                    self.candidates.remove(index);
+                }
+            }
+            if let Ok(rx) =
+                DmrReceiver::new(sample_rate, offset, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
+            {
+                self.candidates.push(Candidate {
+                    offset_hz: offset,
+                    rx,
+                    last_seen_s: now_s,
+                });
+            }
+        }
+    }
+}
+
+impl Default for DmrWidebandScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Single-control-channel wideband scanner feeding a [`DmrLearner`] (used by the CLI).
+pub struct DmrLearnerScanner {
+    shared: DmrWidebandScanner,
     learner: DmrLearner,
     last_learned: DmrChannelTable,
 }
@@ -232,10 +405,7 @@ pub struct DmrLearnerScanner {
 impl DmrLearnerScanner {
     pub fn new() -> Self {
         DmrLearnerScanner {
-            scanner: Spectrum::new(FFT_SIZE),
-            db: vec![0.0; FFT_SIZE],
-            iq: Vec::new(),
-            candidates: Vec::new(),
+            shared: DmrWidebandScanner::new(),
             learner: DmrLearner::new(),
             last_learned: DmrChannelTable::new(),
         }
@@ -293,117 +463,18 @@ impl DmrLearnerScanner {
         control_offset_hz: f64,
         now_s: f64,
     ) {
-        if input.is_empty() || sample_rate <= 0.0 {
-            return;
-        }
-        self.iq.extend_from_slice(input);
-        if self.iq.len() >= FFT_SIZE {
-            let start = self.iq.len() - FFT_SIZE;
-            let window = self.iq[start..].to_vec();
-            self.iq.clear();
-            self.scanner.process(&window, &mut self.db);
-            let peaks = self.find_peaks(sample_rate, control_offset_hz);
-            self.update_candidates(sample_rate, &peaks, now_s);
-        }
-        let mut received = Vec::new();
-        for candidate in &mut self.candidates {
-            received.clear();
-            candidate.rx.process(input, &mut received);
-            let freq_hz = center_freq + candidate.offset_hz;
-            for r in &received {
-                let lc = match &r.burst.content {
-                    Content::VoiceHeader(lc) if lc.is_voice() => Some(lc),
-                    _ => r.burst.embedded_lc.as_ref().filter(|lc| lc.is_voice()),
-                };
-                let Some(lc) = lc else {
-                    continue;
-                };
-                let timeslot = r.burst.slot.map_or(0, |slot| slot + 1);
-                let color_code = r
-                    .burst
-                    .emb
-                    .as_ref()
-                    .map(|emb| emb.color_code)
-                    .or_else(|| r.burst.slot_type.as_ref().map(|st| st.color_code));
-                let _ = self
-                    .learner
-                    .observe_voice_with_cc(timeslot, lc.dst, lc.src, freq_hz, now_s, color_code);
-            }
-        }
-    }
-
-    fn find_peaks(&self, sample_rate: f64, control_offset_hz: f64) -> Vec<f64> {
-        let mut sorted = self.db.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let noise = sorted[sorted.len() / 2];
-        let threshold = noise + PEAK_THRESHOLD_DB;
-        let mut peaks = Vec::new();
-        let len = self.db.len();
-        for i in 2..len - 2 {
-            let value = self.db[i];
-            if value < threshold
-                || value < self.db[i - 1]
-                || value < self.db[i + 1]
-                || value < self.db[i - 2]
-                || value < self.db[i + 2]
-            {
-                continue;
-            }
-            let offset = self.scanner.bin_freq(i, sample_rate);
-            if (offset - control_offset_hz).abs() < CONTROL_EXCLUDE_HZ {
-                continue;
-            }
-            peaks.push((value, offset));
-        }
-        peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut chosen: Vec<f64> = Vec::new();
-        for (_, offset) in peaks {
-            if chosen
-                .iter()
-                .any(|other| (offset - other).abs() < CANDIDATE_SPACING_HZ)
-            {
-                continue;
-            }
-            chosen.push(offset);
-            if chosen.len() >= MAX_CANDIDATES {
-                break;
-            }
-        }
-        chosen
-    }
-
-    fn update_candidates(&mut self, sample_rate: f64, peaks: &[f64], now_s: f64) {
-        self.candidates
-            .retain(|c| now_s - c.last_seen_s <= CANDIDATE_TTL_S);
-        for &offset in peaks {
-            if let Some(candidate) = self
-                .candidates
-                .iter_mut()
-                .find(|c| (c.offset_hz - offset).abs() < CANDIDATE_MATCH_HZ)
-            {
-                candidate.last_seen_s = now_s;
-                continue;
-            }
-            if self.candidates.len() >= MAX_CANDIDATES {
-                let oldest = self
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| a.last_seen_s.total_cmp(&b.last_seen_s))
-                    .map(|(index, _)| index);
-                if let Some(index) = oldest {
-                    self.candidates.remove(index);
-                }
-            }
-            if let Ok(rx) =
-                DmrReceiver::new(sample_rate, offset, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
-            {
-                self.candidates.push(Candidate {
-                    offset_hz: offset,
-                    rx,
-                    last_seen_s: now_s,
-                });
-            }
+        let observations =
+            self.shared
+                .process(sample_rate, input, center_freq, &[control_offset_hz], now_s);
+        for observation in observations {
+            let _ = self.learner.observe_voice_with_cc(
+                observation.timeslot,
+                observation.dst,
+                observation.src,
+                observation.freq_hz,
+                observation.at_s,
+                observation.color_code,
+            );
         }
     }
 }

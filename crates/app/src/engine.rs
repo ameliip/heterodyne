@@ -22,7 +22,7 @@ use heterodyne_source::rtl_tcp::{DEFAULT_SAMPLE_RATE, R820T_GAINS_DB};
 use heterodyne_source::{
     FULL_FREQ_RANGE_HZ, FileOptions, Gain, Source, SourceInfo, SourceSpec, Tuning, open, read_full,
 };
-use heterodyne_trunk::{DmrSite, LcnTable};
+use heterodyne_trunk::{DmrSite, DmrWidebandScanner, LcnTable};
 
 use crate::acars::{AIRCRAFT_TTL_S, AcarsReport, AircraftTable};
 use crate::acars_run::{AcarsRun, Closing, sync_acars};
@@ -1273,6 +1273,7 @@ impl Worker {
         let mut mixer = Mixer::new();
         let mut iq: Option<IqRecording> = None;
         let mut capture = CallCapture::new(fs);
+        let mut dmr_scanner = DmrWidebandScanner::new();
         // Two-channel interleaved audio, for stereo files.
         let mut frames = Vec::new();
 
@@ -1297,6 +1298,7 @@ impl Worker {
                     block = vec![Cf32::default(); hop];
                     capture.finish(&mut recording_error);
                     capture = CallCapture::new(fs);
+                    dmr_scanner.clear();
                     apply_specs(
                         &mut slots,
                         &specs,
@@ -1416,6 +1418,7 @@ impl Worker {
                             adsb_notice = adsb.is_none();
                         }
                         // Every VFO now looks at another frequency.
+                        dmr_scanner.clear();
                         for slot in &mut slots {
                             slot.restart_rds();
                             slot.sync_pocsag(
@@ -1599,6 +1602,7 @@ impl Worker {
                                 block = vec![Cf32::default(); hop];
                                 capture.finish(&mut recording_error);
                                 capture = CallCapture::new(fs);
+                                dmr_scanner.clear();
                                 self.source = Some(source);
                                 control_error = None;
                                 apply_specs(
@@ -1649,6 +1653,7 @@ impl Worker {
                         block = vec![Cf32::default(); hop];
                         capture.finish(&mut recording_error);
                         capture = CallCapture::new(fs);
+                        dmr_scanner.clear();
                         // A SigMF file declares a single sample rate: the IQ recording goes on
                         // in a new file.
                         if iq.is_some() {
@@ -1774,6 +1779,27 @@ impl Worker {
             }
 
             let mut tetra_trigger = false;
+            // One wideband scan per block, shared by every DMR VFO in learn mode.
+            let dmr_control_offsets: Vec<f64> = slots
+                .iter()
+                .filter_map(|slot| {
+                    slot.dmr
+                        .as_ref()
+                        .filter(|run| run.learns())
+                        .map(|run| run.offset_hz())
+                })
+                .collect();
+            let dmr_observations = if dmr_control_offsets.is_empty() {
+                Vec::new()
+            } else {
+                dmr_scanner.process(
+                    fs,
+                    &block,
+                    center_freq,
+                    &dmr_control_offsets,
+                    clock.elapsed().as_secs_f64(),
+                )
+            };
             // Audio samples per block: every VFO gives about as many, the first one decides.
             let mut block_audio = None;
             for slot in &mut slots {
@@ -1854,7 +1880,7 @@ impl Worker {
                 }
                 if let Some(run) = &mut slot.dmr {
                     let mut events = Vec::new();
-                    run.process(&block, center_freq, &mut events);
+                    run.process(&block, center_freq, &dmr_observations, &mut events);
                     for event in events {
                         sink.emit(event, &mut recording_error);
                     }

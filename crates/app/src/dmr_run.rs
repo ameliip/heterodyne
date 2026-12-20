@@ -12,7 +12,8 @@ use heterodyne_decoders::dmr::{
 use heterodyne_dsp::AUDIO_RATE;
 use heterodyne_dsp::resample::Resampler;
 use heterodyne_trunk::{
-    DmrAction, DmrCall, DmrChannelTable, DmrLearnerScanner, DmrSite, DmrTracker, DmrTraffic,
+    DmrAction, DmrCall, DmrChannelTable, DmrLearner, DmrObservation, DmrSite, DmrTracker,
+    DmrTraffic,
 };
 
 use crate::dmr::{DmrCallView, DmrLogEntry, DmrReport, DmrStatus, event as dmr_event};
@@ -105,8 +106,8 @@ pub struct DmrRun {
     log: Vec<DmrLogEntry>,
     /// Site profile (control frequency, explicit/learned tables, metadata).
     site: DmrSite,
-    /// Wideband traffic scanner used by learn mode.
-    scanner: DmrLearnerScanner,
+    /// Per-control-channel learning state (fed by the engine's shared wideband scanner).
+    learner: DmrLearner,
     /// Receiver tuned to the effective traffic frequency, when a call is followed.
     traffic: Option<DmrTraffic>,
 }
@@ -116,11 +117,13 @@ impl DmrRun {
         let mut rx = DmrReceiver::new(sample_rate, offset_hz, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
             .map_err(|e| format!("DMR not started: {e}"))?;
         rx.set_vocoder(Some(Box::new(AmbeNativeVocoder::new())));
-        let mut scanner = DmrLearnerScanner::new();
-        scanner.set_known(site.table.clone());
-        scanner.seed_learned(site.learned.clone());
-        scanner.set_color_code(site.color_code);
-        let table = site.effective_table();
+        let mut learner = DmrLearner::new();
+        learner.set_known(site.table.clone());
+        learner.set_learned(site.learned.clone());
+        learner.set_color_code(site.color_code);
+        let table = learner
+            .merged(&site.table)
+            .unwrap_or_else(|_| site.table.clone());
         Ok(DmrRun {
             rx,
             offset_hz,
@@ -140,7 +143,7 @@ impl DmrRun {
             followed_freq_hz: None,
             log: Vec::new(),
             site,
-            scanner,
+            learner,
             traffic: None,
         })
     }
@@ -167,9 +170,9 @@ impl DmrRun {
         }
         let table_changed = self.site.table != site.table || self.site.learned != site.learned;
         self.site = site;
-        self.scanner.set_known(self.site.table.clone());
-        self.scanner.seed_learned(self.site.learned.clone());
-        self.scanner.set_color_code(self.site.color_code);
+        self.learner.set_known(self.site.table.clone());
+        self.learner.set_learned(self.site.learned.clone());
+        self.learner.set_color_code(self.site.color_code);
         if table_changed {
             self.sync_effective_table();
             self.selected = None;
@@ -194,11 +197,14 @@ impl DmrRun {
 
     fn sync_effective_table(&mut self) {
         let effective = self
-            .scanner
-            .learner()
+            .learner
             .merged(&self.site.table)
             .unwrap_or_else(|_| self.site.table.clone());
         self.tracker.set_table(effective);
+    }
+
+    pub fn learns(&self) -> bool {
+        self.site.learn
     }
 
     pub fn table(&self) -> &DmrChannelTable {
@@ -328,7 +334,7 @@ impl DmrRun {
             DmrEvent::Csbk(c) => {
                 if let Some(color_code) = c.color_code {
                     self.site.color_code = Some(color_code);
-                    self.scanner.set_color_code(self.site.color_code);
+                    self.learner.set_color_code(self.site.color_code);
                 }
                 if self.tracker.push(c, actions) {
                     self.push_log(c.at_s, format!("CSBK {}", c.csbk.describe()));
@@ -351,7 +357,7 @@ impl DmrRun {
                         })
                         .collect();
                     for (channel, timeslot, target, source, at_s) in unmapped {
-                        self.scanner
+                        self.learner
                             .observe_grant(channel, timeslot, target, source, at_s);
                     }
                 }
@@ -375,27 +381,34 @@ impl DmrRun {
         out.push(dmr_event(event, freq_hz, now));
     }
 
-    pub fn process(&mut self, block: &[Cf32], center_freq: f64, out: &mut Vec<Event>) {
+    pub fn process(
+        &mut self,
+        block: &[Cf32],
+        center_freq: f64,
+        observations: &[DmrObservation],
+        out: &mut Vec<Event>,
+    ) {
         let start = Instant::now();
         self.received.clear();
         self.rx.process(block, &mut self.received);
         self.received.clear();
         if self.site.learn {
-            self.scanner.process(
-                self.sample_rate,
-                block,
-                center_freq,
-                self.offset_hz,
-                self.elapsed_s,
-            );
-            let changed = self.scanner.take_learned();
-            for (channel, hz) in changed {
-                self.push_log(
+            for observation in observations {
+                if let Some((channel, hz)) = self.learner.observe_voice_with_cc(
+                    observation.timeslot,
+                    observation.dst,
+                    observation.src,
+                    observation.freq_hz,
                     self.elapsed_s,
-                    format!("Learned CH {channel} = {:.4} MHz", hz / 1e6),
-                );
+                    observation.color_code,
+                ) {
+                    self.push_log(
+                        self.elapsed_s,
+                        format!("Learned CH {channel} = {:.4} MHz", hz / 1e6),
+                    );
+                }
             }
-            let learned = self.scanner.learner().table().clone();
+            let learned = self.learner.table().clone();
             if learned != self.site.learned {
                 self.site.learned = learned;
                 self.sync_effective_table();
@@ -627,6 +640,7 @@ pub fn sync_dmr(
 mod tests {
     use super::*;
     use heterodyne_core::sigmf::Reader;
+    use heterodyne_trunk::DmrWidebandScanner;
 
     #[test]
     fn dmr_trunk_preset_tracks_grants_and_applies_hold_lockout_priority() {
@@ -645,7 +659,7 @@ mod tests {
             if n == 0 {
                 break;
             }
-            run.process(&block[..n], 450_500_000.0, &mut events);
+            run.process(&block[..n], 450_500_000.0, &[], &mut events);
         }
         run.finish(450_500_000.0, &mut events);
         assert!(!events.is_empty());
@@ -754,12 +768,16 @@ slot2 = ["idle"]
         let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
         let mut events = Vec::new();
         let mut pcm = Vec::new();
+        let mut scanner = DmrWidebandScanner::new();
+        let mut now_s = 0.0;
         loop {
             let n = reader.read(&mut block).unwrap();
             if n == 0 {
                 break;
             }
-            run.process(&block[..n], 450_500_000.0, &mut events);
+            let observations = scanner.process(fs, &block[..n], 450_500_000.0, &[-75_000.0], now_s);
+            run.process(&block[..n], 450_500_000.0, &observations, &mut events);
+            now_s += n as f64 / fs;
             let mut audio = vec![0.0f32; 1024];
             run.audio(&mut audio);
             pcm.extend_from_slice(&audio);
@@ -783,5 +801,120 @@ slot2 = ["idle"]
         );
         assert!(pcm.iter().any(|s| s.abs() > 0.001));
         assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn shared_scanner_lets_two_control_channels_learn_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = heterodyne_sim::Scenario::from_toml(
+            r#"
+name = "dmr-two-sites"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 1.2
+seed = 49
+noise_dbfs = -50.0
+
+[[signals]]
+label = "cc-a"
+offset_hz = -120000.0
+level_dbfs = -35.0
+start_s = 0.05
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1"]
+slot2 = ["idle"]
+
+[[signals]]
+label = "cc-b"
+offset_hz = -40000.0
+level_dbfs = -35.0
+start_s = 0.05
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 2
+slot1 = ["csbk=tvg,200,33,2,1"]
+slot2 = ["idle"]
+
+[[signals]]
+label = "traffic-a"
+offset_hz = 120000.0
+level_dbfs = -35.0
+start_s = 0.2
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["voice=100,22", "voice=100,22"]
+slot2 = ["idle"]
+
+[[signals]]
+label = "traffic-b"
+offset_hz = 40000.0
+level_dbfs = -35.0
+start_s = 0.2
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 2
+slot1 = ["voice=200,33", "voice=200,33"]
+slot2 = ["idle"]
+"#,
+        )
+        .unwrap();
+        let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
+        let mut reader = Reader::open(&out.meta).unwrap();
+        let fs = reader.sample_rate();
+        let mut site_a = DmrSite::new(450_380_000.0);
+        site_a.learn = true;
+        let mut site_b = DmrSite::new(450_460_000.0);
+        site_b.learn = true;
+        let mut run_a = DmrRun::start(fs, -120_000.0, site_a).unwrap();
+        let mut run_b = DmrRun::start(fs, -40_000.0, site_b).unwrap();
+        let mut scanner = DmrWidebandScanner::new();
+        let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
+        let mut events = Vec::new();
+        let mut now_s = 0.0;
+        loop {
+            let n = reader.read(&mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            let observations = scanner.process(
+                fs,
+                &block[..n],
+                450_500_000.0,
+                &[-120_000.0, -40_000.0],
+                now_s,
+            );
+            run_a.process(&block[..n], 450_500_000.0, &observations, &mut events);
+            run_b.process(&block[..n], 450_500_000.0, &observations, &mut events);
+            now_s += n as f64 / fs;
+        }
+        run_a.finish(450_500_000.0, &mut events);
+        run_b.finish(450_500_000.0, &mut events);
+        let report_a = run_a.report();
+        let report_b = run_b.report();
+        assert!(
+            report_a
+                .learned_table
+                .iter()
+                .any(|(ch, hz)| *ch == 1 && (*hz - 450_620_000.0).abs() < 5_000.0),
+            "{:?}",
+            report_a.learned_table
+        );
+        assert!(
+            report_b
+                .learned_table
+                .iter()
+                .any(|(ch, hz)| *ch == 2 && (*hz - 450_540_000.0).abs() < 5_000.0),
+            "{:?}",
+            report_b.learned_table
+        );
+        assert!(!report_a.learned_table.iter().any(|(ch, _)| *ch == 2));
+        assert!(!report_b.learned_table.iter().any(|(ch, _)| *ch == 1));
     }
 }
