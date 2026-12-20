@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputContentType};
 use gpui_kit::component::radio::Radio;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, Size};
@@ -1422,7 +1423,8 @@ fn bookmark_manager(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
+        .pl_2()
+        .pr_5()
         .py_1()
         .text_xs()
         .text_color(rgb(TEXT_DIM))
@@ -1441,6 +1443,8 @@ fn bookmark_manager(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             div()
                 .w(px(MANAGER_ACTION_W))
                 .flex_shrink_0()
+                .flex()
+                .justify_end()
                 .child("Actions"),
         );
 
@@ -1467,18 +1471,38 @@ fn bookmark_manager(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             .child("No bookmarks match the filter")
     } else {
         div()
-            .id("bookmark-manager-list")
+            .id("bookmark-manager-list-container")
+            .relative()
+            .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
-            .children(rows)
+            .child(
+                div()
+                    .id("bookmark-manager-list")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&ws.bookmark_scroll)
+                    .children(rows),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&ws.bookmark_scroll)
+                        .id("bookmark-manager-scrollbar")
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+            )
     };
 
     let mut panel = div()
         .id("bookmark-manager")
         .w(px(880.0))
         .h(px(560.0))
+        .flex()
         .flex_col()
         .gap_2()
         .p_3()
@@ -1486,6 +1510,7 @@ fn bookmark_manager(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
         .border_1()
         .border_color(rgb(ACCENT))
         .bg(rgb(PANEL2))
+        .overflow_hidden()
         .track_focus(&ws.bookmark_manager_focus)
         .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key.eq_ignore_ascii_case("escape") {
@@ -1586,10 +1611,12 @@ fn bookmark_manager_row(
     let mut row = div()
         .id(("bookmark-manager-row", index))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap_2()
         .h(px(24.0))
-        .px_2()
+        .pl_2()
+        .pr_5()
         .border_b_1()
         .border_color(rgb(GRID))
         .cursor_pointer()
@@ -1661,10 +1688,12 @@ fn bookmark_edit_row(
     div()
         .id(("bookmark-edit-row", index))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap_2()
         .h(px(32.0))
-        .px_2()
+        .pl_2()
+        .pr_5()
         .bg(rgb(PANEL))
         .border_b_1()
         .border_color(rgb(ACCENT))

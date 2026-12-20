@@ -1,6 +1,8 @@
 //! Trunking view: TETRA/EDACS lock status, control/traffic VFO cards, the talkgroup table with
 //! Hold/Lockout toggles and a priority stepper, the cell/node/neighbour info and the call log.
 
+use std::collections::BTreeMap;
+
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::*;
@@ -1664,11 +1666,19 @@ fn edacs_log_panel(ws: &Workspace) -> Div {
 
 fn render_dmr(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> Div {
     if workspace.dmr_input_dirty {
-        let text = workspace.dmr_table_text.clone();
+        let name = workspace.dmr_name_text.clone();
+        let control = workspace.dmr_control_text.clone();
+        let table = workspace.dmr_table_text.clone();
         workspace.dmr_input_dirty = false;
         workspace
+            .dmr_name_input
+            .update(cx, |state, cx| state.set_value(name, window, cx));
+        workspace
+            .dmr_control_input
+            .update(cx, |state, cx| state.set_value(control, window, cx));
+        workspace
             .dmr_table_input
-            .update(cx, |state, cx| state.set_value(text, window, cx));
+            .update(cx, |state, cx| state.set_value(table, window, cx));
     }
     let ws = workspace;
     div()
@@ -1895,8 +1905,11 @@ fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     if let Some(last) = &report.last_csbk {
         body.push(kv("Last", last.clone(), TEXT_DIM));
     }
+    let name_input = ws.dmr_name_input.clone();
+    let control_input = ws.dmr_control_input.clone();
     let input = ws.dmr_table_input.clone();
     let learn = ws.dmr_learn;
+    let pending = ws.dmr_delete_pending;
     body.push(
         div()
             .flex()
@@ -1904,54 +1917,123 @@ fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
             .gap_2()
             .px_3()
             .pt_2()
-            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child("CH / MHz"))
+            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child("Name"))
             .child(
-                Input::new(&input)
-                    .id("dmr-channel-map")
+                Input::new(&name_input)
+                    .id("dmr-site-name")
                     .flex_1()
                     .bg(rgb(BACKGROUND))
                     .border_color(rgb(GRID)),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_DIM))
+                    .child("Control MHz"),
+            )
+            .child(
+                Input::new(&control_input)
+                    .id("dmr-site-control")
+                    .flex_1()
+                    .bg(rgb(BACKGROUND))
+                    .border_color(rgb(GRID)),
+            ),
+    );
+    let mut actions = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .px_3()
+        .pt_2()
+        .child(div().text_xs().text_color(rgb(TEXT_DIM)).child("CH / MHz"))
+        .child(
+            Input::new(&input)
+                .id("dmr-channel-map")
+                .flex_1()
+                .bg(rgb(BACKGROUND))
+                .border_color(rgb(GRID)),
+        )
+        .child(button(
+            "dmr-site-apply",
+            "Apply",
+            false,
+            cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.apply_dmr_site(cx);
+                cx.notify();
+            }),
+        ))
+        .child(button(
+            "dmr-learn-toggle",
+            if learn { "Learn on" } else { "Learn off" },
+            learn,
+            cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.toggle_dmr_learn();
+                cx.notify();
+            }),
+        ))
+        .child(button(
+            "dmr-site-save",
+            "Save site",
+            false,
+            cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.save_dmr_site();
+                cx.notify();
+            }),
+        ));
+    if pending {
+        actions = actions
             .child(button(
-                "dmr-channel-apply",
-                "Apply",
+                "dmr-site-delete-cancel",
+                "Cancel",
                 false,
                 cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.apply_dmr_table(cx);
+                    view.cancel_delete_dmr_site();
                     cx.notify();
                 }),
             ))
             .child(button(
-                "dmr-learn-toggle",
-                if learn { "Learn on" } else { "Learn off" },
-                learn,
-                cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.toggle_dmr_learn();
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "dmr-site-save",
-                "Save site",
-                false,
-                cx.listener(|view, _: &ClickEvent, _, cx| {
-                    view.save_dmr_site();
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "dmr-site-delete",
-                "Delete",
-                false,
+                "dmr-site-delete-confirm",
+                "Confirm delete",
+                true,
                 cx.listener(|view, _: &ClickEvent, _, cx| {
                     view.remove_dmr_site();
                     cx.notify();
                 }),
-            )),
-    );
+            ));
+    } else {
+        actions = actions.child(button(
+            "dmr-site-delete",
+            "Delete",
+            false,
+            cx.listener(|view, _: &ClickEvent, _, cx| {
+                view.request_delete_dmr_site();
+                cx.notify();
+            }),
+        ));
+    }
+    body.push(actions);
+    let mut entries: BTreeMap<u16, (Option<f64>, &'static str)> = BTreeMap::new();
+    if let Some(site) = ws.dmr_sites.get(ws.dmr_selected) {
+        if let Ok(table) = heterodyne_trunk::DmrChannelTable::parse(&site.table) {
+            for (channel, hz) in table.entries() {
+                entries.insert(channel, (Some(hz), "manual"));
+            }
+        }
+        if let Ok(table) = heterodyne_trunk::DmrChannelTable::parse(&site.learned) {
+            for (channel, hz) in table.entries() {
+                entries.entry(channel).or_insert((Some(hz), "learned"));
+            }
+        }
+    }
     for (channel, freq) in &report.table {
+        entries
+            .entry(*channel)
+            .or_insert((*freq, if freq.is_some() { "live" } else { "unmapped" }));
+    }
+    for (channel, (freq, origin)) in entries {
         let freq = freq.map_or_else(|| "---".to_string(), |hz| format!("{:.4} MHz", hz / 1e6));
-        body.push(row(format!("CH {channel:>2}  {freq}")));
+        body.push(row(format!("CH {channel:>2}  {freq}  [{origin}]")));
     }
     panel(
         panel_header("Site · channels", CYAN, None),

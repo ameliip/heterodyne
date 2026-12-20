@@ -473,6 +473,36 @@ fn parse_lcn_table(text: &str) -> Result<Vec<(u8, f64)>, String> {
     Ok(entries)
 }
 
+/// Formats a DMR control frequency in Hz as MHz for the profile editor.
+fn format_dmr_control_mhz(hz: f64) -> String {
+    if hz > 0.0 {
+        format!("{:.4}", hz / 1e6)
+    } else {
+        String::new()
+    }
+}
+
+/// Parses the control frequency in MHz (`420.41875` or `420.41875MHz`); empty means unbound.
+fn parse_dmr_control_mhz(text: &str) -> Result<f64, String> {
+    let mut value = text.trim();
+    if value.is_empty() {
+        return Ok(0.0);
+    }
+    for suffix in ["MHz", "mhz", "M"] {
+        if let Some(stripped) = value.strip_suffix(suffix) {
+            value = stripped.trim();
+            break;
+        }
+    }
+    let mhz: f64 = value
+        .parse()
+        .map_err(|_| format!("invalid DMR control frequency: {}", text.trim()))?;
+    if !mhz.is_finite() || mhz <= 0.0 {
+        return Err(format!("invalid DMR control frequency: {}", text.trim()));
+    }
+    Ok(mhz * 1e6)
+}
+
 /// Formats channel/frequency entries in the configurable table text format.
 fn format_dmr_entries(entries: impl IntoIterator<Item = (u16, f64)>) -> String {
     let mut table = heterodyne_trunk::DmrChannelTable::new();
@@ -639,6 +669,14 @@ pub struct Workspace {
     pub(crate) edacs_table_input: Entity<InputState>,
     /// Current EDACS LCN table text, kept in sync with the input for the settings snapshot.
     edacs_table_text: String,
+    /// Text-editing state of the selected DMR profile name.
+    pub(crate) dmr_name_input: Entity<InputState>,
+    /// Current DMR profile name text.
+    pub(crate) dmr_name_text: String,
+    /// Text-editing state of the DMR control frequency in MHz.
+    pub(crate) dmr_control_input: Entity<InputState>,
+    /// Current DMR control frequency text.
+    pub(crate) dmr_control_text: String,
     /// Text-editing state of the DMR channel table (`1=430.1000, 2=430.1125, ...`).
     pub(crate) dmr_table_input: Entity<InputState>,
     /// Current DMR channel table text, kept in sync with the input for the settings snapshot.
@@ -649,12 +687,16 @@ pub struct Workspace {
     pub(crate) dmr_sites: Vec<DmrSiteConfig>,
     /// Index of the DMR site profile being edited.
     pub(crate) dmr_selected: usize,
-    /// The table input must be refilled from `dmr_table_text` on the next render.
+    /// The table/name/control inputs must be refilled from their texts on the next render.
     pub(crate) dmr_input_dirty: bool,
+    /// A delete of the selected DMR site is waiting for confirmation.
+    pub(crate) dmr_delete_pending: bool,
     /// Whether the full Bookmark Manager overlay is open.
     pub(crate) bookmark_manager_open: bool,
     /// Keyboard focus of the manager panel, so Esc can close it.
     pub(crate) bookmark_manager_focus: FocusHandle,
+    /// Vertical scroll position of the manager list.
+    pub(crate) bookmark_scroll: ScrollHandle,
     /// First bookmark shown by the compact card window.
     pub(crate) bookmark_card_offset: usize,
     /// Search text of the manager, by name or frequency.
@@ -868,11 +910,23 @@ impl Workspace {
             cx.new(|cx| InputState::new(window, cx).default_value(edacs_table_text.clone()));
         let dmr_sites = config.dmr.sites.clone();
         let dmr_selected = 0;
+        let dmr_name_text = dmr_sites
+            .first()
+            .map(|site| site.name.clone())
+            .unwrap_or_default();
+        let dmr_control_text = dmr_sites
+            .first()
+            .map(|site| format_dmr_control_mhz(site.control_hz))
+            .unwrap_or_default();
         let dmr_table_text = dmr_sites
             .first()
             .map(|site| site.table.clone())
             .unwrap_or_default();
         let dmr_learn = dmr_sites.first().is_some_and(|site| site.learn);
+        let dmr_name_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(dmr_name_text.clone()));
+        let dmr_control_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(dmr_control_text.clone()));
         let dmr_table_input =
             cx.new(|cx| InputState::new(window, cx).default_value(dmr_table_text.clone()));
         let bookmark_search_input = cx.new(|cx| InputState::new(window, cx));
@@ -1002,6 +1056,20 @@ impl Workspace {
             if matches!(event, InputEvent::Change) {
                 this.edacs_table_text = state.read(cx).value().to_string();
                 this.schedule_save();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&dmr_name_input, |this, state, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.dmr_name_text = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&dmr_control_input, |this, state, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.dmr_control_text = state.read(cx).value().to_string();
                 cx.notify();
             }
         })
@@ -1155,12 +1223,17 @@ impl Workspace {
             dmr_report: None,
             edacs_table_input,
             edacs_table_text,
+            dmr_name_input,
+            dmr_name_text,
+            dmr_control_input,
+            dmr_control_text,
             dmr_table_input,
             dmr_table_text,
             dmr_learn,
             dmr_sites,
             dmr_selected,
             dmr_input_dirty: false,
+            dmr_delete_pending: false,
             top_bar_scroll: ScrollHandle::new(),
             top_bar_drag: None,
             top_bar_overflow: false,
@@ -1172,6 +1245,7 @@ impl Workspace {
             scroll_cell_data: ScrollHandle::new(),
             bookmark_manager_open: false,
             bookmark_manager_focus,
+            bookmark_scroll: ScrollHandle::new(),
             bookmark_card_offset: 0,
             bookmark_search_input,
             bookmark_group_filter: None,
@@ -1698,6 +1772,7 @@ impl Workspace {
             self.dmr_sites[matching.unwrap()].table.clone()
         };
         let learned = format_dmr_entries(report.learned_table.iter().copied());
+        let input_name = self.dmr_name_text.trim().to_string();
         let index = match matching {
             Some(index) => {
                 let site = &mut self.dmr_sites[index];
@@ -1707,14 +1782,21 @@ impl Workspace {
                 site.color_code = report.color_code;
                 site.network = report.network;
                 site.site = report.site_id;
-                if site.name.is_empty() && !report.site_name.is_empty() {
+                if index == self.dmr_selected && !input_name.is_empty() {
+                    site.name = input_name;
+                } else if site.name.is_empty() && !report.site_name.is_empty() {
                     site.name = report.site_name.clone();
                 }
                 index
             }
             None => {
+                let name = if input_name.is_empty() {
+                    report.site_name.clone()
+                } else {
+                    input_name
+                };
                 self.dmr_sites.push(DmrSiteConfig {
-                    name: report.site_name.clone(),
+                    name,
                     control_hz: report.control_hz,
                     color_code: report.color_code,
                     network: report.network,
@@ -1728,8 +1810,11 @@ impl Workspace {
         };
         self.dmr_selected = index;
         let site = self.dmr_sites[index].clone();
+        self.dmr_name_text = site.name;
+        self.dmr_control_text = format_dmr_control_mhz(site.control_hz);
         self.dmr_table_text = site.table;
         self.dmr_learn = site.learn;
+        self.dmr_delete_pending = false;
         self.dmr_input_dirty = true;
         match dmr_sites_from_config(&self.dmr_sites) {
             Ok(sites) => {
@@ -1751,29 +1836,66 @@ impl Workspace {
             return;
         };
         self.dmr_selected = index;
+        self.dmr_delete_pending = false;
+        self.dmr_name_text = site.name.clone();
+        self.dmr_control_text = format_dmr_control_mhz(site.control_hz);
         self.dmr_table_text = site.table.clone();
         self.dmr_learn = site.learn;
-        let text = self.dmr_table_text.clone();
+        let name = self.dmr_name_text.clone();
+        let control = self.dmr_control_text.clone();
+        let table = self.dmr_table_text.clone();
+        self.dmr_name_input
+            .update(cx, |state, cx| state.set_value(name, window, cx));
+        self.dmr_control_input
+            .update(cx, |state, cx| state.set_value(control, window, cx));
         self.dmr_table_input
-            .update(cx, |state, cx| state.set_value(text, window, cx));
+            .update(cx, |state, cx| state.set_value(table, window, cx));
         self.dmr_input_dirty = false;
         let _ = self.engine.commands.send(Command::DmrLearn(self.dmr_learn));
         self.schedule_save();
     }
 
-    /// Reads the DMR channel table from its text field and sends all site profiles to the engine.
-    pub(crate) fn apply_dmr_table(&mut self, cx: &mut Context<Self>) {
-        let text = self.dmr_table_input.read(cx).value().to_string();
-        self.dmr_table_text = text.clone();
-        if let Some(site) = self.dmr_sites.get_mut(self.dmr_selected) {
-            if let Err(error) = heterodyne_trunk::DmrChannelTable::parse(&text) {
+    /// Applies the selected DMR profile fields (name, control MHz and channel table).
+    pub(crate) fn apply_dmr_site(&mut self, cx: &mut Context<Self>) {
+        let name = self.dmr_name_input.read(cx).value().to_string();
+        let control = self.dmr_control_input.read(cx).value().to_string();
+        let table = self.dmr_table_input.read(cx).value().to_string();
+        self.dmr_name_text = name.clone();
+        self.dmr_control_text = control.clone();
+        self.dmr_table_text = table.clone();
+        if self.dmr_selected >= self.dmr_sites.len() {
+            self.control_error = Some("No DMR site selected".to_string());
+            return;
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.control_error = Some("DMR site name is empty".to_string());
+            return;
+        }
+        let control_hz = match parse_dmr_control_mhz(&control) {
+            Ok(hz) => hz,
+            Err(error) => {
+                self.control_error = Some(error);
+                return;
+            }
+        };
+        let table = match heterodyne_trunk::DmrChannelTable::parse(&table) {
+            Ok(table) => table.to_string(),
+            Err(error) => {
                 self.control_error = Some(error.to_string());
                 return;
             }
-            site.table = text;
-        } else {
-            return;
-        }
+        };
+        let site = &mut self.dmr_sites[self.dmr_selected];
+        site.name = name;
+        site.control_hz = control_hz;
+        site.table = table;
+        let site = site.clone();
+        self.dmr_name_text = site.name;
+        self.dmr_control_text = format_dmr_control_mhz(site.control_hz);
+        self.dmr_table_text = site.table;
+        self.dmr_input_dirty = true;
+        self.dmr_delete_pending = false;
         match dmr_sites_from_config(&self.dmr_sites) {
             Ok(sites) => {
                 self.control_error = None;
@@ -1784,8 +1906,17 @@ impl Workspace {
         self.schedule_save();
     }
 
+    pub(crate) fn request_delete_dmr_site(&mut self) {
+        self.dmr_delete_pending = self.dmr_selected < self.dmr_sites.len();
+    }
+
+    pub(crate) fn cancel_delete_dmr_site(&mut self) {
+        self.dmr_delete_pending = false;
+    }
+
     /// Removes the selected DMR site profile and sends the remaining profiles to the engine.
     pub(crate) fn remove_dmr_site(&mut self) {
+        self.dmr_delete_pending = false;
         if self.dmr_selected >= self.dmr_sites.len() {
             return;
         }
@@ -1794,9 +1925,13 @@ impl Workspace {
             self.dmr_selected = self.dmr_sites.len().saturating_sub(1);
         }
         if let Some(site) = self.dmr_sites.get(self.dmr_selected) {
+            self.dmr_name_text = site.name.clone();
+            self.dmr_control_text = format_dmr_control_mhz(site.control_hz);
             self.dmr_table_text = site.table.clone();
             self.dmr_learn = site.learn;
         } else {
+            self.dmr_name_text.clear();
+            self.dmr_control_text.clear();
             self.dmr_table_text.clear();
             self.dmr_learn = false;
         }
@@ -2423,8 +2558,9 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModeKind, VfoState, Workspace, added_vfo, manual_gain_default, radio_config, rate_choices,
-        rate_label, saved_vfo_volume, snap_gain, vfo_specs,
+        ModeKind, VfoState, Workspace, added_vfo, format_dmr_control_mhz, manual_gain_default,
+        parse_dmr_control_mhz, radio_config, rate_choices, rate_label, saved_vfo_volume, snap_gain,
+        vfo_specs,
     };
     use crate::config::RadioConfig;
 
@@ -2435,6 +2571,18 @@ mod tests {
             muted,
             ..Workspace::initial_state()
         }
+    }
+
+    #[test]
+    fn dmr_control_frequency_text_round_trips_and_rejects_bad_values() {
+        assert_eq!(format_dmr_control_mhz(0.0), "");
+        assert_eq!(format_dmr_control_mhz(420_418_800.0), "420.4188");
+        assert_eq!(parse_dmr_control_mhz("").unwrap(), 0.0);
+        assert!((parse_dmr_control_mhz("420.41875").unwrap() - 420_418_750.0).abs() < 1.0);
+        assert!((parse_dmr_control_mhz(" 420.41875 MHz ").unwrap() - 420_418_750.0).abs() < 1.0);
+        assert!(parse_dmr_control_mhz("boh").is_err());
+        assert!(parse_dmr_control_mhz("-1").is_err());
+        assert!(parse_dmr_control_mhz("NaN").is_err());
     }
 
     #[test]
