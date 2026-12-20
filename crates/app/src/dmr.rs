@@ -2,7 +2,7 @@
 //! state shown by the Digital Voice view. Only presentation logic, no graphics and no engine.
 
 use heterodyne_decoders::dmr::{Call, CsbkTier, DataEvent, Event as DmrEvent, VoiceState};
-use heterodyne_trunk::DmrCall;
+use heterodyne_trunk::{DmrCall, DmrDataRevert, DmrNeighbor, DmrPreamble};
 
 use crate::events::Event;
 
@@ -227,6 +227,9 @@ pub struct DmrReport {
     pub selected: Option<u16>,
     pub system_id: Option<u16>,
     pub site_id: Option<u8>,
+    pub neighbors: Vec<DmrNeighbor>,
+    pub preamble: Option<DmrPreamble>,
+    pub data_revert: Option<DmrDataRevert>,
     pub last_csbk: Option<String>,
     pub csbk_count: u64,
     pub short_lc_count: u64,

@@ -339,6 +339,11 @@ impl Csbk {
             (FID_CONNECT_PLUS, 0x03) => "Con+ voice channel grant".into(),
             (FID_CONNECT_PLUS, 0x06) => "Con+ data channel grant".into(),
             (FID_CONNECT_PLUS, 0x0C) => "Con+ call end".into(),
+            (FID_CAPACITY_PLUS, 0x29) => "Cap+ data revert announcement".into(),
+            (FID_CAPACITY_PLUS, 0x2A) => "Cap+ data revert grant".into(),
+            (FID_CAPACITY_PLUS, 0x3B) => "Cap+ neighbors".into(),
+            (FID_CAPACITY_PLUS, 0x3D) => "Cap+ preamble".into(),
+            (FID_CAPACITY_PLUS, 0x3E) => "Cap+ site status".into(),
             (fid, op) => format!("CSBKO {op:#04x} FID {fid:#04x}"),
         }
     }
@@ -396,6 +401,66 @@ impl Csbk {
                     // Like DSD-FME: destination in bytes 2-4, LCN and slot in byte 5.
                     let (lcn, ts) = (self.data[3] >> 4, (self.data[3] >> 3 & 1) + 1);
                     return format!("{name}  to {}  LCN {lcn} TS {ts}", self.u24(0));
+                }
+                _ => {}
+            }
+        }
+        if self.fid == FID_CAPACITY_PLUS {
+            let d = &self.data;
+            match self.opcode {
+                0x29 | 0x2A => {
+                    let target = u16::from_be_bytes([d[1], d[2]]);
+                    let extra = if self.opcode == 0x29 {
+                        format!("  flags {:#04x}", d[5])
+                    } else {
+                        String::new()
+                    };
+                    return format!(
+                        "{name}  target {target}  window {}  superframe {}{extra}",
+                        d[3], d[4]
+                    );
+                }
+                0x3B => {
+                    let count = usize::from(d[1] & 0x07).min(6);
+                    let sites: Vec<String> = d[2..2 + count]
+                        .iter()
+                        .filter(|b| **b != 0)
+                        .map(|b| b.to_string())
+                        .collect();
+                    let list = if sites.is_empty() {
+                        "none".to_string()
+                    } else {
+                        sites.join(" ")
+                    };
+                    return format!(
+                        "{name}  site {}  LSN {}  async {}  {list}",
+                        (d[1] >> 3) & 0x0F,
+                        d[0] & 0x1F,
+                        d[1] & 0x80 != 0
+                    );
+                }
+                0x3D => {
+                    let target = self.u24(2);
+                    let source = u16::from_be_bytes([d[6], d[7]]);
+                    return format!(
+                        "{name} {} {}  {} blocks  to {target} from {source}  LSN {}",
+                        if d[0] & 0x80 != 0 { "data" } else { "CSBK" },
+                        if d[0] & 0x40 != 0 {
+                            "group"
+                        } else {
+                            "individual"
+                        },
+                        d[1],
+                        d[5] & 0x1F
+                    );
+                }
+                0x3E => {
+                    let activity: String = d[1..8].iter().map(|b| format!("{b:02X}")).collect();
+                    return format!(
+                        "{name}  LSN {}  {}  activity {activity}",
+                        d[0] & 0x1F,
+                        if d[0] & 0x20 != 0 { "TS2" } else { "TS1" }
+                    );
                 }
                 _ => {}
             }

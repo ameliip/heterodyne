@@ -1905,6 +1905,59 @@ fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     if let Some(last) = &report.last_csbk {
         body.push(kv("Last", last.clone(), TEXT_DIM));
     }
+    for neighbor in &report.neighbors {
+        let tier = match neighbor.tier {
+            heterodyne_decoders::dmr::CsbkTier::ConnectPlus => "CON+",
+            heterodyne_decoders::dmr::CsbkTier::CapacityPlus => "CAP+",
+            _ => "DMR",
+        };
+        let sites: Vec<String> = neighbor.sites.iter().map(|site| site.to_string()).collect();
+        let sites = if sites.is_empty() {
+            "none".to_string()
+        } else {
+            sites.join(" ")
+        };
+        let detail = if neighbor.tier == heterodyne_decoders::dmr::CsbkTier::CapacityPlus {
+            format!(
+                "site {} · LSN {} · {} {}",
+                neighbor.site.unwrap_or(0),
+                neighbor.rest_lsn.unwrap_or(0),
+                if neighbor.asynchronous {
+                    "async"
+                } else {
+                    "sync"
+                },
+                sites
+            )
+        } else {
+            format!("adjacent {sites}")
+        };
+        body.push(row(format!("{tier} neighbors: {detail}")));
+    }
+    if let Some(preamble) = &report.preamble {
+        body.push(row(format!(
+            "CAP+ preamble: {} {}  {} blocks  to {} from {}  LSN {}",
+            if preamble.data { "data" } else { "CSBK" },
+            if preamble.group {
+                "group"
+            } else {
+                "individual"
+            },
+            preamble.blocks,
+            preamble.target,
+            preamble.source,
+            preamble.rest_lsn
+        )));
+    }
+    if let Some(data) = &report.data_revert {
+        body.push(row(format!(
+            "CAP+ data {}: target {}  window {}  superframe {}",
+            if data.granted { "grant" } else { "revert" },
+            data.target,
+            data.window,
+            data.superframe
+        )));
+    }
     let name_input = ws.dmr_name_input.clone();
     let control_input = ws.dmr_control_input.clone();
     let input = ws.dmr_table_input.clone();

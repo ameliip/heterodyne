@@ -202,6 +202,42 @@ impl DmrSite {
     }
 }
 
+/// Neighbour site list announced by a DMR control channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmrNeighbor {
+    pub tier: CsbkTier,
+    /// Control site that sent the announcement, when present (Capacity Plus).
+    pub site: Option<u8>,
+    pub rest_lsn: Option<u8>,
+    pub segment: Option<u8>,
+    pub asynchronous: bool,
+    pub sites: Vec<u8>,
+    pub at_s: f64,
+}
+
+/// Capacity Plus preamble announcing a pending call before its grant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DmrPreamble {
+    pub data: bool,
+    pub group: bool,
+    pub blocks: u8,
+    pub target: u32,
+    pub source: u32,
+    pub rest_lsn: u8,
+    pub at_s: f64,
+}
+
+/// Capacity Plus data revert announcement/grant.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DmrDataRevert {
+    pub target: u16,
+    pub window: u8,
+    pub superframe: u8,
+    pub flags: Option<u8>,
+    pub granted: bool,
+    pub at_s: f64,
+}
+
 /// A request to tune a VFO to the traffic channel of a DMR call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DmrFollow {
@@ -274,6 +310,9 @@ pub struct DmrTracker {
     site_id: Option<u8>,
     last_csbk: Option<String>,
     csbk_count: u64,
+    neighbors: Vec<DmrNeighbor>,
+    last_preamble: Option<DmrPreamble>,
+    last_data_revert: Option<DmrDataRevert>,
 }
 
 impl DmrTracker {
@@ -288,6 +327,9 @@ impl DmrTracker {
             site_id: None,
             last_csbk: None,
             csbk_count: 0,
+            neighbors: Vec::new(),
+            last_preamble: None,
+            last_data_revert: None,
         }
     }
 
@@ -351,6 +393,33 @@ impl DmrTracker {
         self.csbk_count
     }
 
+    /// Latest neighbour/adjacent-site announcements (one per tier).
+    pub fn neighbors(&self) -> &[DmrNeighbor] {
+        &self.neighbors
+    }
+
+    /// Latest Capacity Plus preamble, if any.
+    pub fn last_preamble(&self) -> Option<DmrPreamble> {
+        self.last_preamble
+    }
+
+    /// Latest Capacity Plus data revert announcement/grant, if any.
+    pub fn last_data_revert(&self) -> Option<DmrDataRevert> {
+        self.last_data_revert
+    }
+
+    fn set_neighbors(&mut self, neighbor: DmrNeighbor) {
+        if let Some(existing) = self
+            .neighbors
+            .iter_mut()
+            .find(|entry| entry.tier == neighbor.tier)
+        {
+            *existing = neighbor;
+        } else {
+            self.neighbors.push(neighbor);
+        }
+    }
+
     /// Expires calls that have not been refreshed for longer than the timeout.
     pub fn advance(&mut self, now_s: f64, actions: &mut Vec<DmrAction>) {
         let expired: Vec<(u16, u8)> = self
@@ -369,8 +438,9 @@ impl DmrTracker {
         }
     }
 
-    /// Processes one decoded CSBK: updates control-channel state and handles grants and call
-    /// ends. Returns true when the CSBK was a grant or call end that affected tracking.
+    /// Processes one decoded CSBK: updates control-channel state and handles grants, call ends
+    /// and advanced signalling (neighbours, preamble, data revert). Returns true when the CSBK
+    /// changed state worth logging or acting on.
     pub fn push(&mut self, event: &CsbkEvent, actions: &mut Vec<DmrAction>) -> bool {
         self.advance(event.at_s, actions);
         self.csbk_count += 1;
@@ -387,6 +457,98 @@ impl DmrTracker {
             },
             CsbkBody::CapacityPlus(CapacityPlus::SiteStatus { rest_lsn, .. }) => {
                 self.site_id = Some(*rest_lsn);
+            }
+            CsbkBody::ConnectPlus(ConnectPlus::AdjacentSites(sites))
+            | CsbkBody::AdjacentSites(sites) => {
+                let sites: Vec<u8> = sites.iter().map(|site| site.site).collect();
+                if !sites.is_empty() {
+                    self.set_neighbors(DmrNeighbor {
+                        tier: CsbkTier::ConnectPlus,
+                        site: None,
+                        rest_lsn: None,
+                        segment: None,
+                        asynchronous: false,
+                        sites,
+                        at_s: event.at_s,
+                    });
+                    changed = true;
+                }
+            }
+            CsbkBody::CapacityPlus(CapacityPlus::Neighbors {
+                segment,
+                slot2: _,
+                rest_lsn,
+                asynchronous,
+                site,
+                count,
+                neighbors,
+            }) => {
+                let sites: Vec<u8> = neighbors
+                    .iter()
+                    .take(usize::from(*count).min(6))
+                    .copied()
+                    .filter(|site| *site != 0)
+                    .collect();
+                self.set_neighbors(DmrNeighbor {
+                    tier: CsbkTier::CapacityPlus,
+                    site: Some(*site),
+                    rest_lsn: Some(*rest_lsn),
+                    segment: Some(*segment),
+                    asynchronous: *asynchronous,
+                    sites,
+                    at_s: event.at_s,
+                });
+                changed = true;
+            }
+            CsbkBody::CapacityPlus(CapacityPlus::Preamble {
+                data,
+                group,
+                blocks,
+                target,
+                rest_lsn,
+                source,
+            }) => {
+                self.last_preamble = Some(DmrPreamble {
+                    data: *data,
+                    group: *group,
+                    blocks: *blocks,
+                    target: *target,
+                    source: u32::from(*source),
+                    rest_lsn: *rest_lsn,
+                    at_s: event.at_s,
+                });
+                changed = true;
+            }
+            CsbkBody::CapacityPlus(CapacityPlus::DataRevertAnnouncement {
+                target,
+                window,
+                superframe,
+                flags,
+            }) => {
+                self.last_data_revert = Some(DmrDataRevert {
+                    target: *target,
+                    window: *window,
+                    superframe: *superframe,
+                    flags: Some(*flags),
+                    granted: false,
+                    at_s: event.at_s,
+                });
+                changed = true;
+            }
+            CsbkBody::CapacityPlus(CapacityPlus::DataRevertGrant {
+                target,
+                window,
+                superframe,
+            }) => {
+                self.last_data_revert = Some(DmrDataRevert {
+                    target: *target,
+                    window: *window,
+                    superframe: *superframe,
+                    flags: None,
+                    granted: true,
+                    at_s: event.at_s,
+                });
+                changed = true;
             }
             CsbkBody::Grant(grant) => {
                 self.grant(grant, message.tier, event.at_s, actions);
@@ -672,5 +834,101 @@ mod tests {
             target: 0,
             reason: None,
         };
+    }
+
+    #[test]
+    fn advanced_csbk_updates_neighbors_preamble_and_data_revert() {
+        let mut tracker = DmrTracker::new(table(), 4);
+        let mut actions = Vec::new();
+
+        // Connect Plus adjacent sites (FID 0x06, opcode 0x01).
+        let mut data = [0u8; 8];
+        data[..5].copy_from_slice(&[1, 2, 3, 0, 0]);
+        let adjacent = csbk_event(0x01, 0x06, data, 1.0);
+        assert!(adjacent.csbk.describe().contains("Con+ adjacent sites"));
+        assert!(tracker.push(&adjacent, &mut actions));
+        assert!(tracker.is_empty());
+        let con = tracker
+            .neighbors()
+            .iter()
+            .find(|neighbor| neighbor.tier == CsbkTier::ConnectPlus)
+            .unwrap();
+        assert_eq!(con.sites, [1, 2, 3]);
+
+        // Capacity Plus neighbors (FID 0x10, opcode 0x3B).
+        let mut data = [0u8; 8];
+        data[0] = 0x40 | 0x20 | 5; // segment 1, slot2, rest LSN 5
+        data[1] = 0x80 | (7 << 3) | 2; // asynchronous, site 7, count 2
+        data[2] = 4;
+        data[3] = 5;
+        data[4] = 0xFF; // ignored beyond count
+        let neighbors_event = csbk_event(0x3B, 0x10, data, 2.0);
+        assert!(neighbors_event.csbk.describe().contains("Cap+ neighbors"));
+        assert!(tracker.push(&neighbors_event, &mut actions));
+        let cap = tracker
+            .neighbors()
+            .iter()
+            .find(|neighbor| neighbor.tier == CsbkTier::CapacityPlus)
+            .unwrap();
+        assert_eq!(cap.site, Some(7));
+        assert_eq!(cap.rest_lsn, Some(5));
+        assert_eq!(cap.segment, Some(1));
+        assert!(cap.asynchronous);
+        assert_eq!(cap.sites, [4, 5]);
+
+        // Capacity Plus preamble (FID 0x10, opcode 0x3D).
+        let mut data = [0u8; 8];
+        data[0] = 0xC0; // data + group
+        data[1] = 3;
+        data[2..5].copy_from_slice(&[0, 0, 100]);
+        data[5] = 4;
+        data[7] = 22;
+        let preamble = csbk_event(0x3D, 0x10, data, 3.0);
+        assert!(preamble.csbk.describe().contains("Cap+ preamble"));
+        assert!(tracker.push(&preamble, &mut actions));
+        assert!(tracker.is_empty());
+        let preamble = tracker.last_preamble().unwrap();
+        assert!(preamble.data && preamble.group);
+        assert_eq!(
+            (
+                preamble.blocks,
+                preamble.target,
+                preamble.source,
+                preamble.rest_lsn
+            ),
+            (3, 100, 22, 4)
+        );
+
+        // Capacity Plus data revert announcement and grant (FID 0x10, 0x29/0x2A).
+        let mut data = [0u8; 8];
+        data[1] = 0;
+        data[2] = 77;
+        data[3] = 2;
+        data[4] = 3;
+        data[5] = 0xAA;
+        let announce = csbk_event(0x29, 0x10, data, 4.0);
+        assert!(announce.csbk.describe().contains("Cap+ data revert"));
+        assert!(tracker.push(&announce, &mut actions));
+        let revert = tracker.last_data_revert().unwrap();
+        assert_eq!(
+            (revert.target, revert.window, revert.superframe),
+            (77, 2, 3)
+        );
+        assert_eq!(revert.flags, Some(0xAA));
+        assert!(!revert.granted);
+
+        let mut data = [0u8; 8];
+        data[2] = 88;
+        data[3] = 4;
+        data[4] = 5;
+        let grant = csbk_event(0x2A, 0x10, data, 5.0);
+        assert!(tracker.push(&grant, &mut actions));
+        let revert = tracker.last_data_revert().unwrap();
+        assert_eq!(
+            (revert.target, revert.window, revert.superframe),
+            (88, 4, 5)
+        );
+        assert_eq!(revert.flags, None);
+        assert!(revert.granted);
     }
 }

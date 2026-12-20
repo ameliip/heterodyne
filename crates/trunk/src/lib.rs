@@ -24,8 +24,8 @@ mod tracker;
 
 pub use dmr::{
     DEFAULT_MAX_CHANNELS as DMR_DEFAULT_MAX_CHANNELS, DEFAULT_TIMEOUT_S as DMR_DEFAULT_TIMEOUT_S,
-    DmrAction, DmrCall, DmrChannelTable, DmrFollow, DmrSite, DmrTableError, DmrTracker,
-    SITE_MATCH_HZ,
+    DmrAction, DmrCall, DmrChannelTable, DmrDataRevert, DmrFollow, DmrNeighbor, DmrPreamble,
+    DmrSite, DmrTableError, DmrTracker, SITE_MATCH_HZ,
 };
 pub use dmr_learn::{DmrLearner, DmrLearnerScanner, DmrTraffic};
 pub use edacs::{
