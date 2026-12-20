@@ -265,6 +265,9 @@ pub enum Modulation {
         net: u16,
         #[serde(default = "default_dmr_net")]
         site: u16,
+        /// Offset of the synthetic voice frame sequence, for distinct audio per signal.
+        #[serde(default, skip_serializing_if = "is_zero_seed")]
+        voice_seed: u64,
     },
     /// EDACS control channel in GFSK at 9600 baud (standard) or 4800 baud (narrowband),
     /// with BCH(40,28)-protected words in redundant pairs, continuous frames.
@@ -378,6 +381,7 @@ fn dmr_options(modulation: &Modulation) -> Result<DmrOptions, String> {
         short_lc,
         net,
         site,
+        voice_seed,
         ..
     } = modulation
     else {
@@ -404,6 +408,7 @@ fn dmr_options(modulation: &Modulation) -> Result<DmrOptions, String> {
         src: *src,
         private: *private,
         short_lc,
+        voice_seed: *voice_seed,
     })
 }
 
@@ -682,6 +687,10 @@ fn default_acars_prekey() -> u32 {
 
 fn default_acars_gap() -> f64 {
     0.3
+}
+
+fn is_zero_seed(v: &u64) -> bool {
+    *v == 0
 }
 
 fn is_zero(v: &f64) -> bool {

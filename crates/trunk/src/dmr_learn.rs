@@ -528,6 +528,17 @@ impl DmrTraffic {
     pub fn take_pcm(&mut self) -> Vec<f32> {
         self.rx.take_pcm()
     }
+
+    /// Takes the PCM decoded since the last call, one buffer per slot (index 0 = slot 1,
+    /// 1 = slot 2, 2 = no slot), to keep simultaneous calls separate.
+    pub fn take_pcm_slots(&mut self) -> [Vec<f32>; 3] {
+        self.rx.take_pcm_slots()
+    }
+
+    /// Takes the PCM decoded since the last call for one timeslot (1 or 2).
+    pub fn take_pcm_timeslot(&mut self, timeslot: u8) -> Vec<f32> {
+        self.rx.take_pcm_timeslot(timeslot)
+    }
 }
 
 #[cfg(test)]

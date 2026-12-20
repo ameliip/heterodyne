@@ -115,6 +115,9 @@ pub struct DmrOptions {
     pub private: bool,
     /// Repeater Short LC: SLCO and 24 data bits, transmitted as fragments in the CACHs.
     pub short_lc: Option<(u8, u32)>,
+    /// Offset of the synthetic voice frame sequence, so two transmissions can carry
+    /// different audio.
+    pub voice_seed: u64,
 }
 
 impl Default for DmrOptions {
@@ -124,6 +127,7 @@ impl Default for DmrOptions {
             src: 22,
             private: false,
             short_lc: None,
+            voice_seed: 0,
         }
     }
 }
@@ -1048,11 +1052,12 @@ pub fn dmr_transmission(
     let mut bursts = Vec::new();
     let mut builders = [CallBuilder::default(), CallBuilder::default()];
     let mut voice_seq = 0u64;
+    let voice_seed = options.voice_seed;
     let next_voice_seq = |voice_seq: &mut u64, item: &Item| -> u64 {
         if matches!(item.kind, Kind::Voice(_)) {
             let seq = *voice_seq;
             *voice_seq += 1;
-            seq
+            voice_seed.wrapping_add(seq)
         } else {
             0
         }

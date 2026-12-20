@@ -180,8 +180,9 @@ pub struct CallTracker {
     data: [Option<OpenData>; 3],
     mbc: [Option<OpenMbc>; 3],
     encrypted: [bool; 3],
-    /// PCM decoded in real time, for live playback while calls are still open.
-    live_pcm: Vec<f32>,
+    /// PCM decoded in real time per slot (slot 1, slot 2 and no slot), for live playback
+    /// while calls are still open.
+    live_pcm: [Vec<f32>; 3],
 }
 
 fn same_talk(a: &Lc, b: &Lc) -> bool {
@@ -319,9 +320,27 @@ impl CallTracker {
         self.vocoder.is_some()
     }
 
-    /// Takes the PCM decoded since the last call, for live playback.
+    /// Takes all the PCM decoded since the last call, merging the slots, for live playback.
     pub fn take_pcm(&mut self) -> Vec<f32> {
+        let slots = self.take_pcm_slots();
+        slots.into_iter().flatten().collect()
+    }
+
+    /// Takes the PCM decoded since the last call, one buffer per slot (index 0 = slot 1,
+    /// 1 = slot 2, 2 = no slot), so simultaneous calls can be routed separately.
+    pub fn take_pcm_slots(&mut self) -> [Vec<f32>; 3] {
         std::mem::take(&mut self.live_pcm)
+    }
+
+    /// Takes the PCM decoded since the last call for one timeslot (1 or 2; other values
+    /// take the no-slot buffer).
+    pub fn take_pcm_timeslot(&mut self, timeslot: u8) -> Vec<f32> {
+        let index = match timeslot {
+            1 => 0,
+            2 => 1,
+            _ => 2,
+        };
+        std::mem::take(&mut self.live_pcm[index])
     }
 
     fn key(slot: Option<u8>) -> usize {
@@ -338,6 +357,8 @@ impl CallTracker {
     }
 
     fn open_call(&mut self, key: usize, b: &Burst, at_s: f64, lc: Option<(Lc, LcSource)>) {
+        // Any live audio still queued for this slot belongs to the previous call.
+        self.live_pcm[key].clear();
         let encrypted = lc.as_ref().is_some_and(|(l, _)| l.encrypted());
         let voice_state = if encrypted {
             VoiceState::Encrypted
@@ -718,6 +739,7 @@ impl CallTracker {
                 if o.call.pi || encrypted_lc {
                     o.call.voice_state = VoiceState::Encrypted;
                     o.call.pcm.clear();
+                    live_pcm[key].clear();
                 } else if let (Some(vocoder), Some(frames)) = (vocoder.as_mut(), b.voice_frames) {
                     let mut decoded = false;
                     for frame in frames {
@@ -725,7 +747,7 @@ impl CallTracker {
                             let samples: Vec<f32> =
                                 samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
                             o.call.pcm.extend_from_slice(&samples);
-                            live_pcm.extend_from_slice(&samples);
+                            live_pcm[key].extend_from_slice(&samples);
                             decoded = true;
                         }
                     }
@@ -859,6 +881,57 @@ mod tests {
         assert!(call.pi);
         assert_eq!(call.voice_state, VoiceState::Encrypted);
         assert!(call.pcm.is_empty());
+    }
+
+    #[test]
+    fn live_pcm_is_kept_separate_per_timeslot() {
+        let mut tracker = CallTracker::default();
+        tracker.set_vocoder(Some(Box::new(TestVocoder)));
+        let mut out = Vec::new();
+        let mut ts1 = voice_burst(false);
+        ts1.slot = Some(0);
+        let mut ts2 = voice_burst(false);
+        ts2.slot = Some(1);
+        tracker.push(
+            &Received {
+                at_s: 0.0,
+                burst: ts1,
+            },
+            &mut out,
+        );
+        tracker.push(
+            &Received {
+                at_s: 0.06,
+                burst: ts2,
+            },
+            &mut out,
+        );
+        let slots = tracker.take_pcm_slots();
+        assert_eq!(slots[0].len(), 3 * VOICE_FRAME_SAMPLES);
+        assert_eq!(slots[1].len(), 3 * VOICE_FRAME_SAMPLES);
+        assert!(slots[2].is_empty());
+
+        let mut ts1 = voice_burst(false);
+        ts1.slot = Some(0);
+        let mut ts2 = voice_burst(false);
+        ts2.slot = Some(1);
+        tracker.push(
+            &Received {
+                at_s: 0.12,
+                burst: ts1,
+            },
+            &mut out,
+        );
+        tracker.push(
+            &Received {
+                at_s: 0.18,
+                burst: ts2,
+            },
+            &mut out,
+        );
+        assert_eq!(tracker.take_pcm_timeslot(1).len(), 3 * VOICE_FRAME_SAMPLES);
+        assert_eq!(tracker.take_pcm_timeslot(2).len(), 3 * VOICE_FRAME_SAMPLES);
+        assert!(tracker.take_pcm_timeslot(1).is_empty());
     }
 
     #[test]

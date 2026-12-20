@@ -762,10 +762,10 @@ Plus the [receiver options](#common-conventions). Exits non-zero when no DMR syn
 With `--wav`, every decoded call is written as `call_<n>.wav` at 8 kHz (the native DMR voice
 rate); encrypted calls and calls without decoded frames produce no file. With `--table` and/or
 `--learn`, the DMR trunk tracker follows voice/data grants and prints `Table`,
-`Learned CH <channel>  <MHz>` and `Traffic    <MHz>` lines; a traffic receiver is tuned to the
-selected call and `--wav` also saves the traffic calls it decodes. `--learn` scans the wideband
-around the control channel for candidate traffic carriers; explicit entries in `--table` are
-never overwritten by learning.
+`Learned CH <channel>  <MHz>` and `Traffic    <MHz>` lines; one traffic receiver is opened for
+each active voice frequency and shared by simultaneous calls separated by timeslot, and `--wav`
+also saves the traffic calls it decodes. `--learn` scans the wideband around the control channel
+for candidate traffic carriers; explicit entries in `--table` are never overwritten by learning.
 
 ```console
 $ heterodyne dmr out/dmr --channel 430.3875M

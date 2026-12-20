@@ -570,7 +570,7 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
     });
     let mut tracker = (options.learn || options.table.is_some())
         .then(|| DmrTracker::new(explicit.clone(), DMR_DEFAULT_MAX_CHANNELS));
-    let mut traffic: Option<DmrTraffic> = None;
+    let mut traffic: Vec<DmrTraffic> = Vec::new();
 
     let seconds = options
         .duration_s
@@ -645,39 +645,46 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
         }
         handle_events(events, &mut summary, &mut wav, &mut audio_error);
         if let Some(tracker) = tracker.as_ref() {
-            let wanted = tracker
+            let mut wanted: Vec<f64> = Vec::new();
+            for call in tracker
                 .calls()
                 .filter(|call| call.playable())
-                .filter_map(|call| call.freq_hz.map(|hz| (call.priority, call.last_s, hz)))
-                .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
-                .map(|(_, _, hz)| hz);
-            let changed = match (wanted, traffic.as_ref().map(DmrTraffic::freq_hz)) {
-                (Some(hz), Some(current)) => (hz - current).abs() > 100.0,
-                (Some(_), None) | (None, Some(_)) => true,
-                (None, None) => false,
-            };
-            if changed {
-                if let Some(mut old) = traffic.take() {
-                    let mut old_events = Vec::new();
-                    old.finish(&mut old_events);
-                    handle_events(old_events, &mut summary, &mut wav, &mut audio_error);
+                .filter_map(|call| call.freq_hz)
+            {
+                if !wanted.iter().any(|hz| (hz - call).abs() <= 100.0) {
+                    wanted.push(call);
                 }
-                if let Some(hz) = wanted {
-                    match DmrTraffic::new(info.sample_rate, info.center_freq, hz) {
-                        Ok(new) => {
-                            println!("Traffic    {:.4} MHz", hz / 1e6);
-                            traffic = Some(new);
-                        }
-                        Err(error) => {
-                            audio_error.get_or_insert_with(|| anyhow::anyhow!(error));
-                        }
+            }
+            let mut old = std::mem::take(&mut traffic);
+            let mut next = Vec::new();
+            for hz in wanted {
+                if let Some(pos) = old
+                    .iter()
+                    .position(|receiver| (receiver.freq_hz() - hz).abs() <= 100.0)
+                {
+                    next.push(old.remove(pos));
+                    continue;
+                }
+                match DmrTraffic::new(info.sample_rate, info.center_freq, hz) {
+                    Ok(new) => {
+                        println!("Traffic    {:.4} MHz", hz / 1e6);
+                        next.push(new);
+                    }
+                    Err(error) => {
+                        audio_error.get_or_insert_with(|| anyhow::anyhow!(error));
                     }
                 }
             }
+            traffic = next;
+            for mut removed in old {
+                let mut old_events = Vec::new();
+                removed.finish(&mut old_events);
+                handle_events(old_events, &mut summary, &mut wav, &mut audio_error);
+            }
         }
-        if let Some(traffic) = traffic.as_mut() {
+        for receiver in traffic.iter_mut() {
             let mut traffic_events = Vec::new();
-            traffic.process(&block[..n], &mut traffic_events);
+            receiver.process(&block[..n], &mut traffic_events);
             handle_events(traffic_events, &mut summary, &mut wav, &mut audio_error);
         }
         samples += n as u64;
@@ -685,9 +692,9 @@ pub fn dmr(spec: &SourceSpec, tuning: &Tuning, options: &Options) -> Result<()> 
     rx.finish(&mut got);
     emit(&mut got, &mut summary);
     handle_events(rx.take_events(), &mut summary, &mut wav, &mut audio_error);
-    if let Some(mut traffic) = traffic.take() {
+    for mut receiver in std::mem::take(&mut traffic) {
         let mut traffic_events = Vec::new();
-        traffic.finish(&mut traffic_events);
+        receiver.finish(&mut traffic_events);
         handle_events(traffic_events, &mut summary, &mut wav, &mut audio_error);
     }
     if let Some(err) = audio_error {

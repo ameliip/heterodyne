@@ -76,11 +76,27 @@ impl VoiceBuffer {
         out[n..].fill(0.0);
         self.pending.drain(..n);
     }
+}
 
-    fn clear(&mut self) {
-        self.pcm8.clear();
-        self.resampled.clear();
-        self.pending.clear();
+/// One traffic receiver and the call assigned to each live PCM slot (index 0 = slot 1,
+/// 1 = slot 2, 2 = no slot). Calls sharing a frequency reuse the same receiver.
+struct TrafficReceiver {
+    traffic: DmrTraffic,
+    routes: [Option<u16>; 3],
+}
+
+/// Calls that need the same traffic frequency, grouped within 100 Hz.
+struct WantedGroup {
+    freq_hz: f64,
+    routes: [Option<u16>; 3],
+    calls: Vec<(u16, u16, u8)>,
+}
+
+fn route_index(timeslot: u8) -> usize {
+    match timeslot {
+        1 => 0,
+        2 => 1,
+        _ => 2,
     }
 }
 
@@ -93,7 +109,10 @@ pub struct DmrRun {
     calls: u64,
     short_lc_count: u64,
     current: Option<DmrCallView>,
-    voice: VoiceBuffer,
+    /// Voice decoded directly on the control channel (direct mode and non-trunked DMR).
+    control_voice: VoiceBuffer,
+    /// Per-call voice buffers, keyed by call id (`channel * 2 + timeslot`).
+    voices: std::collections::BTreeMap<u16, VoiceBuffer>,
     closed: bool,
     /// Scratch bursts from the receiver; the presentation comes from events and stats.
     received: Vec<heterodyne_decoders::dmr::Received>,
@@ -108,8 +127,8 @@ pub struct DmrRun {
     site: DmrSite,
     /// Per-control-channel learning state (fed by the engine's shared wideband scanner).
     learner: DmrLearner,
-    /// Receiver tuned to the effective traffic frequency, when a call is followed.
-    traffic: Option<DmrTraffic>,
+    /// Traffic receivers, one per active frequency and shared by calls on that frequency.
+    traffic: Vec<TrafficReceiver>,
 }
 
 impl DmrRun {
@@ -132,7 +151,8 @@ impl DmrRun {
             calls: 0,
             short_lc_count: 0,
             current: None,
-            voice: VoiceBuffer::new(),
+            control_voice: VoiceBuffer::new(),
+            voices: std::collections::BTreeMap::new(),
             closed: false,
             received: Vec::new(),
             tracker: DmrTracker::new(table, heterodyne_trunk::DMR_DEFAULT_MAX_CHANNELS),
@@ -144,7 +164,7 @@ impl DmrRun {
             log: Vec::new(),
             site,
             learner,
-            traffic: None,
+            traffic: Vec::new(),
         })
     }
 
@@ -241,6 +261,9 @@ impl DmrRun {
             if value {
                 self.lockout.insert(call);
                 self.hold.remove(&call);
+                if self.selected == Some(call) {
+                    self.selected = None;
+                }
             } else {
                 self.lockout.remove(&call);
             }
@@ -269,10 +292,17 @@ impl DmrRun {
                 .calls()
                 .any(|c| call_id(c) == *id && c.playable())
         };
-        if let Some(id) = self.selected.filter(|id| playable(id)) {
+        if let Some(id) = self
+            .selected
+            .filter(|id| playable(id) && !self.lockout.contains(id))
+        {
             return Some(id);
         }
-        if let Some(id) = self.hold.iter().find(|id| playable(id)) {
+        if let Some(id) = self
+            .hold
+            .iter()
+            .find(|id| playable(id) && !self.lockout.contains(id))
+        {
             return Some(*id);
         }
         self.tracker
@@ -430,61 +460,145 @@ impl DmrRun {
         }
         let pcm = self.rx.take_pcm();
         if !pcm.is_empty() {
-            self.voice.push_pcm(&pcm);
+            self.control_voice.push_pcm(&pcm);
         }
         self.tracker.advance(self.elapsed_s, &mut actions);
         self.apply_actions(&actions);
     }
 
-    fn sync_traffic(&mut self, block: &[Cf32], center_freq: f64, out: &mut Vec<Event>) {
-        let wanted = self.effective().and_then(|id| {
-            self.tracker
-                .calls()
-                .find(|call| call_id(call) == id && call.playable())
-                .and_then(|call| call.freq_hz.map(|hz| (call.channel, call.timeslot, hz)))
-        });
-        let current = self.traffic.as_ref().map(DmrTraffic::freq_hz);
-        let changed = match (wanted, current) {
-            (Some((_, _, hz)), Some(cur)) => (hz - cur).abs() > 100.0,
-            (Some(_), None) => true,
-            (None, Some(_)) => true,
-            (None, None) => false,
-        };
-        let now = unix_s();
-        if changed {
-            if let Some(mut old) = self.traffic.take() {
-                let mut events = Vec::new();
-                old.finish(&mut events);
-                self.handle_traffic_events(events, old.freq_hz(), now, out);
-                self.followed_freq_hz = None;
+    /// Routes live PCM per slot to the call buffers, ignoring non-playable calls.
+    fn deliver_pcm(&mut self, routes: &[Option<u16>; 3], pcm: [Vec<f32>; 3]) {
+        for (slot, samples) in pcm.into_iter().enumerate() {
+            if samples.is_empty() {
+                continue;
             }
-            self.voice.clear();
-            if let Some((channel, timeslot, freq_hz)) = wanted {
-                match DmrTraffic::new(self.sample_rate, center_freq, freq_hz) {
+            let Some(id) = routes[slot] else {
+                continue;
+            };
+            let playable = self
+                .tracker
+                .calls()
+                .any(|call| call_id(call) == id && call.playable());
+            if playable {
+                self.voices
+                    .entry(id)
+                    .or_insert_with(VoiceBuffer::new)
+                    .push_pcm(&samples);
+            }
+        }
+    }
+
+    fn sync_traffic(&mut self, block: &[Cf32], center_freq: f64, out: &mut Vec<Event>) {
+        // Group every playable mapped call by frequency: calls on the same frequency share
+        // one receiver and are separated by timeslot.
+        let mut groups: Vec<WantedGroup> = Vec::new();
+        for call in self.tracker.calls() {
+            if !call.playable() {
+                continue;
+            }
+            let Some(freq_hz) = call.freq_hz else {
+                continue;
+            };
+            let id = call_id(call);
+            let slot = route_index(call.timeslot);
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| (group.freq_hz - freq_hz).abs() <= 100.0)
+            {
+                if group.routes[slot].is_none() {
+                    group.routes[slot] = Some(id);
+                    group.calls.push((id, call.channel, call.timeslot));
+                }
+            } else {
+                let mut routes = [None; 3];
+                routes[slot] = Some(id);
+                groups.push(WantedGroup {
+                    freq_hz,
+                    routes,
+                    calls: vec![(id, call.channel, call.timeslot)],
+                });
+            }
+        }
+
+        let now = unix_s();
+        let mut old = std::mem::take(&mut self.traffic);
+        let mut next = Vec::new();
+        for group in groups {
+            if let Some(pos) = old
+                .iter()
+                .position(|r| (r.traffic.freq_hz() - group.freq_hz).abs() <= 100.0)
+            {
+                let mut receiver = old.remove(pos);
+                receiver.routes = group.routes;
+                next.push(receiver);
+            } else {
+                match DmrTraffic::new(self.sample_rate, center_freq, group.freq_hz) {
                     Ok(traffic) => {
-                        self.push_log(
-                            self.elapsed_s,
-                            format!(
-                                "Traffic CH {channel} TS{timeslot} = {:.4} MHz",
-                                freq_hz / 1e6
-                            ),
-                        );
-                        self.traffic = Some(traffic);
-                        self.followed_freq_hz = Some(freq_hz);
+                        for (_, channel, timeslot) in &group.calls {
+                            self.push_log(
+                                self.elapsed_s,
+                                format!(
+                                    "Traffic CH {channel} TS{timeslot} = {:.4} MHz",
+                                    group.freq_hz / 1e6
+                                ),
+                            );
+                        }
+                        next.push(TrafficReceiver {
+                            traffic,
+                            routes: group.routes,
+                        });
                     }
                     Err(error) => self.push_log(self.elapsed_s, error),
                 }
             }
         }
-        if let Some(traffic) = self.traffic.as_mut() {
+        self.traffic = next;
+
+        let active: BTreeSet<u16> = self
+            .tracker
+            .calls()
+            .filter(|call| call.playable() && call.freq_hz.is_some())
+            .map(call_id)
+            .collect();
+        self.voices.retain(|id, _| active.contains(id));
+
+        let mut removed_freqs = Vec::new();
+        for mut receiver in old {
+            let freq = receiver.traffic.freq_hz();
+            removed_freqs.push(freq);
             let mut events = Vec::new();
-            traffic.process(block, &mut events);
-            let pcm = traffic.take_pcm();
-            if !pcm.is_empty() {
-                self.voice.push_pcm(&pcm);
-            }
-            let freq = traffic.freq_hz();
+            receiver.traffic.finish(&mut events);
+            let pcm = receiver.traffic.take_pcm_slots();
+            self.deliver_pcm(&receiver.routes, pcm);
             self.handle_traffic_events(events, freq, now, out);
+        }
+
+        let mut outputs = Vec::new();
+        for receiver in &mut self.traffic {
+            let mut events = Vec::new();
+            receiver.traffic.process(block, &mut events);
+            let pcm = receiver.traffic.take_pcm_slots();
+            outputs.push((receiver.traffic.freq_hz(), receiver.routes, pcm, events));
+        }
+        for (freq, routes, pcm, events) in outputs {
+            self.deliver_pcm(&routes, pcm);
+            self.handle_traffic_events(events, freq, now, out);
+        }
+
+        let effective_receiver = self.effective().and_then(|id| {
+            self.traffic
+                .iter()
+                .find(|receiver| receiver.routes.contains(&Some(id)))
+                .map(|receiver| receiver.traffic.freq_hz())
+        });
+        if let Some(hz) = effective_receiver {
+            self.followed_freq_hz = Some(hz);
+        } else if self.followed_freq_hz.is_some_and(|hz| {
+            removed_freqs
+                .iter()
+                .any(|removed| (hz - removed).abs() <= 100.0)
+        }) {
+            self.followed_freq_hz = None;
         }
     }
 
@@ -517,21 +631,33 @@ impl DmrRun {
         self.rx.finish(&mut self.received);
         self.received.clear();
         self.drain(center_freq + self.offset_hz, out);
-        if let Some(mut traffic) = self.traffic.take() {
+        let now = unix_s();
+        for mut receiver in std::mem::take(&mut self.traffic) {
+            let freq = receiver.traffic.freq_hz();
             let mut events = Vec::new();
-            traffic.finish(&mut events);
-            let pcm = traffic.take_pcm();
-            if !pcm.is_empty() {
-                self.voice.push_pcm(&pcm);
-            }
-            let freq = traffic.freq_hz();
-            self.handle_traffic_events(events, freq, unix_s(), out);
+            receiver.traffic.finish(&mut events);
+            let pcm = receiver.traffic.take_pcm_slots();
+            self.deliver_pcm(&receiver.routes, pcm);
+            self.handle_traffic_events(events, freq, now, out);
         }
     }
 
-    /// Replaces the VFO audio with the decoded DMR voice when available; otherwise silence.
+    /// Replaces the VFO audio with the decoded voice of the effective call, respecting
+    /// selection, hold, lockout and priority; falls back to control-channel audio for
+    /// non-trunked DMR, otherwise silence.
     pub fn audio(&mut self, out: &mut [f32]) {
-        self.voice.audio(out);
+        let effective = self.effective();
+        if let Some(id) = effective
+            && let Some(voice) = self.voices.get_mut(&id)
+        {
+            voice.audio(out);
+            return;
+        }
+        if effective.is_none() && self.voices.is_empty() && self.traffic.is_empty() {
+            self.control_voice.audio(out);
+            return;
+        }
+        out.fill(0.0);
     }
 
     pub fn status(&self) -> DmrStatus {
@@ -801,6 +927,212 @@ slot2 = ["idle"]
         );
         assert!(pcm.iter().any(|s| s.abs() > 0.001));
         assert!(!events.is_empty());
+    }
+
+    fn two_call_scenario() -> &'static str {
+        r#"
+name = "dmr-app-two-traffic"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 1.3
+seed = 53
+noise_dbfs = -50.0
+
+[[signals]]
+label = "dmr-cc"
+offset_hz = -90000.0
+level_dbfs = -35.0
+start_s = 0.05
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1", "csbk=tvg,200,33,2,2"]
+slot2 = ["idle", "idle"]
+
+[[signals]]
+label = "traffic-a"
+offset_hz = 15000.0
+level_dbfs = -35.0
+start_s = 0.2
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+voice_seed = 11
+slot1 = ["voice=100,22", "voice=100,22"]
+slot2 = ["idle"]
+
+[[signals]]
+label = "traffic-b"
+offset_hz = 90000.0
+level_dbfs = -35.0
+start_s = 0.2
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+voice_seed = 500
+slot1 = ["idle", "idle"]
+slot2 = ["voice=200,33", "voice=200,33"]
+"#
+    }
+
+    fn drive_two_calls() -> DmrRun {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = heterodyne_sim::Scenario::from_toml(two_call_scenario()).unwrap();
+        let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
+        let mut reader = Reader::open(&out.meta).unwrap();
+        let fs = reader.sample_rate();
+        let mut site = DmrSite::new(450_410_000.0);
+        site.table = DmrChannelTable::parse("1=450.5150, 2=450.5900").unwrap();
+        let mut run = DmrRun::start(fs, -90_000.0, site).unwrap();
+        let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
+        let mut events = Vec::new();
+        loop {
+            let n = reader.read(&mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            run.process(&block[..n], 450_500_000.0, &[], &mut events);
+        }
+        run
+    }
+
+    #[test]
+    fn two_simultaneous_calls_use_two_traffic_receivers_with_distinct_pcm() {
+        let run = drive_two_calls();
+        assert_eq!(run.traffic.len(), 2);
+        let mut freqs: Vec<f64> = run.traffic.iter().map(|r| r.traffic.freq_hz()).collect();
+        freqs.sort_by(f64::total_cmp);
+        assert!((freqs[0] - 450_515_000.0).abs() < 100.0, "{freqs:?}");
+        assert!((freqs[1] - 450_590_000.0).abs() < 100.0, "{freqs:?}");
+        let first = run
+            .traffic
+            .iter()
+            .find(|r| (r.traffic.freq_hz() - 450_515_000.0).abs() < 100.0)
+            .unwrap();
+        let second = run
+            .traffic
+            .iter()
+            .find(|r| (r.traffic.freq_hz() - 450_590_000.0).abs() < 100.0)
+            .unwrap();
+        assert_eq!(first.routes, [Some(2), None, None]);
+        assert_eq!(second.routes, [None, Some(5), None]);
+
+        let a = run.voices.get(&2).expect("audio for call 2");
+        let b = run.voices.get(&5).expect("audio for call 5");
+        assert!(!a.pending.is_empty());
+        assert!(!b.pending.is_empty());
+        assert_ne!(a.pending, b.pending);
+        let report = run.report();
+        assert_eq!(report.tracked.len(), 2);
+        assert_eq!(report.selected, Some(2));
+    }
+
+    #[test]
+    fn two_calls_on_the_same_frequency_share_one_receiver_and_keep_audio_separated() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = heterodyne_sim::Scenario::from_toml(
+            r#"
+name = "dmr-app-same-frequency"
+sample_rate = 300000.0
+center_freq = 450500000.0
+duration_s = 1.2
+seed = 59
+noise_dbfs = -50.0
+
+[[signals]]
+label = "dmr-cc"
+offset_hz = -75000.0
+level_dbfs = -35.0
+start_s = 0.05
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+slot1 = ["csbk=tvg,100,22,1,1", "csbk=tvg,200,33,2,2"]
+slot2 = ["idle", "idle"]
+
+[[signals]]
+label = "dmr-traffic"
+offset_hz = 75000.0
+level_dbfs = -35.0
+start_s = 0.2
+[signals.modulation]
+type = "dmr"
+station = "bs"
+color_code = 1
+voice_seed = 77
+slot1 = ["voice=100,22", "voice=100,22"]
+slot2 = ["voice=200,33", "voice=200,33"]
+"#,
+        )
+        .unwrap();
+        let out = heterodyne_sim::write_recording(&scenario, dir.path()).unwrap();
+        let mut reader = Reader::open(&out.meta).unwrap();
+        let fs = reader.sample_rate();
+        let mut site = DmrSite::new(450_425_000.0);
+        site.learn = true;
+        let mut run = DmrRun::start(fs, -75_000.0, site).unwrap();
+        let mut scanner = DmrWidebandScanner::new();
+        let mut block = vec![Cf32::default(); (fs / 40.0) as usize];
+        let mut events = Vec::new();
+        let mut now_s = 0.0;
+        loop {
+            let n = reader.read(&mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            let observations = scanner.process(fs, &block[..n], 450_500_000.0, &[-75_000.0], now_s);
+            run.process(&block[..n], 450_500_000.0, &observations, &mut events);
+            now_s += n as f64 / fs;
+        }
+        let report = run.report();
+        for channel in [1, 2] {
+            assert!(
+                report
+                    .learned_table
+                    .iter()
+                    .any(|(ch, hz)| *ch == channel && (*hz - 450_575_000.0).abs() < 5_000.0),
+                "{:?}",
+                report.learned_table
+            );
+        }
+        assert_eq!(run.traffic.len(), 1);
+        assert_eq!(run.traffic[0].routes, [Some(2), Some(5), None]);
+        let a = run.voices.get(&2).expect("audio for call 2");
+        let b = run.voices.get(&5).expect("audio for call 5");
+        assert!(!a.pending.is_empty());
+        assert!(!b.pending.is_empty());
+        assert_ne!(a.pending, b.pending);
+        run.finish(450_500_000.0, &mut events);
+    }
+
+    #[test]
+    fn hold_lockout_and_priority_select_between_multiple_calls() {
+        let mut run = drive_two_calls();
+        assert_eq!(run.report().selected, Some(2));
+
+        run.apply(5, None, None, Some(9));
+        assert_eq!(run.report().selected, Some(5));
+        let mut high = vec![0.0f32; 4096];
+        run.audio(&mut high);
+        assert!(high.iter().any(|s| s.abs() > 0.001));
+
+        run.apply(2, Some(true), None, None);
+        assert_eq!(run.report().selected, Some(2));
+        let mut held = vec![0.0f32; 4096];
+        run.audio(&mut held);
+        assert!(held.iter().any(|s| s.abs() > 0.001));
+        assert_ne!(high, held);
+
+        run.apply(2, Some(false), None, None);
+        assert_eq!(run.report().selected, Some(5));
+        run.apply(5, None, Some(true), None);
+        assert_eq!(run.report().selected, Some(2));
+        run.select(Some(5));
+        assert_eq!(run.report().selected, Some(2));
     }
 
     #[test]
