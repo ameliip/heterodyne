@@ -113,6 +113,10 @@ enum Command {
         /// Samples blanked before and after each impulse, in µs
         #[arg(long, value_name = "US", default_value_t = heterodyne_dsp::voice::NB_WIDTH_US)]
         nb_width: f64,
+        /// Automatic notch of stable narrow carriers in the NFM channel, before the
+        /// demodulator
+        #[arg(long)]
+        auto_notch: bool,
         /// Turn off all the voice processing (band-pass, de-emphasis, noise blanker, AGC at
         /// -3 dBFS with soft limiter, squelch tail): the audio is the plain demodulator output.
         /// By default it is on in nfm, am, usb, lsb and cw, always off in wfm
@@ -645,6 +649,7 @@ fn main() -> Result<()> {
             deemph,
             nb,
             nb_width,
+            auto_notch,
             no_voice_filter,
             nr,
             nr_level,
@@ -657,6 +662,7 @@ fn main() -> Result<()> {
                 nb,
                 nb_width,
                 off: no_voice_filter,
+                auto_notch,
                 nr: nr::NrArgs {
                     method: nr.and_then(|c| c.0),
                     level_db: nr_level,

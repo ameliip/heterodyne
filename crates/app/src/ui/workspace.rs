@@ -339,6 +339,8 @@ pub(crate) struct VfoState {
     pub(crate) skip_silence: bool,
     /// Voice band-pass and de-emphasis (NFM and AM).
     pub(crate) voice_filter: bool,
+    /// Automatic notch of narrow carriers in the NFM channel.
+    pub(crate) auto_notch: bool,
     /// Noise blanker on; the threshold is kept while it is off.
     pub(crate) noise_blanker: bool,
     pub(crate) nb_threshold_db: f64,
@@ -386,6 +388,7 @@ pub(crate) fn vfo_specs(vfos: &[VfoState], active: usize) -> Vec<VfoSpec> {
             record: vfo.recording,
             skip_silence: vfo.skip_silence,
             voice_filter: vfo.voice_filter,
+            auto_notch: vfo.auto_notch,
             noise_blanker: vfo.nb_threshold(),
             noise_reduction: vfo.nr_config(),
             pocsag: vfo.pocsag,
@@ -432,6 +435,7 @@ fn radio_config(center_freq_hz: f64, master_volume: f32, vfo: &VfoState) -> Radi
         volume: master_volume,
         skip_silence: vfo.skip_silence,
         voice_filter: Some(vfo.voice_filter),
+        auto_notch: vfo.auto_notch,
         noise_blanker: vfo.noise_blanker,
         nb_threshold_db: Some(vfo.nb_threshold_db),
         noise_reduction: Some(vfo.nr.config_name().to_string()),
@@ -802,6 +806,7 @@ impl Workspace {
             recording: false,
             skip_silence: false,
             voice_filter: true,
+            auto_notch: false,
             noise_blanker: false,
             nb_threshold_db: NB_THRESHOLD_DEFAULT_DB,
             nr: NrChoice::Off,
@@ -846,6 +851,7 @@ impl Workspace {
         }
         state.skip_silence = radio.skip_silence;
         state.voice_filter = radio.voice_filter.unwrap_or(true);
+        state.auto_notch = radio.auto_notch;
         state.noise_blanker = radio.noise_blanker;
         if let Some(db) = radio.nb_threshold_db {
             state.nb_threshold_db = clamp_threshold(db);
@@ -1641,6 +1647,13 @@ impl Workspace {
     /// restarting it: the audio goes on without a hole.
     pub(crate) fn toggle_voice_filter(&mut self) {
         self.vfos[self.active].voice_filter = !self.vfos[self.active].voice_filter;
+        self.schedule_save();
+        self.send_vfo();
+    }
+
+    /// Turns the automatic notch of the active VFO on or off without restarting it.
+    pub(crate) fn toggle_auto_notch(&mut self) {
+        self.vfos[self.active].auto_notch = !self.vfos[self.active].auto_notch;
         self.schedule_save();
         self.send_vfo();
     }

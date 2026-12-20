@@ -65,6 +65,8 @@ pub struct VoiceArgs {
     pub nb_width: f64,
     /// Everything off.
     pub off: bool,
+    /// Automatic notch of narrow carriers before the NFM discriminator.
+    pub auto_notch: bool,
     /// Noise reduction on the 48 kHz audio, independent of `off` (never in wfm).
     pub nr: NrArgs,
 }
@@ -165,6 +167,9 @@ pub fn demod(
         cfg.bandwidth_hz = bw;
         cfg.squelch_dbfs = squelch;
         check_in_band(cfg.offset_hz, cfg.bandwidth_hz(), fs)?;
+        if voice.auto_notch && !matches!(mode, Mode::Nfm { .. }) {
+            bail!("--auto-notch is only for nfm channels, not {}", mode.name());
+        }
         let file = out.join(format!("{stem}_{:.0}_{}.wav", freq, mode.name()));
         // Stereo exists only for broadcast transmissions.
         let stereo = stereo && mode == Mode::Wfm;
@@ -177,6 +182,7 @@ pub fn demod(
         names.push((file, freq, mode, cfg.bandwidth_hz()));
         let mut vfo = Vfo::new(fs, cfg);
         vfo.set_voice(voice.config(mode, cfg.bandwidth_hz()));
+        vfo.set_auto_notch(voice.auto_notch);
         if stereo {
             vfo.enable_stereo();
         }
@@ -247,6 +253,9 @@ pub fn demod(
                 "  noise blanker: {:.2}% of the samples blanked",
                 100.0 * vfo.blanked_fraction()
             );
+        }
+        if vfo.auto_notch() {
+            println!("  auto notch: {} lines notched", vfo.auto_notch_lines());
         }
         match reducer {
             Some(nr) => println!(

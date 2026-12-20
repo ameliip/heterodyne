@@ -83,6 +83,12 @@ pub fn nr_applies(mode: Mode) -> bool {
     mode != Mode::Wfm
 }
 
+/// The automatic notch works only in NFM: in AM it would notch the carrier, in CW and SSB
+/// a steady tone may be the wanted signal, and WFM is too wide.
+pub fn auto_notch_applies(mode: Mode) -> bool {
+    matches!(mode, Mode::Nfm { .. })
+}
+
 /// Level moved by `delta` dB, kept within the offered range.
 pub fn step_nr_level(level_db: f64, delta: f64) -> f64 {
     clamp_nr_level(level_db + delta)

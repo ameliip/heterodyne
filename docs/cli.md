@@ -244,6 +244,7 @@ heterodyne demod [OPTIONS] --vfo <FREQ:MODE[:BW]> <PATH>
 | `--deemph <US\|off>` | µs | 750 nfm | De-emphasis, unity gain at 1 kHz |
 | `--nb <DB\|off>` | dB | off | Noise blanker on the channel IQ: threshold above the mean power |
 | `--nb-width <US>` | µs | 50 | Samples blanked before and after each impulse |
+| `--auto-notch` | flag | off | Automatic notch of stable narrow carriers in the NFM channel |
 | `--no-voice-filter` | flag | off | Plain demodulator output: no voice processing at all |
 | `--nr <off\|spectral\|rnnoise>` | method | off | Noise reduction of the voice (never in `wfm`) |
 | `--nr-level <DB>` | dB, 3-40 | 15 | Largest attenuation of the noise reduction |
@@ -264,6 +265,13 @@ that never touches what the decoders read (multiplex, discriminator, wideband IQ
 
 `wfm` never has voice processing. `--no-voice-filter` gives the plain demodulator output, as
 before the voice chain existed (and can clip).
+
+**Auto notch** (`--auto-notch`, NFM only) works on the channel IQ before the discriminator, so
+an in-channel carrier does not produce a beat or a tone in the audio. A 2048-sample FFT looks
+for stable narrow lines at least 10 dB above the passband median inside the channel; a line is
+notched only after three consecutive frames, up to eight lines per channel, each with a 150 Hz
+half-width complex adaptive canceller. Modulation and speech are not tracked. The option is
+rejected for modes other than `nfm`.
 
 **Noise reduction** (`--nr`, off by default) works on the 48 kHz audio after the voice chain,
 and also with `--no-voice-filter`:

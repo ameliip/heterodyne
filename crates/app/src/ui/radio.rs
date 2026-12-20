@@ -25,7 +25,8 @@ use crate::ui::theme::{
 use crate::ui::widgets::{button, freq_spinner, slider};
 use crate::ui::workspace::{ModeKind, SourceKind, Workspace};
 use crate::voice_settings::{
-    NB_THRESHOLD_STEP_DB, NR_LEVEL_STEP_DB, NrChoice, blanker_applies, filter_applies, nr_applies,
+    NB_THRESHOLD_STEP_DB, NR_LEVEL_STEP_DB, NrChoice, auto_notch_applies, blanker_applies,
+    filter_applies, nr_applies,
 };
 use crate::waterfall::Waterfall;
 
@@ -802,8 +803,14 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     let vfo = &ws.vfos[ws.active];
     let mode = vfo.config().mode;
     let filter_on = filter_applies(mode);
+    let notch_on = auto_notch_applies(mode);
     let nb_on = blanker_applies(mode);
     let threshold = format!("{:.0} dB", vfo.nb_threshold_db);
+    let notched = ws
+        .status
+        .get(&vfo.id)
+        .and_then(|s| s.auto_notch_lines)
+        .map_or("-".to_string(), |lines| lines.to_string());
     let blanked = ws
         .status
         .get(&vfo.id)
@@ -847,7 +854,7 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
             .flex_col()
             .justify_center()
             .child(
-                div().flex().justify_start().child(
+                div().flex().items_center().justify_start().child(
                     Switch::new("vfo-voice-filter")
                         .label("Voice filter")
                         .checked(vfo.voice_filter && filter_on)
@@ -860,6 +867,28 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                             cx.notify();
                         })),
                 ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_start()
+                    .mt(px(4.0))
+                    .child(
+                        Switch::new("vfo-auto-notch")
+                            .label("Auto notch")
+                            .checked(vfo.auto_notch && notch_on)
+                            .disabled(!notch_on)
+                            .with_size(Size::Small)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                if auto_notch_applies(view.vfos[view.active].config().mode)
+                                    && view.vfos[view.active].auto_notch != *checked
+                                {
+                                    view.toggle_auto_notch();
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -947,6 +976,14 @@ fn voice_card(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
                     .mt(px(8.0))
                     .child(div().text_color(rgb(TEXT_DIM)).child("Blanked"))
                     .child(div().text_color(rgb(TEXT_DIM)).child(blanked)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(rgb(TEXT_DIM)).child("Notched"))
+                    .child(div().text_color(rgb(TEXT_DIM)).child(notched)),
             )
             .child(
                 div()

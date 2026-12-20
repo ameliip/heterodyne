@@ -12,6 +12,7 @@ use crate::demod::{AmDemod, Deemphasis, FmDemod};
 use crate::denoise::NrConfig;
 use crate::fir::{Fir, lowpass_auto};
 use crate::nco::Nco;
+use crate::notch::AutoNotch;
 use crate::nr_stage::NrStage;
 use crate::resample::Resampler;
 use crate::stereo::PilotLoop;
@@ -208,6 +209,8 @@ pub struct Vfo {
     /// [`Vfo::set_noise_reduction`] is called (then it stays, to keep its history).
     nr: Option<NrStage>,
     nr_in: Vec<f32>,
+    /// Automatic narrow-line notch on the channel IQ, before the demodulator.
+    auto_notch: Option<AutoNotch>,
 }
 
 impl Vfo {
@@ -270,7 +273,41 @@ impl Vfo {
             blanker: None,
             nr: None,
             nr_in: Vec::new(),
+            auto_notch: None,
         }
+    }
+
+    /// Enables or disables the automatic notch of stable narrow carriers in the channel IQ.
+    /// It works only in NFM and before the discriminator; changing it does not restart the VFO.
+    pub fn set_auto_notch(&mut self, enabled: bool) {
+        if !enabled || !matches!(self.config.mode, Mode::Nfm { .. }) {
+            self.auto_notch = None;
+            return;
+        }
+        if self.auto_notch.is_none() {
+            self.auto_notch = Some(AutoNotch::new(
+                self.ddc.out_rate(),
+                self.config.bandwidth_hz(),
+            ));
+        }
+    }
+
+    /// True while the automatic notch is active.
+    pub fn auto_notch(&self) -> bool {
+        self.auto_notch.is_some()
+    }
+
+    /// Number of narrow lines currently being notched.
+    pub fn auto_notch_lines(&self) -> usize {
+        self.auto_notch.as_ref().map_or(0, AutoNotch::line_count)
+    }
+
+    /// Frequencies of the lines currently being notched, in Hz from the channel center.
+    pub fn auto_notch_frequencies_hz(&self) -> Vec<f64> {
+        self.auto_notch
+            .as_ref()
+            .map(AutoNotch::line_frequencies_hz)
+            .unwrap_or_default()
     }
 
     /// Sets the noise reduction of the audio (`None` = off). It works on the 48 kHz audio
@@ -443,6 +480,9 @@ impl Vfo {
         }
         if config.offset_hz != self.config.offset_hz {
             self.ddc.set_offset(tuning(&config).0);
+            if let Some(notch) = &mut self.auto_notch {
+                notch.reset();
+            }
         }
         if config.squelch_dbfs != self.config.squelch_dbfs {
             self.squelch.set_threshold(config.squelch_dbfs);
@@ -469,6 +509,9 @@ impl Vfo {
                 .ddc
                 .process_with(input, &mut self.channel, |x| nb.process(x)),
             None => self.ddc.process(input, &mut self.channel),
+        }
+        if let Some(notch) = &mut self.auto_notch {
+            notch.process(&mut self.channel);
         }
         self.audio.clear();
         if let Some(mpx) = &mut self.mpx {
@@ -933,6 +976,44 @@ mod tests {
         assert!(y.iter().all(|v| v.abs() < 1.0));
         let peak = y[24_000..].iter().fold(0f32, |a, v| a.max(v.abs()));
         assert!((peak - 0.708).abs() < 0.05, "peak {peak}");
+    }
+
+    #[test]
+    fn auto_notch_removes_an_in_channel_carrier_before_the_discriminator() {
+        // Two close carriers (a comb pair) beat inside the NFM channel, making a 1335 Hz
+        // discriminator tone. Notching both leaves no signal and no tone.
+        let cfg = nfm_config();
+        let mut x = carrier(-24_016.0, 0.1, 250_000);
+        for (s, add) in x.iter_mut().zip(carrier(-22_681.0, 0.1, 250_000)) {
+            *s += add;
+        }
+        let plain = run(cfg, &x);
+        let mut vfo = Vfo::new(FS, cfg);
+        vfo.set_auto_notch(true);
+        assert!(vfo.auto_notch());
+        let mut cleaned = Vec::new();
+        for chunk in x.chunks(4096) {
+            vfo.process(chunk, &mut cleaned);
+        }
+        assert_eq!(vfo.auto_notch_lines(), 2);
+        let frequencies = vfo.auto_notch_frequencies_hz();
+        assert!((frequencies[0] + 4_016.0).abs() < 50.0, "{frequencies:?}");
+        assert!((frequencies[1] + 2_681.0).abs() < 50.0, "{frequencies:?}");
+        let tone = |y: &[f32]| tone_fit(&y[24_000..], AUDIO_RATE, &[1_335.0]).tone_power[0];
+        let (before, after) = (tone(&plain), tone(&cleaned));
+        let drop_db = 10.0 * (after / before).log10();
+        assert!(
+            drop_db < -20.0,
+            "only {drop_db:.1} dB ({before} -> {after})"
+        );
+
+        // Turning it off clears the tracks; it is only available in NFM.
+        vfo.set_auto_notch(false);
+        assert!(!vfo.auto_notch());
+        assert_eq!(vfo.auto_notch_lines(), 0);
+        let mut am = Vfo::new(FS, VfoConfig::new(0.0, Mode::Am));
+        am.set_auto_notch(true);
+        assert!(!am.auto_notch());
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod fir;
 pub mod measure;
 pub mod modem;
 pub mod nco;
+pub mod notch;
 pub mod nr_stage;
 pub mod resample;
 pub mod spectrum;

@@ -74,6 +74,8 @@ pub struct VfoSpec {
     pub skip_silence: bool,
     /// Voice band-pass and de-emphasis (NFM and AM), for listening and recording.
     pub voice_filter: bool,
+    /// Automatic notch of narrow carriers in the NFM channel, before the demodulator.
+    pub auto_notch: bool,
     /// Noise blanker threshold in dB above the mean power; `None` = off.
     pub noise_blanker: Option<f64>,
     /// Noise reduction of the audio, for listening and recording; `None` = off (always off
@@ -174,6 +176,8 @@ pub struct VfoStatus {
     pub blanked_pct: Option<f32>,
     /// Mean change of level from the noise reduction, in dB, while it is on.
     pub nr_db: Option<f32>,
+    /// Number of narrow lines currently notched by the automatic notch, while it is on.
+    pub auto_notch_lines: Option<usize>,
     /// The FM station is broadcasting in stereo (19 kHz pilot present).
     pub stereo: bool,
     /// TETRA cell status, when the VFO decodes it.
@@ -343,12 +347,14 @@ fn build_vfo(
     config: VfoConfig,
     voice: VoiceConfig,
     nr: Option<NrConfig>,
+    auto_notch: bool,
 ) -> (Vfo, Option<RdsDecoder>) {
     let mut vfo = Vfo::new(sample_rate, config);
     vfo.set_voice(voice);
     // Called even when off: the VFO keeps the last second of audio, so that switching the
     // noise reduction on later is crossfaded without a hole.
     vfo.set_noise_reduction(nr);
+    vfo.set_auto_notch(auto_notch);
     let rds = (config.mode == Mode::Wfm).then(|| {
         vfo.enable_mpx();
         vfo.enable_stereo();
@@ -364,6 +370,7 @@ impl Slot {
             spec.config,
             spec_voice(&spec),
             spec.noise_reduction,
+            spec.auto_notch,
         );
         Slot {
             spec,
@@ -414,8 +421,15 @@ impl Slot {
             }
             self.vfo.set_voice(voice);
             self.vfo.set_noise_reduction(spec.noise_reduction);
+            self.vfo.set_auto_notch(spec.auto_notch);
         } else {
-            (self.vfo, self.rds) = build_vfo(sample_rate, config, voice, spec.noise_reduction);
+            (self.vfo, self.rds) = build_vfo(
+                sample_rate,
+                config,
+                voice,
+                spec.noise_reduction,
+                spec.auto_notch,
+            );
         }
     }
 
@@ -438,6 +452,7 @@ impl Slot {
             self.spec.config,
             spec_voice(&self.spec),
             self.spec.noise_reduction,
+            self.spec.auto_notch,
         );
         self.sync_pocsag(sample_rate, center_freq, true, sink, error);
         self.sync_aprs(sample_rate, true);
@@ -2049,6 +2064,10 @@ impl Worker {
                             .is_some()
                             .then(|| (100.0 * slot.vfo.blanked_fraction()) as f32),
                         nr_db: slot.vfo.noise_reduction_db().map(|db| db as f32),
+                        auto_notch_lines: slot
+                            .vfo
+                            .auto_notch()
+                            .then(|| slot.vfo.auto_notch_lines()),
                         stereo: slot.vfo.stereo_locked(),
                         tetra: slot.tetra.as_ref().map(TetraRun::status),
                         edacs: slot.edacs.as_ref().map(EdacsRun::status),
@@ -2180,6 +2199,7 @@ mod tests {
             record: false,
             skip_silence: false,
             voice_filter: false,
+            auto_notch: false,
             noise_blanker: None,
             noise_reduction: None,
             pocsag: false,
@@ -2632,6 +2652,7 @@ mod tests {
             record: false,
             skip_silence: false,
             voice_filter: true,
+            auto_notch: false,
             noise_blanker: None,
             noise_reduction: None,
             pocsag: false,

@@ -81,6 +81,8 @@ pub struct RadioConfig {
     /// Voice band-pass and de-emphasis; missing = on (the default for NFM and AM).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_filter: Option<bool>,
+    /// Automatic notch of narrow carriers in the NFM channel.
+    pub auto_notch: bool,
     pub noise_blanker: bool,
     /// Noise blanker threshold in dB; missing = default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,6 +295,7 @@ mod tests {
                 volume: 0.35,
                 skip_silence: true,
                 voice_filter: Some(false),
+                auto_notch: true,
                 noise_blanker: true,
                 nb_threshold_db: Some(14.0),
                 noise_reduction: Some("spectral".to_string()),
