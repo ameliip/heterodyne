@@ -33,11 +33,12 @@ use crate::scope::ViewRange;
 use crate::tetra::{ActivityFilter, TrunkReport};
 use crate::ui::aviation::AviationView;
 use crate::ui::radio::{RadioView, bookmark_manager_overlay};
-use crate::ui::theme::{BACKGROUND, GRID, PANEL, TEXT};
+use crate::ui::theme::{BACKGROUND, CYAN, GRID, PANEL, TEXT};
 use crate::ui::trunking::TrunkingView;
 use crate::ui::vfo_bar::{source_readout, vfo_pills};
 use crate::ui::voice::VoiceView;
 use crate::ui::widgets::button;
+use crate::update::AvailableUpdate;
 use crate::voice_settings::{
     NB_THRESHOLD_DEFAULT_DB, NR_LEVEL_DEFAULT_DB, NrChoice, clamp_nr_level, clamp_threshold,
     nr_config, step_nr_level, step_threshold,
@@ -49,12 +50,16 @@ pub(crate) const MAX_VFOS: usize = 8;
 const TUNE_STEP_HZ: f64 = 100.0;
 /// Quiet time before the settings are written after the last change, in milliseconds.
 const CONFIG_SAVE_DEBOUNCE_MS: u64 = 800;
+/// Height from the top edge that reveals the fullscreen window controls, in pixels.
+const FULLSCREEN_REVEAL_HEIGHT: f32 = 44.0;
 
 /// A settings write asked by the UI: radio/source changes are debounced, station and bookmarks
 /// are written right away.
 enum SaveRequest {
     Debounced(AppConfig),
     Now(AppConfig),
+    /// Synchronous write used when the window closes or the app quits.
+    Flush(AppConfig, Sender<()>),
 }
 
 /// Starts the background writer that debounces the settings and never blocks the UI thread.
@@ -91,6 +96,11 @@ fn spawn_config_saver() -> Sender<SaveRequest> {
                 Some(SaveRequest::Now(config)) => {
                     pending = None;
                     config.save();
+                }
+                Some(SaveRequest::Flush(config, done)) => {
+                    pending = None;
+                    config.save();
+                    let _ = done.send(());
                 }
                 None => {}
             }
@@ -761,6 +771,10 @@ pub struct Workspace {
     pub(crate) squelch_slider: Entity<SliderState>,
     pub(crate) gain_slider: Entity<SliderState>,
     pub(crate) volume_slider: Entity<SliderState>,
+    /// Whether the hover-revealed fullscreen window bar is shown.
+    fullscreen_bar_visible: bool,
+    /// Newer version announced by the last background update check, if any.
+    available_update: Option<AvailableUpdate>,
 }
 
 /// Gain to fall back to when leaving AGC: the tuner step closest to mid-range.
@@ -868,6 +882,19 @@ impl Workspace {
     }
 
     pub fn new(engine: Engine, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Save immediately before the window closes or the app quits: a debounced write could
+        // otherwise be lost on exit.
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak.update(cx, |view, _| view.flush_config());
+            true
+        });
+        cx.on_app_quit(|this, _| {
+            this.flush_config();
+            async {}
+        })
+        .detach();
+
         let radio = RadioView::new(engine.info.sample_rate);
         let trunking = TrunkingView::new();
         let aviation = AviationView::new();
@@ -1107,6 +1134,30 @@ impl Workspace {
         })
         .detach();
 
+        // Notify-only update check: at most once a day, on a background thread so the UI
+        // never waits for the network.
+        if config.update.check_automatically
+            && crate::update::is_due(config.update.last_checked_unix, crate::update::now_unix())
+        {
+            let checked_at = crate::update::now_unix();
+            let (update_tx, update_rx) = async_channel::bounded(1);
+            let _ = std::thread::Builder::new()
+                .name("update-check".into())
+                .spawn(move || {
+                    let result = crate::update::check(env!("CARGO_PKG_VERSION"));
+                    let _ = update_tx.send_blocking((checked_at, result));
+                });
+            cx.spawn(async move |this, cx| {
+                if let Ok((checked_at, result)) = update_rx.recv().await {
+                    let _ = this.update(cx, |view, cx| {
+                        view.apply_update_check(checked_at, result);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
         // Auto-locate runs `curl` on a plain thread; its result comes back through this
         // channel and is applied on the UI thread.
         let (locate_tx, locate_rx) = async_channel::unbounded();
@@ -1289,8 +1340,19 @@ impl Workspace {
             squelch_slider,
             gain_slider,
             volume_slider,
+            fullscreen_bar_visible: false,
+            available_update: None,
             engine,
         }
+    }
+
+    /// Writes the current settings synchronously, flushing any pending debounced write.
+    fn flush_config(&mut self) {
+        let config = self.snapshot_config();
+        self.config = config.clone();
+        let (done, wait) = channel();
+        let _ = self.save_tx.send(SaveRequest::Flush(config, done));
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(500));
     }
 
     /// Current settings, ready to be written.
@@ -1327,6 +1389,7 @@ impl Workspace {
                 learn: false,
             },
             bookmarks: self.config.bookmarks.clone(),
+            update: self.config.update.clone(),
         }
     }
 
@@ -1342,6 +1405,32 @@ impl Workspace {
         let config = self.snapshot_config();
         self.config = config.clone();
         let _ = self.save_tx.send(SaveRequest::Now(config));
+    }
+
+    /// Records the result of a background update check and shows a notice when a newer
+    /// version is available. Errors are ignored silently.
+    fn apply_update_check(
+        &mut self,
+        checked_at: u64,
+        result: Result<Option<AvailableUpdate>, String>,
+    ) {
+        self.config.update.last_checked_unix = Some(checked_at);
+        if self.config.update.check_automatically
+            && let Ok(Some(update)) = result
+        {
+            self.available_update = Some(update);
+        }
+        self.schedule_save();
+    }
+
+    /// Enables or disables automatic update checks from the top bar.
+    pub(crate) fn toggle_update_checks(&mut self, cx: &mut Context<Self>) {
+        self.config.update.check_automatically = !self.config.update.check_automatically;
+        if !self.config.update.check_automatically {
+            self.available_update = None;
+        }
+        self.schedule_save();
+        cx.notify();
     }
 
     /// Saved bookmarks, in file order.
@@ -2513,6 +2602,17 @@ impl Workspace {
                 }),
             ));
         }
+        let checks = self.config.update.check_automatically;
+        bar = bar.child(button(
+            "update-check-toggle",
+            if checks {
+                "Updates: On"
+            } else {
+                "Updates: Off"
+            },
+            checks,
+            cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_update_checks(cx)),
+        ));
 
         bar
     }
@@ -2539,6 +2639,17 @@ impl Workspace {
     }
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.flush_config();
+    }
+}
+
+/// Whether the fullscreen window controls should be revealed for a pointer at `mouse_y`.
+fn fullscreen_bar_visible(fullscreen: bool, mouse_y: f32) -> bool {
+    fullscreen && mouse_y <= FULLSCREEN_REVEAL_HEIGHT
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for image in self.radio.to_drop.drain(..) {
@@ -2549,6 +2660,87 @@ impl Render for Workspace {
             self.radio.update_rates();
         }
         let manager = bookmark_manager_overlay(self, window, cx);
+        let fullscreen = window.is_fullscreen();
+        if !fullscreen {
+            self.fullscreen_bar_visible = false;
+        }
+        let fullscreen_bar = (fullscreen && self.fullscreen_bar_visible).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .bg(rgb(PANEL))
+                .border_b_1()
+                .border_color(rgb(GRID))
+                .child(button(
+                    "fullscreen-close",
+                    "Close",
+                    false,
+                    cx.listener(|this, _: &ClickEvent, window, _| {
+                        this.flush_config();
+                        window.remove_window();
+                    }),
+                ))
+                .child(button(
+                    "fullscreen-minimize",
+                    "Minimize",
+                    false,
+                    cx.listener(|_, _: &ClickEvent, window, _| window.minimize_window()),
+                ))
+                .child(button(
+                    "fullscreen-exit",
+                    "Exit Full Screen",
+                    false,
+                    cx.listener(|_, _: &ClickEvent, window, _| window.toggle_fullscreen()),
+                ))
+        });
+
+        let update_banner = self.available_update.as_ref().map(|update| {
+            let release_url = update.release_url.clone();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .bg(rgb(PANEL))
+                .border_b_1()
+                .border_color(rgb(CYAN))
+                .text_color(rgb(TEXT))
+                .child(format!(
+                    "Update available: v{} — notify-only check",
+                    update.version
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(button(
+                            "update-dismiss",
+                            "Dismiss",
+                            false,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.available_update = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(button(
+                            "update-open-release",
+                            "Open release page",
+                            true,
+                            move |_: &ClickEvent, _, cx| cx.open_url(&release_url),
+                        )),
+                )
+        });
 
         div()
             .relative()
@@ -2558,7 +2750,16 @@ impl Render for Workspace {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
             .text_sm()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let visible =
+                    fullscreen_bar_visible(window.is_fullscreen(), f32::from(event.position.y));
+                if visible != this.fullscreen_bar_visible {
+                    this.fullscreen_bar_visible = visible;
+                    cx.notify();
+                }
+            }))
             .child(self.top_bar(cx))
+            .children(update_banner)
             .child(match self.view {
                 AppView::Radio => RadioView::render(self, window, cx),
                 AppView::Trunking => TrunkingView::render(self, window, cx),
@@ -2566,6 +2767,7 @@ impl Render for Workspace {
                 AppView::Voice => VoiceView::render(self, window, cx),
             })
             .child(self.status_bar())
+            .children(fullscreen_bar)
             .children(manager)
             // `gpui-component` keeps dialogs in `Root`, but `Root` only paints the view: the
             // dialog layer must be rendered by the child view, otherwise `open_alert_dialog`
@@ -2577,9 +2779,9 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModeKind, VfoState, Workspace, added_vfo, format_dmr_control_mhz, manual_gain_default,
-        parse_dmr_control_mhz, radio_config, rate_choices, rate_label, saved_vfo_volume, snap_gain,
-        vfo_specs,
+        ModeKind, VfoState, Workspace, added_vfo, format_dmr_control_mhz, fullscreen_bar_visible,
+        manual_gain_default, parse_dmr_control_mhz, radio_config, rate_choices, rate_label,
+        saved_vfo_volume, snap_gain, vfo_specs,
     };
     use crate::config::RadioConfig;
 
@@ -2725,5 +2927,13 @@ mod tests {
         vfo.offset_hz = 122_000.0;
         assert_eq!(vfo.band(), (122_000.0, 125_000.0));
         assert!(!vfo.out_of_band(250_000.0));
+    }
+
+    #[test]
+    fn fullscreen_bar_reveals_only_at_the_top_in_fullscreen() {
+        assert!(fullscreen_bar_visible(true, 0.0));
+        assert!(fullscreen_bar_visible(true, 44.0));
+        assert!(!fullscreen_bar_visible(true, 44.1));
+        assert!(!fullscreen_bar_visible(false, 0.0));
     }
 }

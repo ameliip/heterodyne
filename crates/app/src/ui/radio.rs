@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use crate::aprs::AprsReport;
 use crate::config::Bookmark;
-use crate::engine::{FFT_SIZE, recordings_dir};
+use crate::engine::{FFT_SIZE, event_log_dir};
 use crate::scope::{ViewRange, format_mhz, ticks};
 use crate::ui::theme::{
     ACCENT, BACKGROUND, GRID, PANEL, TEXT, TEXT_DIM, TRACE, vfo_color, with_alpha,
@@ -1969,7 +1969,7 @@ fn start_bookmark_edit(
     ws.bookmark_edit_bandwidth = bookmark.bandwidth_index.min(2);
 }
 
-/// Validates the edit fields and writes the bookmark back to `heterodyne.toml`.
+/// Validates the edit fields and writes the bookmark back to the settings file.
 fn finish_bookmark_edit(
     ws: &mut Workspace,
     index: usize,
@@ -2301,7 +2301,7 @@ fn events_panel(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<Div> {
         .child(format!(
             "Events ({})   log in {}",
             ws.events.len(),
-            recordings_dir().display()
+            event_log_dir().display()
         ))
         .child(button(
             "events-clear",

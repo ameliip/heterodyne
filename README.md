@@ -15,13 +15,28 @@ cargo build --release -p heterodyne-cli   # headless CLI
 cargo build --release -p heterodyne-app   # desktop GUI (heavy)
 ```
 
-CLI reference: [docs/cli.md](docs/cli.md).
+CLI reference: [docs/cli.md](docs/cli.md). Packaging, installer, release procedure and
+unsigned-build notes: [RELEASING.md](RELEASING.md).
 
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test
+cargo test -p heterodyne-app -q
 ```
+
+## User data
+
+Settings, logs and recordings are stored per user, not next to the executable:
+
+- macOS: settings and recordings in `~/Library/Application Support/Heterodyne/`, logs in
+  `~/Library/Logs/Heterodyne/`.
+- Windows: settings and logs in `%APPDATA%\Heterodyne\`, recordings in
+  `Documents\Heterodyne\recordings\`.
+
+Older files next to the executable are migrated automatically. Automatic update checks only
+notify the user and can be disabled from the top bar or in the `[update]` section of
+`heterodyne.toml`.
 
 ## License
 

@@ -5,9 +5,10 @@
 //! Samples come from a [`Source`]: it sets the pace, whether a receiver or a
 //! recording played back in real time.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -31,6 +32,7 @@ use crate::adsb_run::{AdsbRun, sync_adsb};
 use crate::aprs::{AprsReport, STATION_TTL_S, StationTable};
 use crate::aprs_run::{AprsRun, sync_aprs};
 use crate::audio::{AudioOut, AudioReport};
+use crate::config::Paths;
 use crate::dmr::{DmrReport, DmrStatus};
 use crate::dmr_run::{DmrRun, sync_dmr};
 use crate::edacs::{EdacsReport, EdacsStatus};
@@ -148,6 +150,8 @@ pub enum Command {
     /// keep their frequency and their audio, decoders and the IQ recording start again at the
     /// new rate. When idle it becomes the rate of the idle band.
     SampleRate(f64),
+    /// Closes the source, recordings and decoders and terminates the engine thread.
+    Shutdown,
 }
 
 /// RDS data of the station a WFM VFO is tuned to.
@@ -244,6 +248,8 @@ pub struct Engine {
     pub commands: Sender<Command>,
     /// Audio device format, or the reason there is no audio.
     pub audio_status: Arc<OnceLock<String>>,
+    /// Handle of the engine thread, joined on drop.
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Engine {
@@ -252,13 +258,15 @@ impl Engine {
         self.info.name == IDLE_SOURCE_NAME
     }
 
-    /// Starts the processing thread. With `source` set to `None` the engine starts idle and
-    /// waits for an `OpenSource` command; otherwise it processes the given source at once.
-    pub fn start(
+    /// Starts the processing thread with explicit per-user directories. With `source` set to
+    /// `None` the engine starts idle and waits for an `OpenSource` command; otherwise it processes
+    /// the given source at once.
+    pub fn start_with_paths(
         source: Option<Box<dyn Source>>,
         tuning: Tuning,
         vfos: Vec<VfoSpec>,
         volume: f32,
+        paths: Paths,
     ) -> Result<Engine> {
         let info = match &source {
             Some(source) => source.info().clone(),
@@ -285,8 +293,9 @@ impl Engine {
             gains_db: gains_db.clone(),
             edacs_table: LcnTable::default(),
             dmr_sites: Vec::new(),
+            paths,
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("engine".into())
             .spawn(move || worker.run())
             .context("starting the engine thread")?;
@@ -297,7 +306,20 @@ impl Engine {
             frames,
             commands,
             audio_status,
+            thread: Some(thread),
         })
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Unblock any pending frame send, then ask the worker to finalize recordings and
+        // decoders and wait for it so shutdown closes files cleanly.
+        self.frames.close();
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -869,18 +891,29 @@ struct Worker {
     edacs_table: LcnTable,
     /// DMR site profiles, keyed by control-channel frequency.
     dmr_sites: Vec<DmrSite>,
+    /// Per-user settings, log and recordings directories.
+    paths: Paths,
 }
 
-/// Directory of the audio recordings, next to the executable.
+/// Directory of the audio recordings in the current user's data directories.
 pub fn recordings_dir() -> PathBuf {
-    crate::config::app_dir().join("recordings")
+    Paths::platform().recordings_dir
+}
+
+/// Directory of the daily event logs in the current user's log directory.
+pub fn event_log_dir() -> PathBuf {
+    Paths::platform().log_dir
 }
 
 /// Opens the recording file of a VFO: two channels in WFM, mono otherwise.
 /// Also returns whether it has two channels.
-fn open_writer(spec: &VfoSpec, center_freq: f64) -> std::io::Result<(WavWriter, bool)> {
-    let dir = recordings_dir();
-    std::fs::create_dir_all(&dir)?;
+fn open_writer(
+    recordings_dir: &Path,
+    spec: &VfoSpec,
+    center_freq: f64,
+) -> std::io::Result<(WavWriter, bool)> {
+    let dir = recordings_dir;
+    std::fs::create_dir_all(dir)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -909,11 +942,11 @@ struct IqRecording {
 }
 
 impl IqRecording {
-    /// Opens a new file in `recordings\`. From the receiver it saves in `cu8`, its native
-    /// format; from a recording played back in `cf32_le`, to avoid losing precision.
-    fn start(info: &SourceInfo, center_freq: f64) -> Result<IqRecording> {
-        let dir = recordings_dir();
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    /// Opens a new file in the recordings directory. From the receiver it saves in `cu8`, its
+    /// native format; from a recording played back in `cf32_le`, to avoid losing precision.
+    fn start(recordings_dir: &Path, info: &SourceInfo, center_freq: f64) -> Result<IqRecording> {
+        let dir = recordings_dir;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -967,14 +1000,17 @@ struct CallCapture {
     pre: IqHistory,
     post_left: usize,
     recording: Option<IqRecording>,
+    /// Directory where triggered captures are saved.
+    recordings_dir: PathBuf,
 }
 
 impl CallCapture {
-    fn new(sample_rate: f64) -> Self {
+    fn new(sample_rate: f64, recordings_dir: PathBuf) -> Self {
         CallCapture {
             pre: IqHistory::new((sample_rate * CAPTURE_PRE_S) as usize),
             post_left: 0,
             recording: None,
+            recordings_dir,
         }
     }
 
@@ -1002,7 +1038,7 @@ impl CallCapture {
         error: &mut Option<String>,
     ) {
         if trigger && self.recording.is_none() {
-            match IqRecording::start(info, center_freq) {
+            match IqRecording::start(&self.recordings_dir, info, center_freq) {
                 Ok(mut rec) => {
                     let (older, newer) = self.pre.as_slices();
                     for part in [older, newer] {
@@ -1084,6 +1120,7 @@ fn apply_specs(
     center_freq: f64,
     table: &LcnTable,
     dmr_sites: &[DmrSite],
+    recordings_dir: &Path,
     sink: &mut Sink,
     error: &mut Option<String>,
     acars: &mut Closing<'_>,
@@ -1118,7 +1155,7 @@ fn apply_specs(
         slot.sync_edacs(sample_rate, center_freq, false, table, sink, error);
         slot.sync_dmr(sample_rate, center_freq, false, dmr_sites, sink, error);
         match (spec.record, slot.writer.is_some()) {
-            (true, false) => match open_writer(spec, center_freq) {
+            (true, false) => match open_writer(recordings_dir, spec, center_freq) {
                 Ok((writer, stereo)) => {
                     slot.writer = Some(writer);
                     slot.writer_stereo = stereo;
@@ -1218,6 +1255,8 @@ fn listened(slots: &mut [Slot]) -> impl Iterator<Item = (&mut MixInput, f32)> {
 
 impl Worker {
     fn run(mut self) {
+        let recordings = self.paths.recordings_dir.clone();
+        let log_dir = self.paths.log_dir.clone();
         let mut fs = self.info.sample_rate;
         let mut center_freq = self.info.center_freq;
         let mut control_error = None;
@@ -1256,7 +1295,7 @@ impl Worker {
         let mut recording_error = None;
         let mut sink = Sink {
             events: Vec::new(),
-            log: EventLog::new(recordings_dir()),
+            log: EventLog::new(log_dir),
         };
         let mut slots: Vec<Slot> = Vec::new();
         let clock = Instant::now();
@@ -1268,6 +1307,7 @@ impl Worker {
             center_freq,
             &self.edacs_table,
             &self.dmr_sites,
+            &recordings,
             &mut sink,
             &mut recording_error,
             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1294,7 +1334,7 @@ impl Worker {
         let mut pcm = Vec::new();
         let mut mixer = Mixer::new();
         let mut iq: Option<IqRecording> = None;
-        let mut capture = CallCapture::new(fs);
+        let mut capture = CallCapture::new(fs, recordings.clone());
         let mut dmr_scanner = DmrWidebandScanner::new();
         // Two-channel interleaved audio, for stereo files.
         let mut frames = Vec::new();
@@ -1319,7 +1359,7 @@ impl Worker {
                     window = vec![Cf32::default(); keep];
                     block = vec![Cf32::default(); hop];
                     capture.finish(&mut recording_error);
-                    capture = CallCapture::new(fs);
+                    capture = CallCapture::new(fs, recordings.clone());
                     dmr_scanner.clear();
                     apply_specs(
                         &mut slots,
@@ -1328,6 +1368,7 @@ impl Worker {
                         center_freq,
                         &self.edacs_table,
                         &self.dmr_sites,
+                        &recordings,
                         &mut sink,
                         &mut recording_error,
                         &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1346,6 +1387,15 @@ impl Worker {
                     );
                     if self.frames.send_blocking(frame).is_err() {
                         // The UI is gone: nobody can send commands any more.
+                        close_all(
+                            &mut iq,
+                            &mut slots,
+                            center_freq,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
+                        capture.finish(&mut recording_error);
                         return;
                     }
                 }
@@ -1395,6 +1445,7 @@ impl Worker {
                             center_freq,
                             &self.edacs_table,
                             &self.dmr_sites,
+                            &recordings,
                             &mut sink,
                             &mut recording_error,
                             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1419,7 +1470,7 @@ impl Worker {
                         // the IQ recording continues in a new file.
                         if iq.is_some() {
                             finish_iq(&mut iq, &mut recording_error);
-                            match IqRecording::start(&info, center_freq) {
+                            match IqRecording::start(&recordings, &info, center_freq) {
                                 Ok(recording) => iq = Some(recording),
                                 Err(e) => {
                                     recording_error =
@@ -1497,7 +1548,7 @@ impl Worker {
                     }
                     Command::RecordIq(true) => {
                         if self.source.is_some() && iq.is_none() {
-                            match IqRecording::start(&info, center_freq) {
+                            match IqRecording::start(&recordings, &info, center_freq) {
                                 Ok(recording) => iq = Some(recording),
                                 Err(e) => {
                                     recording_error =
@@ -1623,7 +1674,7 @@ impl Worker {
                                 window = vec![Cf32::default(); keep];
                                 block = vec![Cf32::default(); hop];
                                 capture.finish(&mut recording_error);
-                                capture = CallCapture::new(fs);
+                                capture = CallCapture::new(fs, recordings.clone());
                                 dmr_scanner.clear();
                                 self.source = Some(source);
                                 control_error = None;
@@ -1634,6 +1685,7 @@ impl Worker {
                                     center_freq,
                                     &self.edacs_table,
                                     &self.dmr_sites,
+                                    &recordings,
                                     &mut sink,
                                     &mut recording_error,
                                     &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1674,13 +1726,13 @@ impl Worker {
                         window = vec![Cf32::default(); keep];
                         block = vec![Cf32::default(); hop];
                         capture.finish(&mut recording_error);
-                        capture = CallCapture::new(fs);
+                        capture = CallCapture::new(fs, recordings.clone());
                         dmr_scanner.clear();
                         // A SigMF file declares a single sample rate: the IQ recording goes on
                         // in a new file.
                         if iq.is_some() {
                             finish_iq(&mut iq, &mut recording_error);
-                            match IqRecording::start(&info, center_freq) {
+                            match IqRecording::start(&recordings, &info, center_freq) {
                                 Ok(recording) => iq = Some(recording),
                                 Err(e) => {
                                     recording_error =
@@ -1724,6 +1776,7 @@ impl Worker {
                             center_freq,
                             &self.edacs_table,
                             &self.dmr_sites,
+                            &recordings,
                             &mut sink,
                             &mut recording_error,
                             &mut acars_closing(center_freq, &clock, &mut acars_table),
@@ -1743,6 +1796,15 @@ impl Worker {
                                 std::mem::take(&mut sink.events),
                             );
                             if self.frames.send_blocking(frame).is_err() {
+                                close_all(
+                                    &mut iq,
+                                    &mut slots,
+                                    center_freq,
+                                    &mut sink,
+                                    &mut recording_error,
+                                    &mut acars_closing(center_freq, &clock, &mut acars_table),
+                                );
+                                capture.finish(&mut recording_error);
                                 return;
                             }
                         }
@@ -1758,6 +1820,18 @@ impl Worker {
                         );
                         control_error = None;
                         go_idle = Some(None);
+                    }
+                    Command::Shutdown => {
+                        close_all(
+                            &mut iq,
+                            &mut slots,
+                            center_freq,
+                            &mut sink,
+                            &mut recording_error,
+                            &mut acars_closing(center_freq, &clock, &mut acars_table),
+                        );
+                        capture.finish(&mut recording_error);
+                        return;
                     }
                 }
             }
@@ -2185,6 +2259,10 @@ mod tests {
             .0
     }
 
+    fn test_paths(dir: &std::path::Path) -> Paths {
+        Paths::new(dir.join("config"), dir.join("logs"), dir.join("recordings"))
+    }
+
     fn open_command(path: PathBuf) -> Command {
         Command::OpenSource {
             spec: SourceSpec::File(path),
@@ -2321,11 +2399,13 @@ mod tests {
     fn a_sample_rate_change_keeps_the_vfos_on_their_frequency() {
         // Carrier 200 kHz above the center: VFO 1 sits on it, VFO 2 on empty spectrum.
         let (source, rates) = RtlLike::start(2_400_000.0, 200_000.0);
-        let engine = Engine::start(
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start_with_paths(
             Some(source),
             Tuning::default(),
             vec![nfm_at(1, 200_000.0), nfm_at(2, -50_000.0), wfm_at(3, 0.0)],
             0.0,
+            test_paths(data.path()),
         )
         .unwrap();
         let before = frame_at(&engine, 2_400_000.0);
@@ -2384,11 +2464,12 @@ mod tests {
     fn a_source_that_cannot_change_rate_keeps_running_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_tone(dir.path());
-        let engine = Engine::start(
+        let engine = Engine::start_with_paths(
             None,
             Tuning::default(),
             vec![mix_spec(1, true, 1.0, true)],
             0.0,
+            test_paths(dir.path()),
         )
         .unwrap();
         engine.commands.send(open_command(path)).unwrap();
@@ -2409,8 +2490,15 @@ mod tests {
 
     #[test]
     fn idle_the_sample_rate_sets_the_band_and_the_vfos_in_it() {
-        let engine =
-            Engine::start(None, Tuning::default(), vec![nfm_at(1, 200_000.0)], 0.0).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start_with_paths(
+            None,
+            Tuning::default(),
+            vec![nfm_at(1, 200_000.0)],
+            0.0,
+            test_paths(data.path()),
+        )
+        .unwrap();
         assert_eq!(engine.info.sample_rate, DEFAULT_SAMPLE_RATE);
         assert!(engine.source_is_idle());
         engine
@@ -2452,7 +2540,10 @@ mod tests {
             sample_rate: Some(1_024_000.0),
             ..Tuning::default()
         };
-        let engine = Engine::start(None, tuning, Vec::new(), 0.0).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine =
+            Engine::start_with_paths(None, tuning, Vec::new(), 0.0, test_paths(data.path()))
+                .unwrap();
         assert_eq!(engine.info.sample_rate, 1_024_000.0);
     }
 
@@ -2677,7 +2768,8 @@ mod tests {
         let info = idle_info(145e6, DEFAULT_SAMPLE_RATE);
         let block = vec![Cf32::new(0.1, 0.0); 4096];
         let mut error = None;
-        let mut capture = CallCapture::new(10_000.0);
+        let data = tempfile::tempdir().unwrap();
+        let mut capture = CallCapture::new(10_000.0, test_paths(data.path()).recordings_dir);
         capture.feed(&block, false, false, &info, 145e6, &mut error);
         assert!(capture.pre.is_empty(), "no trunk VFO: nothing is buffered");
         for _ in 0..10 {
@@ -2785,7 +2877,15 @@ mod tests {
 
     #[test]
     fn a_failed_open_leaves_the_engine_idle_and_ready() {
-        let engine = Engine::start(None, Tuning::default(), Vec::new(), 0.0).expect("starts");
+        let data = tempfile::tempdir().expect("temp dir");
+        let engine = Engine::start_with_paths(
+            None,
+            Tuning::default(),
+            Vec::new(),
+            0.0,
+            test_paths(data.path()),
+        )
+        .expect("starts");
         let dir = tempfile::tempdir().expect("temp dir");
         engine
             .commands
@@ -2820,8 +2920,15 @@ mod tests {
             },
             left: 10_000,
         };
-        let engine = Engine::start(Some(Box::new(source)), Tuning::default(), Vec::new(), 0.0)
-            .expect("engine starts");
+        let data = tempfile::tempdir().expect("temp dir");
+        let engine = Engine::start_with_paths(
+            Some(Box::new(source)),
+            Tuning::default(),
+            Vec::new(),
+            0.0,
+            test_paths(data.path()),
+        )
+        .expect("engine starts");
 
         let stopped = next_frame(&engine, |frame| frame.source_error.is_some());
         assert_eq!(stopped.info.name, IDLE_SOURCE_NAME);

@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version and tag
+        id: version
+        shell: bash
+        run: |
+          version="$(awk '
+            /^\[workspace\.package\]/ { section = 1; next }
+            /^\[/ { section = 0 }
+            section && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "could not read [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v$version"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$tag" ]; then
+            echo "tag ${GITHUB_REF_NAME:-} does not match Cargo.toml version $version ($tag)" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building Heterodyne $version ($tag)"
+
+  build-windows:
+    name: Windows x64
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+
+      - name: Build release binaries
+        run: cargo build --locked --release -p heterodyne-app -p heterodyne-cli
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $root = (Get-Location).Path
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$root\target\release" "/DOutputDir=$root\dist" "packaging\windows\heterodyne.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Join-Path $root "dist\Heterodyne-Setup-v$env:VERSION-x64.exe"
+          if (-not (Test-Path $setup)) { throw "installer not created: $setup" }
+
+      - name: Build portable archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $staging = "dist\portable"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item target\release\heterodyne-app.exe, target\release\heterodyne.exe, LICENSE, README.md $staging
+          $zip = "dist\Heterodyne-v$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$staging\*" -DestinationPath $zip -Force
+          if (-not (Test-Path $zip)) { throw "portable archive not created: $zip" }
+          Remove-Item -Recurse -Force $staging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/Heterodyne-Setup-*.exe
+            dist/Heterodyne-*.zip
+
+  build-macos:
+    name: macOS arm64
+    needs: version
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS arm64 target
+        run: rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-macos
+
+      - name: Build app bundle and DMG
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          bash scripts/bundle-macos.sh --target aarch64-apple-darwin --profile release --output dist
+          app="dist/Heterodyne.app"
+          test -x "$app/Contents/MacOS/Heterodyne"
+          test -x "$app/Contents/MacOS/heterodyne"
+          test -f "$app/Contents/Resources/AppIcon.icns"
+          codesign --verify --deep --strict "$app"
+          plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          test "$plist_version" = "$VERSION"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          test "$bundle_id" = "io.github.ameliip.heterodyne"
+          mkdir -p dist/dmg
+          cp -R "$app" dist/dmg/Heterodyne.app
+          ln -s /Applications dist/dmg/Applications
+          dmg="dist/Heterodyne-v${VERSION}-macos-arm64.dmg"
+          hdiutil create -volname "Heterodyne" -srcfolder dist/dmg -ov -format UDZO "$dmg"
+          test -f "$dmg"
+          rm -rf dist/dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/Heterodyne-*.dmg
+
+  publish:
+    name: Draft release
+    needs: [version, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: dist
+
+      - name: Checksums, manifest and notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          setup="Heterodyne-Setup-v${VERSION}-x64.exe"
+          portable="Heterodyne-v${VERSION}-windows-x64.zip"
+          dmg="Heterodyne-v${VERSION}-macos-arm64.dmg"
+          for file in "$setup" "$portable" "$dmg"; do
+            test -f "dist/$file"
+          done
+          (cd dist && sha256sum "$setup" "$portable" "$dmg" > SHA256SUMS)
+          subject="$(git log -1 --pretty=%s)"
+          cat > release_notes.md <<EOF
+          Heterodyne v${VERSION}
+
+          ${subject}
+
+          This release is built automatically from tag ${TAG}. The builds are not code-signed or notarized:
+          - Windows SmartScreen may show a warning: choose "More info" and then "Run anyway".
+          - macOS Gatekeeper may block the unsigned app: right-click Heterodyne.app and choose Open, or run
+            xattr -dr com.apple.quarantine /Applications/Heterodyne.app
+          Never disable Gatekeeper globally.
+
+          See RELEASING.md in the repository for installation notes and checksum verification.
+          EOF
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          asset_names = {
+              "setup_windows_x64": f"Heterodyne-Setup-v{version}-x64.exe",
+              "portable_windows_x64": f"Heterodyne-v{version}-windows-x64.zip",
+              "dmg_macos_arm64": f"Heterodyne-v{version}-macos-arm64.dmg",
+          }
+          assets = {}
+          for key, name in asset_names.items():
+              data = Path("dist", name).read_bytes()
+              assets[key] = {
+                  "url": f"https://github.com/ameliip/heterodyne/releases/download/{tag}/{name}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+          notes = Path("release_notes.md").read_text(encoding="utf-8").strip()
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
+              "html_url": f"https://github.com/ameliip/heterodyne/releases/tag/{tag}",
+              "notes": notes,
+              "assets": assets,
+          }
+          Path("dist/latest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(manifest, indent=2))
+          PY
+          ls -l dist
+
+      - name: Attest build provenance (public repositories)
+        if: ${{ github.event.repository.visibility == 'public' }}
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Heterodyne-Setup-*.exe
+            dist/Heterodyne-*.zip
+            dist/Heterodyne-*.dmg
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; delete the draft or bump the version before retrying" >&2
+            exit 1
+          fi
+          gh release create "$TAG" \
+            "dist/Heterodyne-Setup-v${VERSION}-x64.exe" \
+            "dist/Heterodyne-v${VERSION}-windows-x64.zip" \
+            "dist/Heterodyne-v${VERSION}-macos-arm64.dmg" \
+            dist/SHA256SUMS \
+            dist/latest.json \
+            --draft \
+            --target "${GITHUB_SHA}" \
+            --title "Heterodyne v${VERSION}" \
+            --notes-file release_notes.md

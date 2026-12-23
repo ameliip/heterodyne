@@ -29,6 +29,8 @@ mod flex_run;
 mod iq_history;
 mod ism;
 mod ism_run;
+#[cfg(target_os = "macos")]
+mod menu;
 mod mixer;
 mod rate_control;
 mod recording;
@@ -36,6 +38,7 @@ mod scope;
 mod tetra;
 mod tetra_run;
 mod ui;
+mod update;
 mod voice_settings;
 mod waterfall;
 
@@ -47,11 +50,9 @@ use heterodyne_source::{FileOptions, Gain, Source, SourceSpec, Tuning};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use config::Paths;
 use engine::Engine;
 use ui::workspace::Workspace;
-
-/// File where the startup error ends up: the release executable has no console.
-const ERROR_LOG: &str = "heterodyne-app.log";
 
 /// Parses the command line: source (if given) and receiver settings.
 fn parse_args(args: &[String]) -> Result<(Option<SourceSpec>, Tuning)> {
@@ -105,72 +106,103 @@ fn open_source() -> Result<(Option<Box<dyn Source>>, Tuning)> {
     Ok((Some(source), tuning))
 }
 
-fn start() -> Result<Engine> {
+fn start(paths: &Paths) -> Result<Engine> {
     let (source, tuning) = open_source()?;
-    Engine::start(
+    Engine::start_with_paths(
         source,
         tuning,
         Workspace::initial_vfos(),
         Workspace::INITIAL_VOLUME,
+        paths.clone(),
+    )
+}
+
+/// Visible title of a window showing `engine`.
+fn window_title(engine: &Engine) -> String {
+    let name = &engine.info.name;
+    if *name == engine::IDLE_SOURCE_NAME {
+        format!("Heterodyne v{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("Heterodyne v{} - {name}", env!("CARGO_PKG_VERSION"))
+    }
+}
+
+/// Opens the main window around `engine`.
+fn open_main_window(engine: Engine, cx: &mut App) -> Result<WindowHandle<Root>> {
+    let title = window_title(&engine);
+    // "Nodo Eterodina" icon, embedded at compile time so the binary
+    // stays self-contained.
+    let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .ok()
+        .map(|icon| Arc::new(icon.to_rgba8()));
+    cx.open_window(
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            icon,
+            window_min_size: Some(size(px(800.0), px(500.0))),
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(|cx| Workspace::new(engine, window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        },
     )
 }
 
 fn main() -> Result<()> {
-    let engine = match start() {
+    let paths = Paths::platform();
+    let _ = paths.ensure_dirs();
+    paths.migrate_legacy(&config::app_dir());
+    let engine = match start(&paths) {
         Ok(engine) => {
-            let _ = std::fs::remove_file(ERROR_LOG);
+            let _ = std::fs::remove_file(paths.error_log());
             engine
         }
         Err(error) => {
-            let _ = std::fs::write(ERROR_LOG, format!("{error:#}\n"));
+            let _ = std::fs::create_dir_all(&paths.log_dir);
+            let _ = std::fs::write(paths.error_log(), format!("{error:#}\n"));
             return Err(error);
         }
     };
-    let name = engine.info.name.clone();
-    let title = if name == engine::IDLE_SOURCE_NAME {
-        format!("Heterodyne v{}", env!("CARGO_PKG_VERSION"))
-    } else {
-        format!("Heterodyne v{} - {name}", env!("CARGO_PKG_VERSION"))
-    };
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::component::init(cx);
-            // The app paints its own dark palette; align the component library
-            // (sliders, inputs) with it so their themed widgets do not clash.
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-            // Install the bundled seven-segment font used by the frequency readout.
-            let _ = cx.text_system().add_fonts(vec![
-                Cow::Borrowed(include_bytes!(
-                    "../resources/fonts/DSEG7Classic-Regular.ttf"
-                )),
-                Cow::Borrowed(include_bytes!("../resources/fonts/DSEG7Classic-Bold.ttf")),
-            ]);
-            cx.spawn(async move |cx| {
-                // "Nodo Eterodina" icon, embedded at compile time so the binary
-                // stays self-contained.
-                let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
-                    .ok()
-                    .map(|icon| Arc::new(icon.to_rgba8()));
-                cx.open_window(
-                    WindowOptions {
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(title.into()),
-                            ..Default::default()
-                        }),
-                        icon,
-                        window_min_size: Some(size(px(800.0), px(500.0))),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let view = cx.new(|cx| Workspace::new(engine, window, cx));
-                        cx.new(|cx| Root::new(view, window, cx))
-                    },
-                )
-                .expect("opening the main window");
-            })
-            .detach();
-        });
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let reopen_paths = paths.clone();
+    application.on_reopen(move |cx| {
+        // The window was closed while the app stayed alive (macOS Dock click): start a fresh
+        // idle engine; the saved settings are loaded into the new workspace.
+        match Engine::start_with_paths(
+            None,
+            Tuning::default(),
+            Workspace::initial_vfos(),
+            Workspace::INITIAL_VOLUME,
+            reopen_paths.clone(),
+        ) {
+            Ok(engine) => {
+                if let Err(error) = open_main_window(engine, cx) {
+                    eprintln!("Heterodyne: reopening the window failed: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("Heterodyne: restarting the engine failed: {error:#}"),
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::component::init(cx);
+        // The app paints its own dark palette; align the component library
+        // (sliders, inputs) with it so their themed widgets do not clash.
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        // Install the bundled seven-segment font used by the frequency readout.
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../resources/fonts/DSEG7Classic-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../resources/fonts/DSEG7Classic-Bold.ttf")),
+        ]);
+        #[cfg(target_os = "macos")]
+        menu::init(cx);
+        open_main_window(engine, cx).expect("opening the main window");
+    });
     Ok(())
 }

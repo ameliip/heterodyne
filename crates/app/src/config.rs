@@ -1,19 +1,211 @@
-//! Persisted application settings.
+//! Persisted application settings and per-user data locations.
 //!
-//! The settings file and the recordings live next to the executable, as `heterodyne.toml` and
-//! `recordings/`. A missing or unreadable file is not an error: the defaults are used.
+//! The settings file, logs and recordings live in platform-specific user directories:
+//! on macOS `~/Library/Application Support/Heterodyne` and `~/Library/Logs/Heterodyne`,
+//! on Windows `%APPDATA%\Heterodyne` for settings and logs and
+//! `Documents\Heterodyne\recordings` for recordings. Older files next to the executable are
+//! migrated once. A missing or unreadable settings file is not an error: the defaults are used.
 
 use std::path::{Path, PathBuf};
 
-/// Name of the settings file, resolved next to the executable.
+/// Name of the settings file.
 const CONFIG_FILE: &str = "heterodyne.toml";
 
+/// Name of the startup error log.
+pub const ERROR_LOG: &str = "heterodyne-app.log";
+
 /// Directory containing the executable, falling back to the current directory.
+/// Only used as the source of legacy files from older versions.
 pub fn app_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// Operating system layout families for [`Paths`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Per-user directories used by the application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub recordings_dir: PathBuf,
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+impl Paths {
+    pub fn new(
+        config_dir: impl Into<PathBuf>,
+        log_dir: impl Into<PathBuf>,
+        recordings_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            config_dir: config_dir.into(),
+            log_dir: log_dir.into(),
+            recordings_dir: recordings_dir.into(),
+        }
+    }
+
+    /// Paths of the current platform and user.
+    pub fn platform() -> Self {
+        let platform = Platform::current();
+        let home = env_path("HOME")
+            .or_else(|| env_path("USERPROFILE"))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let documents = env_path("USERPROFILE")
+            .or_else(|| env_path("HOME"))
+            .map(|dir| dir.join("Documents"));
+        Self::for_platform(
+            platform,
+            &home,
+            env_path("APPDATA").as_deref(),
+            documents.as_deref(),
+        )
+    }
+
+    /// Pure layout function: maps the platform's standard roots to the app directories.
+    pub fn for_platform(
+        platform: Platform,
+        home: &Path,
+        appdata: Option<&Path>,
+        documents: Option<&Path>,
+    ) -> Self {
+        match platform {
+            Platform::MacOs => {
+                let config_dir = home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Heterodyne");
+                let log_dir = home.join("Library").join("Logs").join("Heterodyne");
+                let recordings_dir = config_dir.join("recordings");
+                Self::new(config_dir, log_dir, recordings_dir)
+            }
+            Platform::Windows => {
+                let config_dir = appdata
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                    .join("Heterodyne");
+                let documents = documents
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home.join("Documents"));
+                let recordings_dir = documents.join("Heterodyne").join("recordings");
+                Self::new(config_dir.clone(), config_dir, recordings_dir)
+            }
+            Platform::Other => {
+                let config_dir = env_path("XDG_CONFIG_HOME")
+                    .map(|dir| dir.join("Heterodyne"))
+                    .unwrap_or_else(|| home.join(".config").join("Heterodyne"));
+                let log_dir = config_dir.join("logs");
+                let recordings_dir = env_path("XDG_DATA_HOME")
+                    .map(|dir| dir.join("Heterodyne").join("recordings"))
+                    .unwrap_or_else(|| {
+                        home.join(".local")
+                            .join("share")
+                            .join("Heterodyne")
+                            .join("recordings")
+                    });
+                Self::new(config_dir, log_dir, recordings_dir)
+            }
+        }
+    }
+
+    /// Path of the settings file.
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join(CONFIG_FILE)
+    }
+
+    /// Path of the startup error log.
+    pub fn error_log(&self) -> PathBuf {
+        self.log_dir.join(ERROR_LOG)
+    }
+
+    /// Creates the settings and log directories.
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        std::fs::create_dir_all(&self.log_dir)?;
+        Ok(())
+    }
+
+    /// Moves settings, recordings and event logs left next to the executable by older versions
+    /// into the per-user directories. Existing files in the new locations are never overwritten.
+    pub fn migrate_legacy(&self, legacy_app_dir: &Path) {
+        let legacy_config = legacy_app_dir.join(CONFIG_FILE);
+        let config_file = self.config_file();
+        if !config_file.exists() && legacy_config.is_file() {
+            if let Some(parent) = config_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy_config, &config_file);
+        }
+        let legacy_recordings = legacy_app_dir.join("recordings");
+        if !legacy_recordings.is_dir() {
+            return;
+        }
+        // Event logs used to share the recordings directory; they now belong in the log dir.
+        if let Ok(entries) = std::fs::read_dir(&legacy_recordings) {
+            let _ = std::fs::create_dir_all(&self.log_dir);
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_text = name.to_string_lossy();
+                if name_text.starts_with("events-")
+                    && name_text.ends_with(".log")
+                    && entry.path().is_file()
+                {
+                    let destination = self.log_dir.join(&name);
+                    if !destination.exists() && std::fs::rename(entry.path(), &destination).is_err()
+                    {
+                        let _ = std::fs::copy(entry.path(), &destination);
+                    }
+                }
+            }
+        }
+        if !self.recordings_dir.exists() {
+            if let Some(parent) = self.recordings_dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(&legacy_recordings, &self.recordings_dir).is_err() {
+                let _ = copy_dir_all(&legacy_recordings, &self.recordings_dir);
+            }
+        }
+    }
+}
+
+fn copy_dir_all(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Settings saved between runs.
@@ -31,6 +223,27 @@ pub struct AppConfig {
     pub edacs: EdacsConfig,
     pub dmr: DmrConfig,
     pub bookmarks: Vec<Bookmark>,
+    pub update: UpdateConfig,
+}
+
+/// Automatic update notification settings.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Whether to check the published manifest automatically at startup.
+    pub check_automatically: bool,
+    /// Time of the last automatic check attempt, in Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_unix: Option<u64>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_automatically: true,
+            last_checked_unix: None,
+        }
+    }
 }
 
 /// Receiver station position.
@@ -161,14 +374,35 @@ impl StationConfig {
 }
 
 impl AppConfig {
-    /// Path of the settings file, next to the executable.
+    /// Path of the settings file in the per-user settings directory.
     pub fn path() -> PathBuf {
-        app_dir().join(CONFIG_FILE)
+        Paths::platform().config_file()
     }
 
-    /// Loads the settings, falling back silently to the defaults.
+    /// Loads the settings, falling back silently to the defaults. If the per-user file does not
+    /// exist yet, the legacy file next to the executable is read.
     pub fn load() -> Self {
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+        Self::load_with(&Paths::platform(), Some(&app_dir()))
+    }
+
+    /// Loads the settings for explicit paths, with an optional legacy executable directory.
+    pub fn load_with(paths: &Paths, legacy_app_dir: Option<&Path>) -> Self {
+        let path = paths.config_file();
+        if path.is_file() {
+            return Self::load_from(&path);
+        }
+        if let Some(legacy) = legacy_app_dir {
+            let legacy = legacy.join(CONFIG_FILE);
+            if legacy.is_file() {
+                return Self::load_from(&legacy);
+            }
+        }
+        Self::default()
+    }
+
+    /// Loads the settings from an explicit file, falling back silently to the defaults.
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
         Self::parse(&text)
@@ -208,9 +442,18 @@ impl AppConfig {
 
     /// Writes the settings as readable TOML; a failure is not fatal for the running app.
     pub fn save(&self) {
-        if let Ok(text) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), text);
+        self.save_to(&Self::path());
+    }
+
+    /// Writes the settings to an explicit file, creating its directory.
+    pub fn save_to(&self, path: &Path) {
+        let Ok(text) = toml::to_string_pretty(self) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        let _ = std::fs::write(path, text);
     }
 
     /// The configured station position, old or new schema, only when both coordinates are present.
@@ -264,8 +507,8 @@ pub fn locate_station() -> Result<(f64, f64), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppConfig, Bookmark, DmrConfig, DmrSiteConfig, EdacsConfig, RadioConfig, SourceConfig,
-        StationConfig,
+        AppConfig, Bookmark, DmrConfig, DmrSiteConfig, EdacsConfig, Paths, Platform, RadioConfig,
+        SourceConfig, StationConfig, UpdateConfig,
     };
 
     fn full_config() -> AppConfig {
@@ -328,6 +571,10 @@ mod tests {
                 group: "VHF".to_string(),
                 squelch_dbfs: Some(-60.0),
             }],
+            update: UpdateConfig {
+                check_automatically: false,
+                last_checked_unix: Some(1_700_000_000),
+            },
         }
     }
 
@@ -423,5 +670,124 @@ mod tests {
         }
         let parsed = AppConfig::parse("[source]\nsample_rate_hz = 250000.0\n");
         assert_eq!(parsed.source.sample_rate(), 250_000.0);
+    }
+
+    #[test]
+    fn platform_paths_follow_the_expected_layout() {
+        let home = std::path::Path::new("home");
+        let mac = Paths::for_platform(Platform::MacOs, home, None, None);
+        let mac_config = home
+            .join("Library")
+            .join("Application Support")
+            .join("Heterodyne");
+        assert_eq!(mac.config_dir, mac_config);
+        assert_eq!(
+            mac.log_dir,
+            home.join("Library").join("Logs").join("Heterodyne")
+        );
+        assert_eq!(mac.recordings_dir, mac_config.join("recordings"));
+        assert_eq!(mac.config_file(), mac_config.join("heterodyne.toml"));
+
+        let appdata = std::path::Path::new("appdata");
+        let documents = std::path::Path::new("docs");
+        let win = Paths::for_platform(Platform::Windows, home, Some(appdata), Some(documents));
+        assert_eq!(win.config_dir, appdata.join("Heterodyne"));
+        assert_eq!(win.log_dir, appdata.join("Heterodyne"));
+        assert_eq!(
+            win.error_log(),
+            appdata.join("Heterodyne").join("heterodyne-app.log")
+        );
+        assert_eq!(
+            win.recordings_dir,
+            documents.join("Heterodyne").join("recordings")
+        );
+
+        let win_fallback = Paths::for_platform(Platform::Windows, home, None, None);
+        assert_eq!(
+            win_fallback.config_dir,
+            home.join("AppData").join("Roaming").join("Heterodyne")
+        );
+        assert_eq!(
+            win_fallback.recordings_dir,
+            home.join("Documents").join("Heterodyne").join("recordings")
+        );
+    }
+
+    #[test]
+    fn config_saves_and_loads_through_an_explicit_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            dir.path().join("config"),
+            dir.path().join("logs"),
+            dir.path().join("recordings"),
+        );
+        assert_eq!(AppConfig::load_with(&paths, None), AppConfig::default());
+        let config = full_config();
+        config.save_to(&paths.config_file());
+        assert!(paths.config_file().is_file());
+        assert_eq!(AppConfig::load_with(&paths, None), config);
+    }
+
+    #[test]
+    fn load_reads_the_legacy_file_when_the_per_user_one_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            dir.path().join("config"),
+            dir.path().join("logs"),
+            dir.path().join("recordings"),
+        );
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let config = full_config();
+        config.save_to(&legacy.join("heterodyne.toml"));
+        assert_eq!(AppConfig::load_with(&paths, Some(&legacy)), config);
+        // Once the per-user file exists, it wins over the legacy file.
+        let other = AppConfig::parse("[radio]\nmode = \"WFM\"\n");
+        other.save_to(&paths.config_file());
+        assert_eq!(AppConfig::load_with(&paths, Some(&legacy)), other);
+    }
+
+    #[test]
+    fn migration_moves_legacy_files_without_overwriting_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("app");
+        std::fs::create_dir_all(legacy.join("recordings")).unwrap();
+        std::fs::write(legacy.join("heterodyne.toml"), "[radio]\nmode = \"WFM\"\n").unwrap();
+        std::fs::write(legacy.join("recordings").join("audio.wav"), b"audio").unwrap();
+        std::fs::write(
+            legacy.join("recordings").join("events-20260101.log"),
+            b"event",
+        )
+        .unwrap();
+        let paths = Paths::new(
+            dir.path().join("config"),
+            dir.path().join("logs"),
+            dir.path().join("recordings"),
+        );
+        paths.migrate_legacy(&legacy);
+        assert!(paths.config_file().is_file());
+        assert_eq!(AppConfig::load_with(&paths, None).radio.mode, "WFM");
+        assert_eq!(
+            std::fs::read(paths.recordings_dir.join("audio.wav")).unwrap(),
+            b"audio"
+        );
+        assert_eq!(
+            std::fs::read(paths.log_dir.join("events-20260101.log")).unwrap(),
+            b"event"
+        );
+        assert!(!paths.recordings_dir.join("events-20260101.log").exists());
+
+        // A second run must not overwrite anything already in the new locations.
+        std::fs::write(paths.config_file(), "[radio]\nmode = \"NFM\"\n").unwrap();
+        std::fs::write(legacy.join("heterodyne.toml"), "[radio]\nmode = \"AM\"\n").unwrap();
+        paths.migrate_legacy(&legacy);
+        assert_eq!(AppConfig::load_with(&paths, None).radio.mode, "NFM");
+    }
+
+    #[test]
+    fn update_checks_are_enabled_by_default() {
+        let parsed = AppConfig::parse("");
+        assert!(parsed.update.check_automatically);
+        assert_eq!(parsed.update.last_checked_unix, None);
     }
 }

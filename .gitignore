@@ -1,5 +1,6 @@
 # --- Build artifacts ---
 /target
+/dist
 
 # --- Local documentation / development notes ---
 /localdata
