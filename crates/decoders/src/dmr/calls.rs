@@ -140,6 +140,9 @@ pub struct MbcEvent {
     pub color_code: Option<u8>,
     pub header: Csbk,
     pub blocks: Vec<MbcContinuation>,
+    /// Assembled continuation payload: the content bytes of every block (last-block flag
+    /// cleared, final CRC removed).
+    pub payload: Vec<u8>,
     pub crc_ok: bool,
 }
 
@@ -491,6 +494,10 @@ impl CallTracker {
                     if m.last_block {
                         let open = self.mbc[key].take().expect("open MBC");
                         let crc_ok = mbc_continuation_crc_ok(&open.blocks);
+                        let mut payload = Vec::new();
+                        for block in &open.blocks {
+                            payload.extend_from_slice(&block.data());
+                        }
                         out.push(Event::Mbc(MbcEvent {
                             at_s: t,
                             slot: b.slot,
@@ -498,6 +505,7 @@ impl CallTracker {
                             color_code: b.color_code(),
                             header: open.header,
                             blocks: open.blocks,
+                            payload,
                             crc_ok,
                         }));
                     }

@@ -693,6 +693,7 @@ impl Slot {
         }
         if let Some(run) = self.dmr.as_mut() {
             run.set_site(site);
+            run.select(self.spec.selected_call);
         }
         for event in out {
             sink.emit(event, error);

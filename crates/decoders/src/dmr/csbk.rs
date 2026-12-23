@@ -2,10 +2,18 @@
 //! Motorola Connect Plus messages seen in recordings): 96 BPTC bits with 80 bits of
 //! content and a CRC-CCITT with the 0xA5A5 mask.
 
+#[cfg(test)]
 use super::bptc;
 #[cfg(test)]
 use super::crc::{MASK_CSBK, MASK_MBC_HEADER};
-use super::crc::{bits_to_bytes, crc_ccitt};
+use super::crc::{bits_to_bytes, crc_ccitt, stored_crc_ccitt};
+
+/// C_BCAST announcement type: adjacent site information (ETSI TS 102 361-4, 7.2.19.7).
+pub const BCAST_ADJACENT_SITE: u8 = 0b00110;
+/// Backwards-compatible alias for the old (incorrect) name of type 6.
+pub const BCAST_ABSOLUTE_FREQUENCY: u8 = BCAST_ADJACENT_SITE;
+/// C_BCAST announcement type: logical channel/frequency relationship (MBC with CdefParms).
+pub const BCAST_CHAN_FREQ: u8 = 0b00101;
 
 pub const CSBKO_UU_V_REQ: u8 = 0x04;
 pub const CSBKO_UU_ANS_RSP: u8 = 0x05;
@@ -33,6 +41,187 @@ pub enum CsbkTier {
 pub enum GrantKind {
     Voice,
     Data,
+}
+
+/// An over-the-air logical channel number to frequency mapping broadcast by C_BCAST
+/// (Chan_Freq header followed by a BC_AP multi-block continuation carrying CdefParms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AbsoluteFrequency {
+    pub lcn: u16,
+    /// Raw TX frequency (MS transmit / uplink) in 125 Hz steps.
+    pub tx_raw: u32,
+    /// Raw RX frequency (MS receive / downlink) in 125 Hz steps; zero if not announced.
+    pub rx_raw: u32,
+}
+
+impl AbsoluteFrequency {
+    /// Downlink frequency in Hz (RX when announced, otherwise TX).
+    pub fn freq_hz(self) -> f64 {
+        let raw = if self.rx_raw != 0 {
+            self.rx_raw
+        } else {
+            self.tx_raw
+        };
+        f64::from(raw) * 125.0
+    }
+
+    /// Transmit (uplink) frequency in Hz.
+    pub fn tx_hz(self) -> f64 {
+        f64::from(self.tx_raw) * 125.0
+    }
+
+    /// Receive (downlink) frequency in Hz.
+    pub fn rx_hz(self) -> f64 {
+        f64::from(self.rx_raw) * 125.0
+    }
+}
+
+/// C_BCAST Adjacent_Site announcement (announcement type 6), per ETSI TS 102 361-4 7.2.19.7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BroadcastAdjacentSite {
+    /// Most significant 14 bits of the adjacent TSCC's System Identity Code (the PAR bits are
+    /// omitted on air).
+    pub neighbor_syscode_hi: u16,
+    pub neighbor_network: u16,
+    pub neighbor_site: u16,
+    /// CH_ADJ: 12-bit logical/physical channel number of the adjacent site's control channel.
+    pub channel: u16,
+    pub active_connection_valid: bool,
+    pub active_connection: bool,
+    pub confirmed_priority: u8,
+    pub adjacent_priority: u8,
+}
+
+/// Details of a CSBK block whose CRC did not match under a mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsbkCrcError {
+    pub bytes: [u8; 10],
+    pub stored_crc: u16,
+    pub expected_crc: u16,
+    pub calculated_crc: u16,
+    pub mask: u16,
+}
+
+/// Formats a CSBK CRC failure for logs and the event panel.
+pub fn format_csbk_crc_failure(
+    bytes: &[u8; 10],
+    stored_crc: u16,
+    calculated_crc: u16,
+    xor_mask: u16,
+) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!(
+        "{hex} | stored=0x{stored_crc:04X} | calc_unmasked=0x{calculated_crc:04X} | xor_mask=0x{xor_mask:04X}"
+    )
+}
+
+/// Parses the 16-bit C_SYSCode into (network, site), both 1-based as in Short LC parameters.
+pub fn syscode_network_site(system_id: u16) -> (u16, u16) {
+    let raw = system_id >> 2;
+    let model = (raw >> 12) & 0x03;
+    let (net_bits, site_bits) = match model {
+        0 => (9u32, 3u32),
+        1 => (7, 5),
+        2 => (4, 8),
+        _ => (2, 10),
+    };
+    let site_mask = (1u16 << site_bits) - 1;
+    let net_mask = (1u16 << net_bits) - 1;
+    let site = (raw & site_mask) + 1;
+    let network = ((raw >> site_bits) & net_mask) + 1;
+    (network, site)
+}
+
+fn broadcast_adjacent_site(data: &[u8; 8]) -> Option<BroadcastAdjacentSite> {
+    let v = u64::from_be_bytes(*data);
+    if field(v, 0, 5) as u8 != BCAST_ADJACENT_SITE {
+        return None;
+    }
+    let neighbor_syscode_hi = field(v, 5, 14) as u16;
+    let channel = (field(v, 52, 12) & 0x0FFF) as u16;
+    if channel == 0 || channel == 0x0FFF {
+        return None;
+    }
+    let (neighbor_network, neighbor_site) = syscode_network_site(neighbor_syscode_hi << 2);
+    Some(BroadcastAdjacentSite {
+        neighbor_syscode_hi,
+        neighbor_network,
+        neighbor_site,
+        channel,
+        active_connection_valid: field(v, 40, 1) != 0,
+        active_connection: field(v, 41, 1) != 0,
+        confirmed_priority: field(v, 42, 3) as u8,
+        adjacent_priority: field(v, 45, 3) as u8,
+    })
+}
+
+/// True when the 10 content bytes have the shape of a single-block Tier III CSBK that can be
+/// used as a fallback when the CRC is scrambled or non-standard: LB set, FID 0 and a known
+/// control-channel opcode.
+pub fn is_plausible_tier_iii_csbk(bytes: &[u8; 10]) -> bool {
+    bytes[0] & 0x80 != 0
+        && matches!(
+            bytes[0] & 0x3F,
+            0x19 | 0x1C
+                | 0x1D
+                | 0x1F
+                | 0x20..=0x23
+                | 0x28
+                | 0x2E
+                | 0x30..=0x37
+        )
+}
+
+/// Normalizes a fallback Tier III CSBK whose FID octet carried non-standard flags to the
+/// standard FID 0 so downstream Tier III decoding applies.
+pub fn normalize_fallback_tier_iii(csbk: Csbk) -> Csbk {
+    if csbk.fid == 0 {
+        csbk
+    } else {
+        Csbk { fid: 0, ..csbk }
+    }
+}
+
+/// Parses a multi-block C_BCAST Chan_Freq continuation (BC_AP, CdefParms) into LCN and
+/// downlink frequency. `payload` is the assembled continuation payload before the final CRC.
+pub fn mbc_absolute_frequency(header: &Csbk, payload: &[u8]) -> Option<AbsoluteFrequency> {
+    if header.fid != 0 || header.opcode != 0x28 || payload.len() < 10 {
+        return None;
+    }
+    let v = u64::from_be_bytes(header.data);
+    if field(v, 0, 5) as u8 != BCAST_CHAN_FREQ {
+        return None;
+    }
+    let bits = |start: usize, len: usize| -> Option<u64> {
+        if start + len > payload.len() * 8 {
+            return None;
+        }
+        let mut value = 0u64;
+        for index in start..start + len {
+            let bit = payload[index / 8] >> (7 - index % 8) & 1;
+            value = value << 1 | u64::from(bit);
+        }
+        Some(value)
+    };
+    let cdef_type = bits(16, 4)? as u8;
+    if cdef_type != 0 {
+        return None;
+    }
+    let lcn = bits(22, 12)? as u16;
+    let tx_mhz = bits(34, 10)?;
+    let tx_step = bits(44, 13)?;
+    let rx_mhz = bits(57, 10)?;
+    let rx_step = bits(67, 13)?;
+    let rx_hz = rx_mhz * 1_000_000 + rx_step * 125;
+    let tx_hz = tx_mhz * 1_000_000 + tx_step * 125;
+    if lcn == 0 || lcn == 0x0FFF || (rx_hz == 0 && tx_hz == 0) {
+        return None;
+    }
+    Some(AbsoluteFrequency {
+        lcn,
+        tx_raw: (tx_hz / 125) as u32,
+        rx_raw: (rx_hz / 125) as u32,
+    })
 }
 
 /// A structured traffic channel grant (Tier III, Connect Plus or Capacity Plus).
@@ -132,6 +321,8 @@ pub enum CsbkSystem {
         backoff: u8,
         system_id: u16,
         broadcast_params2: u32,
+        /// Parsed adjacent-site information (announcement type 6).
+        adjacent_site: Option<BroadcastAdjacentSite>,
     },
     Ahoy {
         service_options: u8,
@@ -259,6 +450,21 @@ fn u24(data: &[u8; 8], at: usize) -> u32 {
     u32::from_be_bytes([0, data[at], data[at + 1], data[at + 2]])
 }
 
+fn broadcast_announcement_name(announcement_type: u8) -> &'static str {
+    match announcement_type {
+        0 => "Ann_WD_TSCC",
+        1 => "CallTimer_Parms",
+        2 => "Vote_Now",
+        3 => "Local_Time",
+        4 => "MassReg",
+        5 => "Chan_Freq",
+        6 => "Adjacent_Site",
+        7 => "Gen_Site_Params",
+        30 | 31 => "Manufacturer_Specific",
+        _ => "Reserved",
+    }
+}
+
 /// A CSBK read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Csbk {
@@ -296,6 +502,19 @@ impl Csbk {
 
     fn u24(&self, at: usize) -> u32 {
         u32::from_be_bytes([0, self.data[at], self.data[at + 1], self.data[at + 2]])
+    }
+
+    /// Adjacent-site information announced by a C_BCAST Adjacent_Site message (type 6).
+    pub fn broadcast_adjacent_site(&self) -> Option<BroadcastAdjacentSite> {
+        if self.fid != 0 || self.opcode != 0x28 {
+            return None;
+        }
+        broadcast_adjacent_site(&self.data)
+    }
+
+    /// Announcement type of a C_BCAST message, when this is one.
+    pub fn broadcast_announcement_type(&self) -> Option<u8> {
+        (self.fid == 0 && self.opcode == 0x28).then(|| self.data[0] >> 3)
     }
 
     /// Destination and source of the standard messages that have them in bytes 4-9 (UU_V_Req,
@@ -464,6 +683,158 @@ impl Csbk {
                 }
                 _ => {}
             }
+        }
+        let message = self.message();
+        match &message.body {
+            CsbkBody::Grant(g) => {
+                let mut flags = Vec::new();
+                if g.emergency {
+                    flags.push("emergency");
+                }
+                if g.late_entry {
+                    flags.push("late-entry");
+                }
+                if g.offset {
+                    flags.push("offset");
+                }
+                if g.high_rate {
+                    flags.push("high-rate");
+                }
+                if g.call_direction {
+                    flags.push("reverse");
+                }
+                let suffix = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", flags.join(" "))
+                };
+                return format!(
+                    "{name}  CH {} TS {}  target {}  source {}{suffix}",
+                    g.channel, g.timeslot, g.target, g.source
+                );
+            }
+            CsbkBody::System(CsbkSystem::Aloha {
+                active_conn,
+                offset,
+                mask,
+                service_function,
+                rand_wait,
+                reg,
+                backoff,
+                system_id,
+                ms_address,
+            }) => {
+                let (network, site) = syscode_network_site(*system_id);
+                return format!(
+                    "C_ALOHA  net {network} site {site} (syscode 0x{system_id:04X})  \
+                     MS {ms_address}  active_conn {active_conn}  reg {reg}  backoff {backoff}  \
+                     mask {mask}  service {service_function}  rand_wait {rand_wait}  \
+                     offset {offset}"
+                );
+            }
+            CsbkBody::System(CsbkSystem::Broadcast {
+                announcement_type,
+                broadcast_params1,
+                reg,
+                backoff,
+                system_id,
+                broadcast_params2,
+                adjacent_site,
+            }) => {
+                let kind = broadcast_announcement_name(*announcement_type);
+                let (network, site) = syscode_network_site(*system_id);
+                if let Some(adjacent) = adjacent_site {
+                    return format!(
+                        "C_BCAST {kind}  neighbor net {} site {} (sys 0x{:04X}..)  CH_ADJ {}  \
+                         active_conn_info {} active_conn {}  confirmed_prio {}  \
+                         adjacent_prio {}  sender net {network} site {site}  reg {reg}  \
+                         backoff {backoff}",
+                        adjacent.neighbor_network,
+                        adjacent.neighbor_site,
+                        adjacent.neighbor_syscode_hi,
+                        adjacent.channel,
+                        adjacent.active_connection_valid,
+                        adjacent.active_connection,
+                        adjacent.confirmed_priority,
+                        adjacent.adjacent_priority,
+                    );
+                }
+                if *announcement_type == BCAST_CHAN_FREQ {
+                    let channel = broadcast_params2 & 0x0FFF;
+                    return format!(
+                        "C_BCAST {kind}  CH {channel}  sender net {network} site {site}  \
+                         reg {reg}  backoff {backoff}  (absolute frequency in BC_AP block)"
+                    );
+                }
+                return format!(
+                    "C_BCAST {kind}  params1 0x{broadcast_params1:04X}  \
+                     params2 0x{broadcast_params2:06X}  sender net {network} site {site}  \
+                     reg {reg}  backoff {backoff}"
+                );
+            }
+            CsbkBody::System(CsbkSystem::Ahoy {
+                service_options,
+                service_kind_flag,
+                als,
+                group,
+                uab,
+                service_kind,
+                target,
+                source,
+            }) => {
+                return format!(
+                    "C_AHOY  {}  target {target}  source {source}  service_options 0x{service_options:02X}  \
+                     service_kind {service_kind}  flag {service_kind_flag}  als {als}  uab {uab}",
+                    if *group { "group" } else { "individual" }
+                );
+            }
+            CsbkBody::System(CsbkSystem::RandomAccess {
+                service_options,
+                proxy,
+                service_kind,
+                target,
+                source,
+            }) => {
+                return format!(
+                    "C_RAND  target {target}  source {source}  service_options 0x{service_options:02X}  \
+                     service_kind {service_kind}  proxy {proxy}"
+                );
+            }
+            CsbkBody::System(CsbkSystem::Ack {
+                response_info,
+                reason,
+                target,
+                additional,
+            }) => {
+                let extra: String = additional.iter().map(|b| format!("{b:02X}")).collect();
+                return format!(
+                    "{name}  target {target}  response_info 0x{response_info:02X}  \
+                     reason 0x{reason:03X}  extra {extra}"
+                );
+            }
+            CsbkBody::System(CsbkSystem::Clear {
+                group,
+                channel,
+                target,
+                source,
+            }) => {
+                return format!(
+                    "{name}  {}  CH {channel}  target {target}  source {source}",
+                    if *group { "group" } else { "individual" }
+                );
+            }
+            CsbkBody::System(CsbkSystem::Protect {
+                group,
+                protect_kind,
+                target,
+                source,
+            }) => {
+                return format!(
+                    "{name}  {}  kind {protect_kind}  target {target}  source {source}",
+                    if *group { "group" } else { "individual" }
+                );
+            }
+            _ => {}
         }
         let hex: String = self.data.iter().map(|b| format!("{b:02X}")).collect();
         format!("{name}  {hex}")
@@ -679,6 +1050,7 @@ impl Csbk {
                         backoff: field(v, 20, 4) as u8,
                         system_id: field(v, 24, 16) as u16,
                         broadcast_params2: field(v, 40, 24),
+                        adjacent_site: broadcast_adjacent_site(data),
                     })
                 }
                 0x1C | 0x1D => {
@@ -757,25 +1129,44 @@ impl Csbk {
     }
 }
 
+/// Decodes a CSBK block after BPTC, accepting the XOR mask if it is in `masks`.
+pub fn decode_csbk_bits_masked(bits: &[u8; 96], masks: &[u16]) -> Result<Csbk, CsbkCrcError> {
+    let bytes = bits_to_bytes(&bits[..80]);
+    let mut raw = [0u8; 10];
+    raw.copy_from_slice(&bytes);
+    let stored = stored_crc_ccitt(bits);
+    let calculated = crc_ccitt(&bits[..80]);
+    let xor_mask = stored ^ calculated;
+    if masks.contains(&xor_mask) {
+        return Ok(Csbk::from_bytes(&raw));
+    }
+    let mask = masks.first().copied().unwrap_or(0);
+    Err(CsbkCrcError {
+        bytes: raw,
+        stored_crc: stored,
+        expected_crc: stored ^ mask,
+        calculated_crc: calculated,
+        mask,
+    })
+}
+
+/// Decodes a CSBK block after BPTC and reports the CRC details on failure.
+#[cfg(test)]
+pub fn decode_csbk_bits_checked(bits: &[u8; 96], mask: u16) -> Result<Csbk, CsbkCrcError> {
+    decode_csbk_bits_masked(bits, &[mask])
+}
+
 /// Decodes the 96 bits of a CSBK after BPTC; `None` if the CRC fails. `mask` is the
 /// CRC mask: [`super::crc::MASK_CSBK`] for a CSBK,
 /// [`super::crc::MASK_MBC_HEADER`] for the first block of a multi-block CSBK.
+#[cfg(test)]
 pub fn decode_csbk_bits(bits: &[u8; 96], mask: u16) -> Option<Csbk> {
-    let crc = u16::from_be_bytes([
-        super::crc::bits_to_u64(&bits[80..88]) as u8,
-        super::crc::bits_to_u64(&bits[88..96]) as u8,
-    ]) ^ mask;
-    if crc != crc_ccitt(&bits[..80]) {
-        return None;
-    }
-    let bytes = bits_to_bytes(&bits[..80]);
-    let mut b = [0u8; 10];
-    b.copy_from_slice(&bytes);
-    Some(Csbk::from_bytes(&b))
+    decode_csbk_bits_checked(bits, mask).ok()
 }
 
 /// Decodes a CSBK burst (or MBC header, according to `mask`) from its 196 bits; also returns
 /// the bits corrected by BPTC.
+#[cfg(test)]
 pub fn decode_csbk_burst(received: &[u8; 196], mask: u16) -> Option<(Csbk, u32)> {
     let b = bptc::decode_196_96(received)?;
     Some((decode_csbk_bits(&b.bits, mask)?, b.corrected))
@@ -943,6 +1334,141 @@ mod tests {
             ),
             (5, true, false, true, 1, 10)
         );
+    }
+
+    fn broadcast_data(
+        announcement_type: u8,
+        params1: u16,
+        system_id: u16,
+        params2: u32,
+    ) -> [u8; 8] {
+        let mut v = 0u64;
+        v |= u64::from(announcement_type & 0x1F) << 59;
+        v |= u64::from(params1 & 0x3FFF) << 45;
+        v |= u64::from(system_id) << 24;
+        v |= u64::from(params2 & 0x00FF_FFFF);
+        v.to_be_bytes()
+    }
+
+    #[test]
+    fn broadcast_adjacent_site_sample_parses_neighbor_and_lcn() {
+        // Real off-air C_BCAST: A8 00 36 85 B6 D1 D7 C0 01 96.
+        let data = [0x36, 0x85, 0xB6, 0xD1, 0xD7, 0xC0, 0x01, 0x96];
+        let message = csbk(0x28, 0, data);
+        let adjacent = message
+            .broadcast_adjacent_site()
+            .expect("adjacent site announcement");
+        assert_eq!(adjacent.neighbor_syscode_hi, 0x342D);
+        assert_eq!((adjacent.neighbor_network, adjacent.neighbor_site), (2, 46));
+        assert_eq!(adjacent.channel, 406);
+        assert!(adjacent.active_connection_valid);
+        assert!(adjacent.active_connection);
+        assert_eq!(
+            (adjacent.confirmed_priority, adjacent.adjacent_priority),
+            (0, 0)
+        );
+        let CsbkBody::System(CsbkSystem::Broadcast {
+            announcement_type,
+            reg,
+            backoff,
+            system_id,
+            adjacent_site,
+            ..
+        }) = message.message().body
+        else {
+            panic!();
+        };
+        assert_eq!(announcement_type, BCAST_ADJACENT_SITE);
+        assert!(reg);
+        assert_eq!(backoff, 6);
+        assert_eq!(system_id, 0xD1D7);
+        assert_eq!(adjacent_site, Some(adjacent));
+        let text = message.describe();
+        assert!(text.contains("C_BCAST Adjacent_Site"), "{text}");
+        assert!(text.contains("net 2 site 46"), "{text}");
+        assert!(text.contains("CH_ADJ 406"), "{text}");
+        assert!(text.contains("sender net 2 site 118"), "{text}");
+    }
+
+    #[test]
+    fn real_tier_iii_csbk_crc_masks_do_not_match_standard_ccitt() {
+        // The repeater scrambles the CRC; the XOR masks differ per block, so no constant
+        // CRC-CCITT variant can match them. Fallback acceptance in link.rs keeps them decodable.
+        for (packet, stored) in [
+            ("99100900F6D1D5000000", 0xB1E8u16),
+            ("99000900F6D1D7000000", 0xA783u16),
+            ("A8003685B6D1D7C00196", 0x2B78u16),
+        ] {
+            let bytes: [u8; 10] =
+                std::array::from_fn(|i| u8::from_str_radix(&packet[2 * i..2 * i + 2], 16).unwrap());
+            let bits = super::super::crc::bytes_to_bits(&bytes);
+            let calculated = crc_ccitt(&bits);
+            assert_ne!(stored, calculated);
+        }
+        let sample1: [u8; 10] = [0x99, 0x10, 0x09, 0x00, 0xF6, 0xD1, 0xD5, 0, 0, 0];
+        let calculated = crc_ccitt(&super::super::crc::bytes_to_bits(&sample1));
+        assert_eq!(calculated, 0x350C);
+        assert_eq!(0xB1E8 ^ calculated, 0x84E4);
+    }
+
+    #[test]
+    fn broadcast_chan_freq_mbc_parses_tx_and_rx_freq() {
+        // Header: C_BCAST announcement type 5 (Chan_Freq), system id 0x1234, CH_ADJ 406.
+        let header = csbk(0x28, 0, broadcast_data(BCAST_CHAN_FREQ, 0, 0x1234, 406));
+        let mut payload = [0u8; 10];
+        let mut set = |start: usize, len: usize, value: u64| {
+            for i in 0..len {
+                let bit = (value >> (len - 1 - i) & 1) as u8;
+                let index = start + i;
+                payload[index / 8] |= bit << (7 - index % 8);
+            }
+        };
+        set(16, 4, 0); // Cdeftype 0
+        set(22, 12, 406);
+        set(34, 10, 420); // TXMHz
+        set(44, 13, 3_356); // +419.5 kHz in 125 Hz steps
+        set(57, 10, 421); // RXMHz
+        set(67, 13, 1_000); // +125 kHz
+        let freq = mbc_absolute_frequency(&header, &payload).expect("absolute frequency");
+        assert_eq!(freq.lcn, 406);
+        assert_eq!(freq.tx_raw, 420 * 8_000 + 3_356);
+        assert_eq!(freq.rx_raw, 421 * 8_000 + 1_000);
+        assert!((freq.tx_hz() - 420_419_500.0).abs() < 1.0);
+        assert!((freq.rx_hz() - 421_125_000.0).abs() < 1.0);
+        assert!((freq.freq_hz() - 421_125_000.0).abs() < 1.0);
+        // The Adjacent_Site header sample is not a Chan_Freq header.
+        let adjacent = csbk(0x28, 0, [0x36, 0x85, 0xB6, 0xD1, 0xD7, 0xC0, 0x01, 0x96]);
+        assert_eq!(mbc_absolute_frequency(&adjacent, &payload), None);
+    }
+
+    #[test]
+    fn describe_shows_tier_iii_details() {
+        let mut data = [0u8; 8];
+        data[3] = 0xD1;
+        data[4] = 0xD5;
+        data[1] = 0x01; // rand_wait low bit
+        data[2] = 0xF6;
+        let aloha = csbk(0x19, 0, data).describe();
+        assert!(aloha.contains("C_ALOHA"), "{aloha}");
+        assert!(aloha.contains("net 2 site 118"), "{aloha}");
+        assert!(aloha.contains("reg true"), "{aloha}");
+        assert!(aloha.contains("backoff 6"), "{aloha}");
+        let grant = csbk(0x31, 0, [0x12, 0x38, 0, 0x07, 0xE1, 0, 0x0B, 0xBA]).describe();
+        assert!(grant.contains("TV_GRANT"), "{grant}");
+        assert!(grant.contains("CH 291 TS 2"), "{grant}");
+        assert!(grant.contains("target 2017"), "{grant}");
+        assert!(grant.contains("source 3002"), "{grant}");
+        let ahoy = csbk(0x1D, 0, [0x85, 0x5A, 0, 0, 100, 0, 0, 22]).describe();
+        assert!(ahoy.contains("C_AHOY"), "{ahoy}");
+        assert!(ahoy.contains("target 100"), "{ahoy}");
+        assert!(ahoy.contains("source 22"), "{ahoy}");
+    }
+
+    #[test]
+    fn syscode_model_decodes_network_and_site() {
+        // Small model (01), network 0, site 4, PAR 0.
+        let syscode = (0b01u16 << 14) | (4u16 << 2);
+        assert_eq!(syscode_network_site(syscode), (1, 5));
     }
 
     #[test]

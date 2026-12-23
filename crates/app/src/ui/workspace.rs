@@ -1981,6 +1981,12 @@ impl Workspace {
         self.send_vfo();
     }
 
+    /// Selects the trunked call whose audio the engine should play; `None` returns to automatic.
+    pub(crate) fn select_call(&mut self, call: Option<u16>) {
+        self.vfos[self.active].selected_call = call;
+        self.send_vfo();
+    }
+
     /// Holds or releases a talkgroup of the trunk tracker.
     pub(crate) fn set_call_hold(&mut self, call: u16, hold: bool) {
         let _ = self.engine.commands.send(Command::Trunk {

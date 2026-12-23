@@ -55,6 +55,14 @@ pub fn decode_cach(dibits: &[u8]) -> Option<Cach> {
     })
 }
 
+/// Network and site decoded from a Short LC system parameters message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SystemParms {
+    pub network: u16,
+    pub site: u16,
+    pub flag: bool,
+}
+
 /// A Short LC (36 bits with CRC-8): SLCO and 24 content bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShortLc {
@@ -64,6 +72,27 @@ pub struct ShortLc {
 }
 
 impl ShortLc {
+    /// Extracts network and site from C_SYS_Parms / P_SYS_Parms (SLCO 2 or 3).
+    pub fn system_parms(&self) -> Option<SystemParms> {
+        if !matches!(self.slco, 2 | 3) {
+            return None;
+        }
+        let d = self.data;
+        let bits = |from: u32, n: u32| (d >> (24 - from - n)) & ((1 << n) - 1);
+        let model = bits(0, 2);
+        let (net_bits, site_bits) = match model {
+            0 => (9, 3),
+            1 => (7, 5),
+            2 => (4, 8),
+            _ => (2, 10),
+        };
+        Some(SystemParms {
+            network: (bits(2, net_bits) + 1) as u16,
+            site: (bits(2 + net_bits, site_bits) + 1) as u16,
+            flag: bits(14, 1) != 0,
+        })
+    }
+
     /// Description of the messages that can be read.
     pub fn describe(&self) -> String {
         let d = self.data;
@@ -93,21 +122,24 @@ impl ShortLc {
             }
             2 | 3 => {
                 let model = bits(0, 2);
-                let (name, net_bits, site_bits) = match model {
-                    0 => ("Tiny", 9, 3),
-                    1 => ("Small", 7, 5),
-                    2 => ("Large", 4, 8),
-                    _ => ("Huge", 2, 10),
+                let name = match model {
+                    0 => "Tiny",
+                    1 => "Small",
+                    2 => "Large",
+                    _ => "Huge",
                 };
-                let net = bits(2, net_bits) + 1;
-                let site = bits(2 + net_bits, site_bits) + 1;
-                let flag = bits(14, 1);
+                let parms = self.system_parms().expect("system parameters");
                 let which = if self.slco == 2 {
                     "C_SYS_Parms"
                 } else {
                     "P_SYS_Parms"
                 };
-                format!("SLC {which}: {name}  network {net} site {site}  flag {flag}")
+                format!(
+                    "SLC {which}: {name}  network {} site {}  flag {}",
+                    parms.network,
+                    parms.site,
+                    u8::from(parms.flag)
+                )
             }
             9 => format!(
                 "SLC Con+ traffic channel: network {} site {}",
@@ -233,6 +265,20 @@ mod tests {
         assert_eq!(c.payload, p);
         d[0] ^= 2;
         assert_eq!(decode_cach(&d).unwrap().tact.corrected, 1);
+    }
+
+    #[test]
+    fn short_lc_system_parameters_extract_network_and_site() {
+        // Small model, network 2, site 5, flag 1.
+        let data = (1u32 << 22) | (1u32 << 15) | (4u32 << 10) | (1u32 << 9);
+        let slc = ShortLc { slco: 2, data };
+        let parms = slc.system_parms().unwrap();
+        assert_eq!((parms.network, parms.site, parms.flag), (2, 5, true));
+        assert_eq!(
+            slc.describe(),
+            "SLC C_SYS_Parms: Small  network 2 site 5  flag 1"
+        );
+        assert!(ShortLc { slco: 0, data }.system_parms().is_none());
     }
 
     #[test]

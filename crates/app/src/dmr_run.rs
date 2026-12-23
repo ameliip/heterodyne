@@ -7,7 +7,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use heterodyne_core::Cf32;
 use heterodyne_decoders::dmr::{
-    AmbeNativeVocoder, DEFAULT_BANDWIDTH_HZ, DmrReceiver, Event as DmrEvent, Polarity, VOICE_RATE,
+    AmbeNativeVocoder, CsbkDiagnostic, DEFAULT_BANDWIDTH_HZ, DmrReceiver, Event as DmrEvent,
+    Polarity, VOICE_RATE, format_csbk_crc_failure, mbc_absolute_frequency,
 };
 use heterodyne_dsp::AUDIO_RATE;
 use heterodyne_dsp::resample::Resampler;
@@ -129,6 +130,8 @@ pub struct DmrRun {
     learner: DmrLearner,
     /// Traffic receivers, one per active frequency and shared by calls on that frequency.
     traffic: Vec<TrafficReceiver>,
+    /// Time of the last CSBK CRC failure row emitted to the event log (1 row/s throttle).
+    last_crc_log_s: Option<f64>,
 }
 
 impl DmrRun {
@@ -136,6 +139,7 @@ impl DmrRun {
         let mut rx = DmrReceiver::new(sample_rate, offset_hz, DEFAULT_BANDWIDTH_HZ, Polarity::Auto)
             .map_err(|e| format!("DMR not started: {e}"))?;
         rx.set_vocoder(Some(Box::new(AmbeNativeVocoder::new())));
+        rx.set_csbk_system_id(site.network);
         let mut learner = DmrLearner::new();
         learner.set_known(site.table.clone());
         learner.set_learned(site.learned.clone());
@@ -165,6 +169,7 @@ impl DmrRun {
             site,
             learner,
             traffic: Vec::new(),
+            last_crc_log_s: None,
         })
     }
 
@@ -193,6 +198,7 @@ impl DmrRun {
         self.learner.set_known(self.site.table.clone());
         self.learner.set_learned(self.site.learned.clone());
         self.learner.set_color_code(self.site.color_code);
+        self.rx.set_csbk_system_id(self.site.network);
         if table_changed {
             self.sync_effective_table();
             self.selected = None;
@@ -225,6 +231,18 @@ impl DmrRun {
 
     pub fn learns(&self) -> bool {
         self.site.learn
+    }
+
+    /// Records an over-the-air LCN/frequency mapping (C_BCAST) in the learned site table.
+    fn learn_channel(&mut self, channel: u16, freq_hz: f64) {
+        if let Some((channel, hz)) = self.learner.observe_channel_frequency(channel, freq_hz) {
+            self.site.learned = self.learner.table().clone();
+            self.sync_effective_table();
+            self.push_log(
+                self.elapsed_s,
+                format!("Learned CH {channel} = {:.4} MHz", hz / 1e6),
+            );
+        }
     }
 
     pub fn table(&self) -> &DmrChannelTable {
@@ -400,8 +418,18 @@ impl DmrRun {
                     mbc.at_s,
                     format!("MBC {} CRC {}", mbc.header.describe(), mbc.blocks.len()),
                 );
+                if let Some(freq) = mbc_absolute_frequency(&mbc.header, &mbc.payload) {
+                    self.learn_channel(freq.lcn, freq.freq_hz());
+                }
             }
             DmrEvent::ShortLc { slc, .. } => {
+                if let Some(parms) = slc.system_parms() {
+                    self.site.network = Some(parms.network);
+                    self.site.site = Some(parms.site);
+                    self.tracker.set_system_id(parms.network);
+                    self.tracker.set_site_id(parms.site);
+                    self.rx.set_csbk_system_id(Some(parms.network));
+                }
                 // Only system/trunking Short LC types, not null/activity SLC of a repeater.
                 if matches!(slc.slco, 2 | 3 | 9 | 0xA) {
                     self.short_lc_count += 1;
@@ -458,12 +486,77 @@ impl DmrRun {
         for event in self.rx.take_events() {
             self.handle_event(&event, freq_hz, now, out, &mut actions);
         }
+        self.drain_csbk_diagnostics(freq_hz, now, out);
         let pcm = self.rx.take_pcm();
         if !pcm.is_empty() {
             self.control_voice.push_pcm(&pcm);
         }
         self.tracker.advance(self.elapsed_s, &mut actions);
         self.apply_actions(&actions);
+    }
+
+    /// Emits CSBK CRC diagnostics to the event log (at most one failure row per second) and
+    /// auto-learned mask notices immediately.
+    fn drain_csbk_diagnostics(&mut self, freq_hz: f64, now: u64, out: &mut Vec<Event>) {
+        let elapsed_s = self.elapsed_s;
+        for diagnostic in self.rx.take_csbk_diagnostics() {
+            match diagnostic {
+                CsbkDiagnostic::CrcFailure {
+                    bytes,
+                    stored_crc,
+                    calculated_crc,
+                    xor_mask,
+                } => {
+                    if self
+                        .last_crc_log_s
+                        .is_some_and(|last| elapsed_s - last < 1.0)
+                    {
+                        continue;
+                    }
+                    self.last_crc_log_s = Some(elapsed_s);
+                    let line =
+                        format_csbk_crc_failure(&bytes, stored_crc, calculated_crc, xor_mask);
+                    self.push_log(elapsed_s, line.clone());
+                    out.push(Event {
+                        unix_s: now,
+                        freq_hz,
+                        protocol: "DMR",
+                        detail: "CSBK CRC bad".to_string(),
+                        text: line,
+                        content: String::new(),
+                        notes: String::new(),
+                    });
+                }
+                CsbkDiagnostic::MaskLearned { mask } => {
+                    let line = format!("Learned CSBK CRC mask: 0x{mask:04X}");
+                    self.push_log(elapsed_s, line.clone());
+                    out.push(Event {
+                        unix_s: now,
+                        freq_hz,
+                        protocol: "DMR",
+                        detail: "CSBK CRC mask".to_string(),
+                        text: line,
+                        content: String::new(),
+                        notes: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Refreshes the tracker call timeout for every routed slot that produced voice PCM.
+    fn refresh_calls(&mut self, routes: &[Option<u16>; 3], pcm: &[Vec<f32>; 3]) {
+        for (slot, samples) in pcm.iter().enumerate() {
+            if samples.is_empty() {
+                continue;
+            }
+            let Some(id) = routes[slot] else {
+                continue;
+            };
+            let channel = id / 2;
+            let timeslot = ((id & 1) as u8) + 1;
+            self.tracker.touch(channel, timeslot, self.elapsed_s);
+        }
     }
 
     /// Routes live PCM per slot to the call buffers, ignoring non-playable calls.
@@ -569,6 +662,7 @@ impl DmrRun {
             let mut events = Vec::new();
             receiver.traffic.finish(&mut events);
             let pcm = receiver.traffic.take_pcm_slots();
+            self.refresh_calls(&receiver.routes, &pcm);
             self.deliver_pcm(&receiver.routes, pcm);
             self.handle_traffic_events(events, freq, now, out);
         }
@@ -581,6 +675,7 @@ impl DmrRun {
             outputs.push((receiver.traffic.freq_hz(), receiver.routes, pcm, events));
         }
         for (freq, routes, pcm, events) in outputs {
+            self.refresh_calls(&routes, &pcm);
             self.deliver_pcm(&routes, pcm);
             self.handle_traffic_events(events, freq, now, out);
         }
@@ -673,6 +768,7 @@ impl DmrRun {
             load: self.load,
             codec_enabled: self.rx.has_vocoder(),
             messages: self.tracker.csbk_count(),
+            content_bad: stats.content_bad,
             system_id: self.tracker.system_id(),
             site_id: self.tracker.site_id(),
             followed_freq_hz: self.followed_freq_hz,

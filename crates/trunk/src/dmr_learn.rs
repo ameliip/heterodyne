@@ -17,7 +17,7 @@ use heterodyne_dsp::spectrum::Spectrum;
 use super::dmr::{DmrChannelTable, DmrTableError};
 
 /// How long a grant stays available for matching a traffic observation.
-const GRANT_TTL_S: f64 = 3.0;
+const GRANT_TTL_S: f64 = 6.0;
 /// Frequency bucket used to vote, in Hz.
 const VOTE_BUCKET_HZ: f64 = 500.0;
 /// FFT points used to look for candidate carriers.
@@ -85,6 +85,20 @@ impl DmrLearner {
 
     pub fn table(&self) -> &DmrChannelTable {
         &self.table
+    }
+
+    /// Records an over-the-air absolute channel/frequency mapping in the learned table.
+    /// Returns the channel and frequency when the entry is new or changed; explicit entries win.
+    pub fn observe_channel_frequency(&mut self, channel: u16, freq_hz: f64) -> Option<(u16, f64)> {
+        if !freq_hz.is_finite() || freq_hz <= 0.0 || self.known.get(channel).is_some() {
+            return None;
+        }
+        let previous = self.table.get(channel);
+        if self.table.set(channel, freq_hz).is_err() {
+            return None;
+        }
+        let changed = previous.is_none_or(|hz| (hz - freq_hz).abs() > 0.5);
+        changed.then_some((channel, freq_hz))
     }
 
     pub fn observe_grant(
@@ -561,12 +575,35 @@ mod tests {
     }
 
     #[test]
+    fn absolute_channel_frequencies_are_learned_unless_explicit() {
+        let mut learner = DmrLearner::new();
+        assert_eq!(
+            learner.observe_channel_frequency(12, 450_000_000.0),
+            Some((12, 450_000_000.0))
+        );
+        assert_eq!(learner.observe_channel_frequency(12, 450_000_000.0), None);
+        assert_eq!(
+            learner.observe_channel_frequency(13, 450_012_500.0),
+            Some((13, 450_012_500.0))
+        );
+        learner.set_known(DmrChannelTable::from_entries([(14, 451_000_000.0)]).unwrap());
+        assert_eq!(learner.observe_channel_frequency(14, 450_000_000.0), None);
+        assert_eq!(learner.table().get(14), None);
+    }
+
+    #[test]
     fn known_channels_are_not_learned_and_grants_expire() {
         let mut learner = DmrLearner::new();
         learner.set_known(DmrChannelTable::from_entries([(1, 430_000_000.0)]).unwrap());
         learner.observe_grant(1, 1, 100, 22, 0.0);
         assert_eq!(learner.observe_voice(1, 100, 22, 430_100_000.0, 0.1), None);
         learner.observe_grant(2, 1, 200, 33, 1.0);
-        assert_eq!(learner.observe_voice(1, 200, 33, 430_200_000.0, 5.0), None);
+        assert_eq!(
+            learner.observe_voice(1, 200, 33, 430_200_000.0, 5.0),
+            Some((2, 430_200_000.0))
+        );
+        let mut learner = DmrLearner::new();
+        learner.observe_grant(2, 1, 200, 33, 1.0);
+        assert_eq!(learner.observe_voice(1, 200, 33, 430_200_000.0, 8.0), None);
     }
 }

@@ -10,12 +10,13 @@ use std::fmt;
 
 use heterodyne_decoders::dmr::{
     CapacityPlus, ConnectPlus, CsbkBody, CsbkEvent, CsbkSystem, CsbkTier, Grant, GrantKind,
+    syscode_network_site,
 };
 
 /// Traffic channels followed at once by default.
 pub const DEFAULT_MAX_CHANNELS: usize = 4;
-/// A call with no grants for this long is considered over.
-pub const DEFAULT_TIMEOUT_S: f64 = 2.0;
+/// A call with no grants or voice activity for this long is considered over.
+pub const DEFAULT_TIMEOUT_S: f64 = 4.5;
 
 /// Error of a channel table update or of its textual form.
 #[derive(Debug, Clone, PartialEq)]
@@ -164,7 +165,7 @@ pub struct DmrSite {
     pub learn: bool,
     pub color_code: Option<u8>,
     pub network: Option<u16>,
-    pub site: Option<u8>,
+    pub site: Option<u16>,
 }
 
 impl DmrSite {
@@ -307,7 +308,7 @@ pub struct DmrTracker {
     timeout_s: f64,
     priority: HashMap<u32, u8>,
     system_id: Option<u16>,
-    site_id: Option<u8>,
+    site_id: Option<u16>,
     last_csbk: Option<String>,
     csbk_count: u64,
     neighbors: Vec<DmrNeighbor>,
@@ -381,8 +382,28 @@ impl DmrTracker {
         self.system_id
     }
 
-    pub fn site_id(&self) -> Option<u8> {
+    pub fn site_id(&self) -> Option<u16> {
         self.site_id
+    }
+
+    /// Sets the system identity from a Short LC or CSBK source.
+    pub fn set_system_id(&mut self, system_id: u16) {
+        self.system_id = Some(system_id);
+    }
+
+    /// Sets the site identity from a Short LC or CSBK source.
+    pub fn set_site_id(&mut self, site_id: u16) {
+        self.site_id = Some(site_id);
+    }
+
+    /// Refreshes the last activity time of an active call (for example while traffic voice is
+    /// being decoded), keeping it from expiring mid-transmission.
+    pub fn touch(&mut self, channel: u16, timeslot: u8, at_s: f64) {
+        if let Some(call) = self.calls.get_mut(&(channel, timeslot.max(1)))
+            && at_s > call.last_s
+        {
+            call.last_s = at_s;
+        }
     }
 
     pub fn last_csbk(&self) -> Option<&str> {
@@ -449,15 +470,24 @@ impl DmrTracker {
         let mut changed = false;
         match &message.body {
             CsbkBody::System(system) => match system {
-                CsbkSystem::Aloha { system_id, .. } | CsbkSystem::Broadcast { system_id, .. } => {
+                CsbkSystem::Aloha { system_id, .. } => {
                     self.system_id = Some(*system_id);
+                }
+                CsbkSystem::Broadcast {
+                    system_id,
+                    adjacent_site,
+                    ..
+                } => {
+                    self.system_id = Some(*system_id);
+                    let (_, site) = syscode_network_site(*system_id);
+                    self.site_id = Some(site);
+                    if adjacent_site.is_some() {
+                        changed = true;
+                    }
                 }
                 CsbkSystem::Other { .. } => {}
                 _ => {}
             },
-            CsbkBody::CapacityPlus(CapacityPlus::SiteStatus { rest_lsn, .. }) => {
-                self.site_id = Some(*rest_lsn);
-            }
             CsbkBody::ConnectPlus(ConnectPlus::AdjacentSites(sites))
             | CsbkBody::AdjacentSites(sites) => {
                 let sites: Vec<u8> = sites.iter().map(|site| site.site).collect();
@@ -483,6 +513,7 @@ impl DmrTracker {
                 count,
                 neighbors,
             }) => {
+                self.site_id = Some(u16::from(*site));
                 let sites: Vec<u8> = neighbors
                     .iter()
                     .take(usize::from(*count).min(6))
@@ -784,6 +815,18 @@ mod tests {
     }
 
     #[test]
+    fn voice_activity_touch_refreshes_the_call_timeout() {
+        let mut tracker = DmrTracker::new(table(), 4);
+        let mut actions = Vec::new();
+        tracker.push(&tier3_grant(0x31, 1, 1, 100, 22), &mut actions);
+        tracker.touch(1, 1, 4.0);
+        tracker.advance(5.0, &mut actions);
+        assert_eq!(tracker.len(), 1);
+        tracker.advance(8.6, &mut actions);
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
     fn priority_emergency_and_preemption() {
         let mut tracker = DmrTracker::new(table(), 1);
         let mut actions = Vec::new();
@@ -821,6 +864,16 @@ mod tests {
         tracker.push(&csbk_event(0x19, 0, data, 0.0), &mut actions);
         assert_eq!(tracker.system_id(), Some(0x1234));
         assert_eq!(tracker.csbk_count(), 1);
+        let mut data = [0u8; 8];
+        // C_BCAST system id 0x4010: Small model, site 4 (1-based site 5).
+        data[3] = 0x40;
+        data[4] = 0x10;
+        tracker.push(&csbk_event(0x28, 0, data, 0.1), &mut actions);
+        assert_eq!(tracker.system_id(), Some(0x4010));
+        assert_eq!(tracker.site_id(), Some(5));
+        tracker.set_system_id(7);
+        tracker.set_site_id(8);
+        assert_eq!((tracker.system_id(), tracker.site_id()), (Some(7), Some(8)));
         assert!(tracker.table().get(1).is_some());
         let mut bad = DmrChannelTable::new();
         assert!(bad.set(0, 1.0).is_err());
@@ -865,6 +918,7 @@ mod tests {
         let neighbors_event = csbk_event(0x3B, 0x10, data, 2.0);
         assert!(neighbors_event.csbk.describe().contains("Cap+ neighbors"));
         assert!(tracker.push(&neighbors_event, &mut actions));
+        assert_eq!(tracker.site_id(), Some(7));
         let cap = tracker
             .neighbors()
             .iter()

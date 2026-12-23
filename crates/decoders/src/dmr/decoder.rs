@@ -4,9 +4,13 @@
 use heterodyne_dsp::modem::four_level;
 
 use super::cach::{Cach, ShortLc, ShortLcAssembler, decode_cach};
+use super::csbk::{CsbkCrcError, format_csbk_crc_failure};
 use super::emb::{Emb, decode_emb, decode_emb_expected, fragment};
 use super::lc::Lc;
-use super::link::{BURST_SYMBOLS, CACH_SYMBOLS, Content, FRAME_SYMBOLS, data_content, dibits};
+use super::link::{
+    BURST_SYMBOLS, CACH_SYMBOLS, Content, FRAME_SYMBOLS, data_content, data_content_with_masks,
+    dibits,
+};
 use super::slot_type::{DataType, SlotType};
 use super::sync::{SYNC_SYMBOLS, Station, SyncMatch, find_sync, level_dibit};
 use super::voice::{self, VOICE_BITS, VOICE_FRAMES, VoiceFrame};
@@ -148,6 +152,20 @@ pub struct Stats {
     pub voice_encrypted: u64,
 }
 
+/// Diagnostics produced by CSBK content decoding, to be forwarded to the UI/log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CsbkDiagnostic {
+    CrcFailure {
+        bytes: [u8; 10],
+        stored_crc: u16,
+        calculated_crc: u16,
+        xor_mask: u16,
+    },
+    MaskLearned {
+        mask: u16,
+    },
+}
+
 /// A sync whose following symbols are awaited (up to the end of the burst).
 struct Candidate {
     found: SyncMatch,
@@ -269,6 +287,14 @@ pub struct DmrDecoder {
     /// Last color code seen in a slot type.
     last_color_code: Option<u8>,
     short_lcs: Vec<(u64, ShortLc)>,
+    /// Extra CSBK CRC mask from the current system id (C_SYS_Parms), when known.
+    csbk_system_mask: Option<u16>,
+    /// CSBK CRC mask learned automatically in this session.
+    csbk_learned_mask: Option<u16>,
+    /// Consecutive CSBK CRC failures with the same XOR mask.
+    csbk_fail_mask: Option<u16>,
+    csbk_fail_count: u32,
+    csbk_diagnostics: Vec<CsbkDiagnostic>,
 }
 
 impl DmrDecoder {
@@ -297,7 +323,74 @@ impl DmrDecoder {
             tracks: Vec::new(),
             last_color_code: None,
             short_lcs: Vec::new(),
+            csbk_system_mask: None,
+            csbk_learned_mask: None,
+            csbk_fail_mask: None,
+            csbk_fail_count: 0,
+            csbk_diagnostics: Vec::new(),
         }
+    }
+
+    /// Supplies the current system id (from C_SYS_Parms) as an extra CSBK CRC mask.
+    pub fn set_csbk_system_id(&mut self, system_id: Option<u16>) {
+        self.csbk_system_mask = system_id;
+    }
+
+    /// The CSBK CRC mask learned automatically in this session, if any.
+    pub fn csbk_learned_mask(&self) -> Option<u16> {
+        self.csbk_learned_mask
+    }
+
+    /// Diagnostics from CSBK CRC failures and mask auto-learning.
+    pub fn take_csbk_diagnostics(&mut self) -> Vec<CsbkDiagnostic> {
+        std::mem::take(&mut self.csbk_diagnostics)
+    }
+
+    fn csbk_extra_masks(&self) -> Vec<u16> {
+        let mut masks = Vec::new();
+        if let Some(mask) = self.csbk_system_mask {
+            masks.push(mask);
+        }
+        if let Some(mask) = self.csbk_learned_mask {
+            masks.push(mask);
+        }
+        masks
+    }
+
+    fn note_csbk_crc_failure(&mut self, error: &CsbkCrcError) -> bool {
+        let xor_mask = error.stored_crc ^ error.calculated_crc;
+        let line = format_csbk_crc_failure(
+            &error.bytes,
+            error.stored_crc,
+            error.calculated_crc,
+            xor_mask,
+        );
+        eprintln!("DMR CSBK CRC bad: {line}");
+        self.csbk_diagnostics.push(CsbkDiagnostic::CrcFailure {
+            bytes: error.bytes,
+            stored_crc: error.stored_crc,
+            calculated_crc: error.calculated_crc,
+            xor_mask,
+        });
+        if self.csbk_fail_mask == Some(xor_mask) {
+            self.csbk_fail_count = self.csbk_fail_count.saturating_add(1);
+        } else {
+            self.csbk_fail_mask = Some(xor_mask);
+            self.csbk_fail_count = 1;
+        }
+        if self.csbk_learned_mask.is_none() && self.csbk_fail_count >= 5 {
+            self.csbk_learned_mask = Some(xor_mask);
+            self.csbk_diagnostics
+                .push(CsbkDiagnostic::MaskLearned { mask: xor_mask });
+            eprintln!("Learned CSBK CRC mask: 0x{xor_mask:04X}");
+            return true;
+        }
+        false
+    }
+
+    fn note_csbk_crc_success(&mut self) {
+        self.csbk_fail_mask = None;
+        self.csbk_fail_count = 0;
     }
 
     /// Accepts a symbol; `at` is a time reference from the caller (for example the sample
@@ -753,7 +846,29 @@ impl DmrDecoder {
             b.voice_frames = frames;
         } else if let Some(st) = &b.slot_type {
             self.last_color_code = Some(st.color_code);
-            let (content, corrected) = data_content(frame, st.data_type);
+            let extra_masks = self.csbk_extra_masks();
+            let (mut content, mut corrected, mut crc_error) =
+                data_content_with_masks(frame, st.data_type, &extra_masks);
+            if matches!(st.data_type, DataType::Csbk | DataType::MbcHeader) {
+                let mut crc_bad = false;
+                if let Some(error) = crc_error.take() {
+                    crc_bad = true;
+                    let learned = self.note_csbk_crc_failure(&error);
+                    if learned {
+                        let extra_masks = self.csbk_extra_masks();
+                        let (retry, retry_corrected, retry_error) =
+                            data_content_with_masks(frame, st.data_type, &extra_masks);
+                        content = retry;
+                        corrected = retry_corrected;
+                        if retry_error.is_none() {
+                            crc_bad = false;
+                        }
+                    }
+                }
+                if matches!(content, Content::Csbk(_)) && !crc_bad {
+                    self.note_csbk_crc_success();
+                }
+            }
             match content {
                 Content::None => {}
                 Content::Failed => self.stats.content_bad += 1,
@@ -1115,6 +1230,29 @@ mod tests {
         }
         dec.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn csbk_auto_learns_a_constant_crc_mask_after_five_failures() {
+        let mut dec = DmrDecoder::new(Polarity::Normal);
+        let error = CsbkCrcError {
+            bytes: [0x80, 0x28, 1, 2, 3, 4, 5, 6, 7, 8],
+            stored_crc: 0x1234 ^ 0x4567,
+            expected_crc: 0,
+            calculated_crc: 0x4567,
+            mask: super::super::crc::MASK_CSBK,
+        };
+        for _ in 0..4 {
+            assert!(!dec.note_csbk_crc_failure(&error));
+        }
+        assert_eq!(dec.csbk_learned_mask(), None);
+        assert!(dec.note_csbk_crc_failure(&error));
+        assert_eq!(dec.csbk_learned_mask(), Some(0x1234));
+        let diagnostics = dec.take_csbk_diagnostics();
+        assert!(diagnostics.contains(&CsbkDiagnostic::MaskLearned { mask: 0x1234 }));
+        dec.set_csbk_system_id(Some(0x0002));
+        assert!(dec.csbk_extra_masks().contains(&0x0002));
+        assert!(dec.csbk_extra_masks().contains(&0x1234));
     }
 
     #[test]

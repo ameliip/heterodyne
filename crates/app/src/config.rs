@@ -133,7 +133,7 @@ pub struct DmrSiteConfig {
     pub control_hz: f64,
     pub color_code: Option<u8>,
     pub network: Option<u16>,
-    pub site: Option<u8>,
+    pub site: Option<u16>,
     /// Explicit channel table text (`1=430.1000, 2=430.1125`).
     pub table: String,
     /// Automatically learned channel table text.

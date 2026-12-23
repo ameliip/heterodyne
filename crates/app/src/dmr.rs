@@ -226,7 +226,7 @@ pub struct DmrReport {
     pub tracked: Vec<DmrCallView>,
     pub selected: Option<u16>,
     pub system_id: Option<u16>,
-    pub site_id: Option<u8>,
+    pub site_id: Option<u16>,
     pub neighbors: Vec<DmrNeighbor>,
     pub preamble: Option<DmrPreamble>,
     pub data_revert: Option<DmrDataRevert>,
@@ -287,8 +287,10 @@ pub struct DmrStatus {
     /// False in the default build: frames are extracted/checked, speech is not synthesized.
     pub codec_enabled: bool,
     pub messages: u64,
+    /// CSBK/LC bursts that failed content decoding (BPTC or CRC).
+    pub content_bad: u64,
     pub system_id: Option<u16>,
-    pub site_id: Option<u8>,
+    pub site_id: Option<u16>,
     pub followed_freq_hz: Option<f64>,
 }
 

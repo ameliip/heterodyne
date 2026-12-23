@@ -6,7 +6,7 @@ use heterodyne_dsp::modem::{ChannelError, Fsk4Receiver};
 use heterodyne_dsp::resample::Resampler;
 
 use super::calls::{CallTracker, Event};
-use super::decoder::{Burst, DmrDecoder, Polarity, Stats};
+use super::decoder::{Burst, CsbkDiagnostic, DmrDecoder, Polarity, Stats};
 use super::link::FRAME_SYMBOLS;
 use super::voice::Vocoder;
 
@@ -363,6 +363,21 @@ impl DmrReceiver {
         std::mem::take(&mut self.core.events)
     }
 
+    /// Supplies the system id from C_SYS_Parms as an additional CSBK CRC mask.
+    pub fn set_csbk_system_id(&mut self, system_id: Option<u16>) {
+        self.core.decoder.set_csbk_system_id(system_id);
+    }
+
+    /// CSBK CRC diagnostics and auto-learned mask notices since the last call.
+    pub fn take_csbk_diagnostics(&mut self) -> Vec<CsbkDiagnostic> {
+        self.core.decoder.take_csbk_diagnostics()
+    }
+
+    /// CSBK CRC mask learned automatically in this session, if any.
+    pub fn csbk_learned_mask(&self) -> Option<u16> {
+        self.core.decoder.csbk_learned_mask()
+    }
+
     /// Polarity chosen, if already chosen.
     pub fn inverted(&self) -> Option<bool> {
         self.core.decoder.inverted()
@@ -447,6 +462,21 @@ impl DmrAudioReceiver {
     /// Level 2 events completed so far (calls, CSBK, Short LC).
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.core.events)
+    }
+
+    /// Supplies the system id from C_SYS_Parms as an additional CSBK CRC mask.
+    pub fn set_csbk_system_id(&mut self, system_id: Option<u16>) {
+        self.core.decoder.set_csbk_system_id(system_id);
+    }
+
+    /// CSBK CRC diagnostics and auto-learned mask notices since the last call.
+    pub fn take_csbk_diagnostics(&mut self) -> Vec<CsbkDiagnostic> {
+        self.core.decoder.take_csbk_diagnostics()
+    }
+
+    /// CSBK CRC mask learned automatically in this session, if any.
+    pub fn csbk_learned_mask(&self) -> Option<u16> {
+        self.core.decoder.csbk_learned_mask()
     }
 
     pub fn inverted(&self) -> Option<bool> {

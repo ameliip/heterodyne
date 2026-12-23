@@ -1722,7 +1722,12 @@ fn dmr_head(ws: &Workspace) -> Div {
     let control_freq = format!("{:.4} MHz", (ws.center_freq + vfo.offset_hz) / 1e6);
     let control_status = status.map_or_else(
         || "waiting".to_string(),
-        |s| format!("{} bursts · {} messages", s.bursts, s.messages),
+        |s| {
+            format!(
+                "{} bursts · {} messages · {} CRC bad",
+                s.bursts, s.messages, s.content_bad
+            )
+        },
     );
     let traffic_freq = report
         .and_then(|r| {
@@ -1810,46 +1815,51 @@ fn dmr_call_row(call: &crate::dmr::DmrCallView, cx: &mut Context<Workspace>) -> 
     let color = if call.selected { CYAN } else { TEXT };
     let held = call.hold;
     let locked = call.lockout;
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .h(px(22.0))
-            .border_b_1()
-            .border_color(rgb(GRID))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .text_color(rgb(color))
-                    .child(call.trunk_line()),
-            )
-            .child(mini(
-                format!("dmr-hold-{call_id}"),
-                "Hold",
-                held,
-                CYAN,
-                cx.listener(move |view, _: &ClickEvent, _, cx| {
-                    view.set_call_hold(call_id, !held);
-                    cx.notify();
-                }),
-            ))
-            .child(mini(
-                format!("dmr-lock-{call_id}"),
-                "Lock",
-                locked,
-                ACCENT,
-                cx.listener(move |view, _: &ClickEvent, _, cx| {
-                    view.set_call_lockout(call_id, !locked);
-                    cx.notify();
-                }),
-            ))
-            .child(priority_stepper(call_id, call.priority, cx)),
-    )
+    let row = div()
+        .id(("dmr-call", usize::from(call_id)))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .h(px(22.0))
+        .border_b_1()
+        .border_color(rgb(GRID))
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(rgb(color))
+                .child(call.trunk_line()),
+        )
+        .child(mini(
+            format!("dmr-hold-{call_id}"),
+            "Hold",
+            held,
+            CYAN,
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.set_call_hold(call_id, !held);
+                cx.notify();
+            }),
+        ))
+        .child(mini(
+            format!("dmr-lock-{call_id}"),
+            "Lock",
+            locked,
+            ACCENT,
+            cx.listener(move |view, _: &ClickEvent, _, cx| {
+                view.set_call_lockout(call_id, !locked);
+                cx.notify();
+            }),
+        ))
+        .child(priority_stepper(call_id, call.priority, cx))
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+            view.select_call(Some(call_id));
+            cx.notify();
+        }));
+    Some(div().child(row))
 }
 
 fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
@@ -1900,6 +1910,28 @@ fn dmr_site_panel(ws: &mut Workspace, cx: &mut Context<Workspace>) -> Div {
     }
     if let Some(site) = report.site_id {
         body.push(kv("Site", site.to_string(), TEXT));
+    }
+    body.push(kv(
+        "Color Code",
+        report
+            .color_code
+            .map_or_else(|| "-".to_string(), |cc| cc.to_string()),
+        AMBER,
+    ));
+    if let Some(status) = ws
+        .status
+        .get(&ws.vfos[ws.active].id)
+        .and_then(|s| s.dmr.as_ref())
+    {
+        body.push(kv(
+            "CRC bad",
+            status.content_bad.to_string(),
+            if status.content_bad > 0 {
+                ACCENT
+            } else {
+                TEXT_DIM
+            },
+        ));
     }
     body.push(kv("CSBK", report.csbk_count.to_string(), AMBER));
     if let Some(last) = &report.last_csbk {

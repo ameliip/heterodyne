@@ -5,6 +5,17 @@
 pub const MASK_CSBK: u16 = 0xA5A5;
 /// CRC-CCITT mask of the first block of a multi-block CSBK (MBC header).
 pub const MASK_MBC_HEADER: u16 = 0xAAAA;
+/// Known CSBK CRC masks tried in cascade (standard, Tier III and vendor variants).
+pub const CSBK_CRC_MASKS: [u16; 8] = [
+    MASK_CSBK,
+    MASK_MBC_HEADER,
+    0x0000,
+    0x5555,
+    0x3333,
+    0x9696,
+    0x6969,
+    0xCCCC,
+];
 /// Reed-Solomon (12,9) mask of the LC of a voice header.
 pub const MASK_VOICE_LC: u32 = 0x96_9696;
 /// Reed-Solomon (12,9) mask of the LC of a terminator.
@@ -33,6 +44,14 @@ pub fn crc_ccitt(bits: &[u8]) -> u16 {
         }
     }
     crc ^ 0xFFFF
+}
+
+/// The 16-bit CRC stored in bits 80..96 of a 96-bit block.
+pub fn stored_crc_ccitt(bits: &[u8]) -> u16 {
+    u16::from_be_bytes([
+        bits_to_u64(&bits[80..88]) as u8,
+        bits_to_u64(&bits[88..96]) as u8,
+    ])
 }
 
 /// 5-bit CRC of the embedded LC: sum of the 9 bytes modulo 31.
