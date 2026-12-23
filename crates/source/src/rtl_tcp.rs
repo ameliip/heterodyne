@@ -4,13 +4,17 @@
 //! gains), then a continuous stream of `cu8` samples. Commands go the other way, 5 bytes
 //! each: a code and a 32-bit big-endian parameter.
 //!
-//! A dedicated thread drains the socket without pause: if the consumer falls behind, the
-//! excess blocks are discarded and counted instead of letting the delay grow. Losses
-//! upstream (inside `rtl_tcp` or on the USB) are not visible from here: they are
-//! recognised because the measured sample pace drops below the nominal one.
+//! A dedicated thread drains the socket, frames the stream in blocks and releases them at the
+//! nominal sample pace: `rtl_tcp` sends large bursts (librtlsdr's asynchronous buffers), and
+//! letting them through unchanged makes the waterfall and the audio jerk, worse the lower the
+//! sample rate. If the consumer falls behind, queued blocks are discarded and counted instead
+//! of letting the delay grow. Losses upstream (inside `rtl_tcp` or on the USB) are not visible
+//! from here: they are recognised because the measured sample pace drops below the nominal one.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use heterodyne_core::Cf32;
@@ -56,10 +60,55 @@ pub const R820T_GAINS_DB: [f64; 29] = [
 /// Tuning range of the R820T, in Hz.
 pub const R820T_RANGE_HZ: (f64, f64) = (24e6, 1766e6);
 
-/// Bytes read from the socket at a time: 16384 samples.
-const CHUNK_BYTES: usize = 32_768;
+/// Blocks released per second: one per spectrum row of the engine.
+const READS_PER_SECOND: f64 = 40.0;
+/// Bytes read from the socket at a time, before framing them into blocks.
+const TCP_READ_BYTES: usize = 32_768;
 /// How much signal may stay queued before discarding starts.
 const QUEUE_SECONDS: f64 = 0.75;
+
+/// Bytes per block at `sample_rate`: 1/40 s of signal, a whole number of I/Q samples.
+fn chunk_bytes(sample_rate: f64) -> usize {
+    let samples = (sample_rate / READS_PER_SECOND).round().max(1.0) as usize;
+    samples * 2
+}
+
+/// Settings shared with the reader thread: they follow the commands sent to the server.
+struct ReaderState {
+    rate_bits: AtomicU64,
+    chunk_bytes: AtomicUsize,
+    generation: AtomicU64,
+}
+
+impl ReaderState {
+    fn new(rate: f64) -> Self {
+        ReaderState {
+            rate_bits: AtomicU64::new(rate.to_bits()),
+            chunk_bytes: AtomicUsize::new(chunk_bytes(rate)),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        f64::from_bits(self.rate_bits.load(Ordering::Relaxed))
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Applies a new sample rate and makes the reader drop what it buffered for the old one.
+    fn set_sample_rate(&self, rate: f64) {
+        self.rate_bits.store(rate.to_bits(), Ordering::Relaxed);
+        self.chunk_bytes.store(chunk_bytes(rate), Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Makes the reader drop what it buffered for the previous frequency.
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
 /// Initial time in which everything that arrives is discarded: the server starts with its
 /// own settings (2.048 MS/s, 100 MHz) and applies ours one command at a time. A
 /// conservative value, not measured.
@@ -112,6 +161,7 @@ pub struct RtlTcpSource {
     tuner_min_freq_hz: f64,
     /// Direct sampling mode currently set on the device: 0 = tuner, 2 = Q branch.
     direct_sampling_mode: u32,
+    state: Arc<ReaderState>,
     chunks: ChunkReceiver,
 }
 
@@ -208,7 +258,13 @@ impl RtlTcpSource {
             .set_read_timeout(None)
             .map_err(io_err("socket options"))?;
 
-        let (tx, chunks) = chunk_queue("rtl_tcp", rate as f64, CHUNK_BYTES, QUEUE_SECONDS);
+        let state = Arc::new(ReaderState::new(rate as f64));
+        let (tx, chunks) = chunk_queue(
+            "rtl_tcp",
+            rate as f64,
+            chunk_bytes(rate as f64),
+            QUEUE_SECONDS,
+        );
         let tuner_range = tuner_freq_range(word(4));
         let mut source = RtlTcpSource {
             stream,
@@ -225,6 +281,7 @@ impl RtlTcpSource {
             gain_count: word(8),
             tuner_min_freq_hz: tuner_range.0,
             direct_sampling_mode: DIRECT_SAMPLING_OFF,
+            state: state.clone(),
             chunks,
         };
         source.command(CMD_SAMPLE_RATE, rate)?;
@@ -241,7 +298,7 @@ impl RtlTcpSource {
         let settled = Instant::now() + SETTLE;
         std::thread::Builder::new()
             .name("rtl_tcp".into())
-            .spawn(move || pump(reader, settled, &tx))
+            .spawn(move || pump(reader, settled, &tx, &state))
             .map_err(io_err("reader thread start"))?;
         Ok(source)
     }
@@ -268,7 +325,7 @@ impl RtlTcpSource {
 /// Discards everything that arrives until `until`, stopping on an even number of bytes so
 /// that I and Q stay aligned.
 fn discard_until(stream: &mut TcpStream, until: Instant) -> std::io::Result<()> {
-    let mut scratch = vec![0u8; CHUNK_BYTES];
+    let mut scratch = vec![0u8; TCP_READ_BYTES];
     let mut discarded = 0u64;
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
@@ -291,14 +348,76 @@ fn discard_until(stream: &mut TcpStream, until: Instant) -> std::io::Result<()> 
 }
 
 /// Body of the reader thread: from the socket to the queue.
-fn pump(mut stream: TcpStream, settled: Instant, tx: &ChunkSender) {
+///
+/// The server sends large bursts. The bytes are framed in blocks of `chunk_bytes` and
+/// released at the nominal sample rate, so the consumer receives them at the same pace
+/// the receiver produces them. A change of frequency or sample rate makes the buffered
+/// bytes obsolete: they are dropped and the pace starts again.
+fn pump(mut stream: TcpStream, settled: Instant, tx: &ChunkSender, state: &ReaderState) {
     if let Err(e) = discard_until(&mut stream, settled) {
         return tx.fail(format!("stream interrupted: {e}"));
     }
+    let mut scratch = vec![0u8; TCP_READ_BYTES];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut generation = state.generation();
+    let mut next_due = Instant::now();
     loop {
-        let mut chunk = vec![0u8; CHUNK_BYTES];
-        if let Err(e) = stream.read_exact(&mut chunk) {
-            return tx.fail(format!("stream interrupted: {e}"));
+        while pending.len() < state.chunk_bytes.load(Ordering::Relaxed) {
+            if state.generation() != generation {
+                generation = state.generation();
+                pending.clear();
+                next_due = Instant::now();
+            }
+            match stream.read(&mut scratch) {
+                Ok(0) => return tx.fail("stream interrupted: end of stream".into()),
+                Ok(n) => {
+                    // If the settings changed while the read was blocked, bytes already
+                    // buffered are obsolete but the ones just read belong to the new settings.
+                    if state.generation() != generation {
+                        generation = state.generation();
+                        pending.clear();
+                        next_due = Instant::now();
+                    }
+                    pending.extend_from_slice(&scratch[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return tx.fail(format!("stream interrupted: {e}")),
+            }
+        }
+        if state.generation() != generation {
+            generation = state.generation();
+            pending.clear();
+            next_due = Instant::now();
+            continue;
+        }
+        let target = state.chunk_bytes.load(Ordering::Relaxed);
+        if pending.len() < target {
+            // The rate changed while reading; frame again with the new size.
+            continue;
+        }
+        let wait = next_due.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+            if state.generation() != generation {
+                generation = state.generation();
+                pending.clear();
+                next_due = Instant::now();
+                continue;
+            }
+        }
+        let target = state.chunk_bytes.load(Ordering::Relaxed);
+        let rate = state.rate();
+        if pending.len() < target {
+            continue;
+        }
+        let chunk: Vec<u8> = pending.drain(..target).collect();
+        let duration = Duration::from_secs_f64(target as f64 / 2.0 / rate);
+        let now = Instant::now();
+        next_due += duration;
+        // If a stall left the pace more than one block late, restart from now instead of
+        // sending several blocks back to back to catch up.
+        if next_due <= now {
+            next_due = now + duration;
         }
         if !tx.send(chunk) {
             // The source has been closed.
@@ -345,7 +464,8 @@ impl Source for RtlTcpSource {
         }
         self.command(CMD_FREQ, value)?;
         self.info.center_freq = value as f64;
-        // The queued samples were received at the previous frequency.
+        // The buffered and queued samples were received at the previous frequency.
+        self.state.invalidate();
         self.chunks.flush();
         Ok(())
     }
@@ -381,8 +501,10 @@ impl Source for RtlTcpSource {
     fn set_sample_rate(&mut self, rate: f64) -> Result<()> {
         let value = check_sample_rate(rate)?;
         self.command(CMD_SAMPLE_RATE, value)?;
-        self.info.sample_rate = value as f64;
-        // The queued samples were received at the previous rate.
+        let rate = value as f64;
+        self.info.sample_rate = rate;
+        // The buffered and queued samples were received at the previous rate.
+        self.state.set_sample_rate(rate);
         self.chunks.flush();
         Ok(())
     }
@@ -441,7 +563,8 @@ mod tests {
     #[test]
     fn handshake_commands_and_samples() {
         // After the settle period, a recognisable ramp.
-        let payload = (0..CHUNK_BYTES).map(|i| (i % 256) as u8).collect();
+        let chunk = chunk_bytes(RATE);
+        let payload = (0..chunk).map(|i| (i % 256) as u8).collect();
         let (addr, handle) = server(payload, false);
 
         let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
@@ -455,7 +578,7 @@ mod tests {
         assert!(src.info().live);
         assert_eq!(src.info().sample_rate, RATE);
 
-        let mut buf = vec![Cf32::default(); CHUNK_BYTES / 2];
+        let mut buf = vec![Cf32::default(); chunk / 2];
         assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
         assert_eq!(buf[0], Cf32::new(-1.0, (1.0 - 127.5) / 127.5));
         assert_eq!(buf[127], Cf32::new((254.0 - 127.5) / 127.5, 1.0));
@@ -487,6 +610,7 @@ mod tests {
     fn a_retune_discards_the_samples_of_the_previous_frequency() {
         const OLD: u8 = 7;
         const NEW: u8 = 200;
+        let chunk = chunk_bytes(RATE);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         // Fake rtl_tcp: OLD bytes until the retune to 433.92 MHz, NEW bytes after it.
@@ -497,12 +621,12 @@ mod tests {
             header.extend_from_slice(&29u32.to_be_bytes());
             stream.write_all(&header).unwrap();
             std::thread::sleep(SETTLE + Duration::from_millis(300));
-            stream.write_all(&vec![OLD; 4 * CHUNK_BYTES]).unwrap();
+            stream.write_all(&vec![OLD; 4 * chunk]).unwrap();
             let mut packet = [0u8; 5];
             while stream.read_exact(&mut packet).is_ok() {
                 let param = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
                 if packet[0] == CMD_FREQ && param == 433_920_000 {
-                    let _ = stream.write_all(&vec![NEW; CHUNK_BYTES]);
+                    let _ = stream.write_all(&vec![NEW; chunk]);
                 }
             }
         });
@@ -511,7 +635,7 @@ mod tests {
         // Let the OLD samples reach the queue before retuning.
         std::thread::sleep(SETTLE + Duration::from_millis(800));
         src.set_center_freq(433.92e6).unwrap();
-        let mut buf = vec![Cf32::default(); CHUNK_BYTES / 2];
+        let mut buf = vec![Cf32::default(); chunk / 2];
         assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
         let new = (NEW as f32 - 127.5) / 127.5;
         assert!(buf.iter().all(|s| *s == Cf32::new(new, new)));
@@ -522,7 +646,8 @@ mod tests {
 
     #[test]
     fn direct_sampling_switches_below_the_tuner_minimum() {
-        let (addr, handle) = server(vec![0u8; CHUNK_BYTES], false);
+        let chunk = chunk_bytes(RATE);
+        let (addr, handle) = server(vec![0u8; chunk], false);
         let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
 
         src.set_center_freq(10_000_000.0).unwrap();
@@ -532,7 +657,7 @@ mod tests {
         assert!(!src.is_direct_sampling());
         // Drain the stream before closing: an unread socket would reset the connection and
         // the fake server could lose the commands still in flight.
-        let mut buf = vec![Cf32::default(); CHUNK_BYTES / 2];
+        let mut buf = vec![Cf32::default(); chunk / 2];
         assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
         drop(src);
 
@@ -550,13 +675,17 @@ mod tests {
 
     #[test]
     fn sample_rate_changes_while_running_and_bad_values_send_nothing() {
-        let (addr, handle) = server(vec![0u8; CHUNK_BYTES], false);
+        let (addr, handle) = server(vec![0u8; chunk_bytes(RATE)], false);
         let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
         // The payload reaches the reader thread first, so closing finds no unread bytes.
         std::thread::sleep(SETTLE + Duration::from_millis(500));
 
         src.set_sample_rate(1_024_000.0).unwrap();
         assert_eq!(src.info().sample_rate, 1_024_000.0);
+        assert_eq!(
+            src.state.chunk_bytes.load(Ordering::Relaxed),
+            chunk_bytes(1_024_000.0)
+        );
         // The block queued at the previous rate is gone.
         assert_eq!(src.chunks.flush(), 0);
         assert!(matches!(
@@ -565,6 +694,10 @@ mod tests {
         ));
         assert_eq!(src.info().sample_rate, 1_024_000.0);
         src.set_sample_rate(2_880_000.0).unwrap();
+        assert_eq!(
+            src.state.chunk_bytes.load(Ordering::Relaxed),
+            chunk_bytes(2_880_000.0)
+        );
         drop(src);
 
         let commands = handle.join().unwrap();
@@ -621,16 +754,53 @@ mod tests {
     }
 
     #[test]
+    fn chunks_hold_one_engine_block_at_every_sample_rate() {
+        for rate in SAMPLE_RATES {
+            let bytes = chunk_bytes(rate);
+            assert_eq!(bytes % 2, 0, "{rate}");
+            let seconds = bytes as f64 / 2.0 / rate;
+            assert!((0.024..=0.026).contains(&seconds), "{rate}: {seconds} s");
+            assert_eq!(
+                bytes / 2,
+                (rate / 40.0).round() as usize,
+                "one block per engine spectrum row at {rate}"
+            );
+        }
+        assert_eq!(chunk_bytes(250_000.0), 12_500);
+        assert_eq!(chunk_bytes(2_400_000.0), 120_000);
+    }
+
+    #[test]
+    fn a_burst_from_the_server_is_released_at_the_sample_pace() {
+        let chunk = chunk_bytes(RATE);
+        let (addr, handle) = server(vec![0u8; 4 * chunk], false);
+        let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
+        let mut buf = vec![Cf32::default(); chunk / 2];
+        assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
+        let first = Instant::now();
+        for _ in 1..4 {
+            assert_eq!(read_full(&mut src, &mut buf).unwrap(), buf.len());
+        }
+        let elapsed = first.elapsed();
+        // Three intervals of 25 ms at 250 kS/s; not an instantaneous burst.
+        assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
+        assert_eq!(src.dropped_samples(), 0);
+        drop(src);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn a_slow_reader_loses_samples_and_knows_how_many() {
-        // Much more than the queue can hold, sent all at once.
-        let chunks = 200;
-        let (addr, handle) = server(vec![7u8; chunks * CHUNK_BYTES], true);
+        // More than the 0.75 s queue can hold, sent all at once and then paced out.
+        let chunk = chunk_bytes(RATE);
+        let chunks = 40;
+        let (addr, handle) = server(vec![7u8; chunks * chunk], true);
         let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
 
         // Reading starts only when the server is done: meanwhile the queue overflows.
         let mut received = 0u64;
         let mut buf = vec![Cf32::default(); 4096];
-        std::thread::sleep(SETTLE + Duration::from_millis(900));
+        std::thread::sleep(SETTLE + Duration::from_millis(1600));
         let error = loop {
             match src.read(&mut buf) {
                 Ok(n) => received += n as u64,
@@ -643,7 +813,7 @@ mod tests {
         assert!(dropped > 0, "the queue had to overflow");
         assert_eq!(
             received + dropped,
-            (chunks * CHUNK_BYTES / 2) as u64,
+            (chunks * chunk / 2) as u64,
             "every sample is either delivered or counted as lost"
         );
         drop(src);

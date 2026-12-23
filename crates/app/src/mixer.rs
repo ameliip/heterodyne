@@ -3,17 +3,18 @@
 //!
 //! No audio device dependency: this only decides which samples end up in the block.
 //!
-//! Every VFO resamples on its own, so in a block one may give a sample more or less than
-//! another. Each VFO being listened to therefore goes through a short queue ([`MixInput`]),
-//! started with [`CUSHION`] samples of silence: the mixer takes the same number of samples from
-//! each queue and the differences of one or two samples stay in the queues instead of becoming
-//! holes in the audio.
+//! Every VFO resamples on its own, and noise reduction works in frames, so a VFO can give
+//! fewer or more samples than the nominal block: spectral subtraction alternates between 768
+//! and 1536 samples for a 1200-sample block, RNNoise between 960 and 1440. Each VFO being
+//! listened to therefore goes through a queue ([`MixInput`]), started with [`CUSHION`] samples
+//! of silence: the mixer takes the same nominal number of samples from each queue and the
+//! differences between VFOs stay in the queues instead of becoming holes in the audio.
 
 use std::collections::VecDeque;
 
-/// Samples of silence a queue starts with (about 0.7 ms at 48 kHz): enough to absorb the
-/// sample or two of difference between the VFOs in a block.
-pub const CUSHION: usize = 32;
+/// Samples of silence a queue starts with (about 21 ms at 48 kHz): enough to absorb the frame
+/// based output of noise reduction (at most 767 samples less than the nominal block).
+pub const CUSHION: usize = 1024;
 /// Beyond this many samples above the block, a queue is brought back to [`CUSHION`]: its VFO
 /// is running ahead and the extra would only add delay.
 const MAX_EXTRA: usize = 4 * CUSHION;
@@ -185,6 +186,9 @@ pub fn soft_limit(sample: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heterodyne_dsp::AUDIO_RATE;
+    use heterodyne_dsp::denoise::{NrConfig, NrMethod};
+    use heterodyne_dsp::nr_stage::NrStage;
 
     /// Records what reaches the audio device.
     #[derive(Default)]
@@ -374,6 +378,7 @@ mod tests {
         let mut a = MixInput::default();
         let mut b = MixInput::default();
         let mut mixer = Mixer::new();
+        let primed_blocks = CUSHION.div_ceil(480);
         for block in 0..200 {
             let na = if block % 2 == 0 { 481 } else { 479 };
             let nb = if block % 3 == 0 {
@@ -386,11 +391,79 @@ mod tests {
             a.feed(&vec![0.25; na], &[]);
             b.feed(&vec![0.25; nb], &[]);
             let (audio, _) = mixer.mix(480, [(&mut a, 1.0), (&mut b, 1.0)]);
-            if block > 0 {
+            if block >= primed_blocks {
                 assert!(
                     audio.iter().all(|&s| (s - 0.5).abs() < 1e-6),
                     "hole in block {block}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_based_noise_reduction_bursts_leave_no_hole_in_the_mix() {
+        // Spectral subtraction (768-sample hop) and RNNoise (480-sample frames) emit a
+        // variable number of samples per block; their phases differ when VFOs are added at
+        // different times. With the cushion, two constant signals must still sum to a
+        // constant after the initial cushion has drained.
+        let emitted = |before: usize, after: usize, frame: usize| {
+            after / frame * frame - before / frame * frame
+        };
+        for (spectral_offset, rnnoise_offset) in [(0, 0), (37, 11), (300, 250), (767, 479)] {
+            let mut a = MixInput::default();
+            let mut b = MixInput::default();
+            let mut mixer = Mixer::new();
+            let (mut fed_a, mut fed_b) = (spectral_offset, rnnoise_offset);
+            for block in 0..120 {
+                let next_a = fed_a + 1200;
+                let next_b = fed_b + 1200;
+                let na = emitted(fed_a, next_a, 768);
+                let nb = emitted(fed_b, next_b, 480);
+                fed_a = next_a;
+                fed_b = next_b;
+                a.feed(&vec![0.25; na], &[]);
+                b.feed(&vec![0.25; nb], &[]);
+                let (audio, _) = mixer.mix(1200, [(&mut a, 1.0), (&mut b, 1.0)]);
+                if block > 0 {
+                    assert!(
+                        audio.iter().all(|&s| (s - 0.5).abs() < 1e-6),
+                        "hole at block {block} ({na} + {nb} samples)",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noise_reduction_switches_stay_within_the_cushion() {
+        // Switching methods moves the noise reduction delay (0, 16 or 10 ms) and changes how
+        // many samples come out of a block; the cushion must cover every transition.
+        let spectral = NrConfig::new(NrMethod::Spectral);
+        let rnnoise = NrConfig::new(NrMethod::Rnnoise);
+        let input = vec![0.25; 1200];
+        let configs = [Some(spectral), Some(rnnoise), None, Some(rnnoise), None];
+        for start in 0..17 {
+            for phase in 0..5 {
+                let mut stage = NrStage::new(AUDIO_RATE, None);
+                let mut queued = CUSHION;
+                for block in 0..200 {
+                    if block >= start && (block - start) % 17 == 0 {
+                        let index = ((block - start) / 17 + phase) % configs.len();
+                        stage.set(configs[index]);
+                    }
+                    let mut out = Vec::new();
+                    stage.process(&input, &mut out);
+                    queued += out.len();
+                    assert!(
+                        queued >= 1200,
+                        "short by {} at block {block} (start {start}, phase {phase})",
+                        1200 - queued,
+                    );
+                    queued -= 1200;
+                    if queued > CUSHION + MAX_EXTRA {
+                        queued = CUSHION;
+                    }
+                }
             }
         }
     }

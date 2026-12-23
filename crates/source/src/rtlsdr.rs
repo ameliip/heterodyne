@@ -17,15 +17,16 @@ use crate::rtl_tcp::{R820T_RANGE_HZ, check_freq, check_sample_rate};
 use crate::{DEFAULT_FREQ_RANGE_HZ, Error, Gain, Result, Source, SourceInfo};
 
 /// USB reads per second: each read is a burst for the engine, so the size follows the
-/// sample rate. A fixed size (librtlsdr uses 131072 samples) gives half a second per read
-/// at 250 kS/s, and spectrum, waterfall and audio arrive in jerks.
-const READS_PER_SECOND: f64 = 20.0;
+/// sample rate and stays much shorter than an engine block. A fixed size (librtlsdr uses
+/// 131072 samples) gives half a second per read at 250 kS/s, and spectrum, waterfall and
+/// audio arrive in jerks.
+const READS_PER_SECOND: f64 = 200.0;
 /// USB bulk packet: the size of every read is a multiple of it.
 const USB_PACKET: usize = 512;
 /// Largest read, as librtlsdr's.
 const MAX_CHUNK_BYTES: usize = 16 * 32 * 512;
 
-/// Bytes per USB read at `sample_rate`: about 1/20 s of signal, in whole USB packets.
+/// Bytes per USB read at `sample_rate`: about 1/200 s of signal, in whole USB packets.
 fn chunk_bytes(sample_rate: f64) -> usize {
     let bytes = (2.0 * sample_rate / READS_PER_SECOND) as usize;
     (bytes / USB_PACKET * USB_PACKET).clamp(USB_PACKET, MAX_CHUNK_BYTES)
@@ -361,16 +362,15 @@ mod tests {
     }
 
     #[test]
-    fn a_usb_read_lasts_about_a_twentieth_of_a_second_at_every_rate() {
+    fn a_usb_read_lasts_a_few_milliseconds_at_every_rate() {
         for rate in crate::SAMPLE_RATES {
             let bytes = chunk_bytes(rate);
             assert_eq!(bytes % USB_PACKET, 0, "{rate}");
             let seconds = bytes as f64 / 2.0 / rate;
-            // At 3.2 MS/s the largest read gives 41 ms.
-            assert!((0.04..=0.05).contains(&seconds), "{rate}: {seconds} s");
+            assert!((0.004..=0.0051).contains(&seconds), "{rate}: {seconds} s");
         }
-        assert_eq!(chunk_bytes(250_000.0), 24_576);
-        assert_eq!(chunk_bytes(2_400_000.0), 239_616);
+        assert_eq!(chunk_bytes(250_000.0), 2_048);
+        assert_eq!(chunk_bytes(2_400_000.0), 23_552);
         assert_eq!(chunk_bytes(1e9), MAX_CHUNK_BYTES);
         assert_eq!(chunk_bytes(1.0), USB_PACKET);
     }
@@ -392,6 +392,6 @@ mod tests {
             Ok(buf.len())
         };
         pump(read, &stop, &read_bytes, &tx);
-        assert_eq!(sizes, [239_616, 239_616, 239_616, 239_616, 24_576, 24_576]);
+        assert_eq!(sizes, [23_552, 23_552, 23_552, 23_552, 2_048, 2_048]);
     }
 }

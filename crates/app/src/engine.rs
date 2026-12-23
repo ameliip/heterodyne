@@ -1202,6 +1202,12 @@ pub fn trunk_index<'a>(
     first
 }
 
+/// Nominal audio samples in an input block of `input_samples` at `sample_rate`: the audio
+/// clock of the mixer, independent of how many samples each VFO emits.
+fn block_audio_samples(input_samples: usize, sample_rate: f64) -> usize {
+    ((input_samples as f64 * AUDIO_RATE / sample_rate).round() as usize).max(1)
+}
+
 /// The mixer inputs: the queue and the volume of each VFO being listened to.
 fn listened(slots: &mut [Slot]) -> impl Iterator<Item = (&mut MixInput, f32)> {
     slots
@@ -1816,8 +1822,9 @@ impl Worker {
                     clock.elapsed().as_secs_f64(),
                 )
             };
-            // Audio samples per block: every VFO gives about as many, the first one decides.
-            let mut block_audio = None;
+            // Audio samples per block come from the input duration, not from the first VFO:
+            // noise reduction emits its frames in bursts, so a VFO's block length varies.
+            let audio_block = block_audio_samples(block.len(), fs);
             for slot in &mut slots {
                 pcm.clear();
                 slot.vfo.process(&block, &mut pcm);
@@ -1903,7 +1910,6 @@ impl Worker {
                     // Decoded AMBE+2 voice takes the place of the VFO audio when available.
                     run.audio(&mut pcm);
                 }
-                block_audio.get_or_insert(pcm.len());
                 slot.queue_audio(&pcm);
                 slot.closed_blocks =
                     next_closed_blocks(slot.closed_blocks, slot.vfo.squelch_open());
@@ -1942,8 +1948,10 @@ impl Worker {
 
             // One push per block with the sum of the VFOs being listened to (silence if all are
             // muted, so the audio clock keeps running).
-            if let (Some(out), Some(n)) = (&mut audio, block_audio) {
-                mixer.play(n, listened(&mut slots), out);
+            if let Some(out) = &mut audio
+                && !slots.is_empty()
+            {
+                mixer.play(audio_block, listened(&mut slots), out);
             }
 
             capture.feed(
@@ -2529,7 +2537,7 @@ mod tests {
         let mut mixer = Mixer::new();
         let mut sink = CountingSink::default();
         let n = 480;
-        for block in 0..3 {
+        for block in 0..4 {
             for slot in &mut slots {
                 slot.queue_audio(&vec![0.2; n]);
             }
@@ -2546,6 +2554,56 @@ mod tests {
             &audio[..4]
         );
         assert!(difference.is_empty());
+    }
+
+    #[test]
+    fn the_audio_clock_is_the_input_duration_at_every_sample_rate() {
+        for fs in [
+            250_000.0,
+            1_024_000.0,
+            1_400_000.0,
+            1_800_000.0,
+            1_920_000.0,
+            2_048_000.0,
+            2_400_000.0,
+            2_560_000.0,
+            2_880_000.0,
+            3_200_000.0,
+        ] {
+            let hop = ((fs / ROWS_PER_SECOND).round() as usize).max(1);
+            assert_eq!(block_audio_samples(hop, fs), 1200, "{fs} S/s");
+        }
+        assert_eq!(block_audio_samples(1000, 48_000.0), 1000);
+        assert_eq!(block_audio_samples(1, 250_000.0), 1);
+    }
+
+    #[test]
+    fn vfos_with_bursty_block_lengths_mix_on_the_nominal_clock() {
+        let fs = 250_000.0;
+        let mut slots = vec![
+            Slot::new(mix_spec(1, true, 1.0, true), fs),
+            Slot::new(mix_spec(2, true, 1.0, false), fs),
+        ];
+        let mut mixer = Mixer::new();
+        let mut sink = CountingSink::default();
+        let n = block_audio_samples(6250, fs);
+        let mut fed = 0;
+        for block in 0..40 {
+            let next = fed + 1200;
+            let burst = next / 768 * 768 - fed / 768 * 768;
+            fed = next;
+            slots[0].queue_audio(&vec![0.2; burst]);
+            slots[1].queue_audio(&vec![0.1; 1200]);
+            mixer.play(n, listened(&mut slots), &mut sink);
+            if block > 0 {
+                let (audio, _) = sink.pushes.last().unwrap();
+                assert_eq!(sink.pushes.last().unwrap().0.len(), 1200);
+                assert!(
+                    audio.iter().all(|&s| (s - 0.3).abs() < 1e-6),
+                    "hole at block {block}",
+                );
+            }
+        }
     }
 
     #[test]
