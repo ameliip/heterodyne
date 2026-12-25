@@ -32,7 +32,7 @@ Settings, logs and recordings are stored per user, not next to the executable:
 - macOS: settings and recordings in `~/Library/Application Support/Heterodyne/`, logs in
   `~/Library/Logs/Heterodyne/`.
 - Windows: settings and logs in `%APPDATA%\Heterodyne\`, recordings in
-  `Documents\Heterodyne\recordings\`.
+  `%LOCALAPPDATA%\Heterodyne\recordings\`.
 
 Older files next to the executable are migrated automatically. Automatic update checks only
 notify the user and can be disabled from the top bar or in the `[update]` section of

@@ -54,6 +54,18 @@ pub fn hold_blocks(after_close_s: f64, block_s: f64) -> u32 {
     1 + ((after_close_s + HOLD_MARGIN_S) / block_s).ceil() as u32
 }
 
+/// Audio floor considered silence when deciding whether a block carries audio.
+const AUDIO_SILENCE_FLOOR: f32 = 1.0e-4;
+
+/// Whether a block carries audio for the "skip silence" gate.
+///
+/// Normally the VFO's squelch decides; decoded digital voice replaces the demodulated audio and
+/// can be audible even when the analog squelch of the VFO is closed, so any non-trivial sample
+/// also counts as audio.
+pub fn audio_present(squelch_open: bool, pcm: &[f32]) -> bool {
+    squelch_open || pcm.iter().any(|sample| sample.abs() > AUDIO_SILENCE_FLOOR)
+}
+
 /// Decides whether a block of audio goes into the file.
 ///
 /// `closed_blocks` counts the consecutive blocks that ended with the squelch closed, this one
@@ -144,6 +156,14 @@ mod tests {
         // Shorter blocks hold more of them.
         assert_eq!(hold_blocks(0.053, 0.010), 7);
         assert_eq!(hold_blocks(0.053, 0.0), 1);
+    }
+
+    #[test]
+    fn decoded_audio_counts_even_with_the_squelch_closed() {
+        assert!(audio_present(true, &[0.0; 8]));
+        assert!(!audio_present(false, &[0.0; 8]));
+        assert!(!audio_present(false, &[1.0e-6; 8]));
+        assert!(audio_present(false, &[0.0, 0.0, 0.25, 0.0]));
     }
 
     #[test]

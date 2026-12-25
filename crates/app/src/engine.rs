@@ -43,7 +43,7 @@ use crate::iq_history::IqHistory;
 use crate::ism_run::{IsmRun, sync_ism};
 use crate::mixer::{MixInput, Mixer};
 use crate::recording::{
-    audio_file_name, hold_blocks, iq_file_stem, next_closed_blocks, should_write,
+    audio_file_name, audio_present, hold_blocks, iq_file_stem, next_closed_blocks, should_write,
 };
 use crate::tetra::{TetraStatus, TrunkReport};
 use crate::tetra_run::{TetraRun, sync_tetra};
@@ -1985,8 +1985,10 @@ impl Worker {
                     run.audio(&mut pcm);
                 }
                 slot.queue_audio(&pcm);
-                slot.closed_blocks =
-                    next_closed_blocks(slot.closed_blocks, slot.vfo.squelch_open());
+                slot.closed_blocks = next_closed_blocks(
+                    slot.closed_blocks,
+                    audio_present(slot.vfo.squelch_open(), &pcm),
+                );
                 // The squelch tail and the noise reduction keep sound in the audio for a while
                 // after the closing: "skip silence" writes that much more.
                 let after_close_s =
@@ -2945,5 +2947,43 @@ mod tests {
         });
         assert_eq!(running.info.sample_rate, RATE);
         assert_eq!(running.center_freq, 145e6);
+    }
+
+    #[test]
+    fn skip_silence_recording_starts_the_timer_on_an_open_squelch() {
+        let (source, _) = RtlLike::start(2_400_000.0, 200_000.0);
+        let data = tempfile::tempdir().expect("temp dir");
+        let paths = test_paths(data.path());
+        let mut spec = nfm_at(1, 200_000.0);
+        spec.record = true;
+        spec.skip_silence = true;
+        let engine = Engine::start_with_paths(
+            Some(source),
+            Tuning::default(),
+            vec![spec],
+            0.0,
+            paths.clone(),
+        )
+        .expect("engine starts");
+
+        let frame = next_frame(&engine, |frame| {
+            frame
+                .vfos
+                .iter()
+                .any(|status| status.recorded_s.is_some_and(|seconds| seconds > 0.0))
+        });
+        assert!(
+            frame.vfos[0]
+                .recorded_s
+                .is_some_and(|seconds| seconds > 0.0)
+        );
+        drop(engine);
+
+        let files: Vec<_> = std::fs::read_dir(&paths.recordings_dir)
+            .expect("recordings dir")
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].metadata().expect("metadata").len() > 44);
     }
 }

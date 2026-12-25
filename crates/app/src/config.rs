@@ -3,8 +3,9 @@
 //! The settings file, logs and recordings live in platform-specific user directories:
 //! on macOS `~/Library/Application Support/Heterodyne` and `~/Library/Logs/Heterodyne`,
 //! on Windows `%APPDATA%\Heterodyne` for settings and logs and
-//! `Documents\Heterodyne\recordings` for recordings. Older files next to the executable are
-//! migrated once. A missing or unreadable settings file is not an error: the defaults are used.
+//! `%LOCALAPPDATA%\Heterodyne\recordings` for recordings. Older files next to the executable
+//! are migrated once. A missing or unreadable settings file is not an error: the defaults are
+//! used.
 
 use std::path::{Path, PathBuf};
 
@@ -76,23 +77,22 @@ impl Paths {
         let home = env_path("HOME")
             .or_else(|| env_path("USERPROFILE"))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let documents = env_path("USERPROFILE")
-            .or_else(|| env_path("HOME"))
-            .map(|dir| dir.join("Documents"));
         Self::for_platform(
             platform,
             &home,
             env_path("APPDATA").as_deref(),
-            documents.as_deref(),
+            env_path("LOCALAPPDATA").as_deref(),
         )
     }
 
     /// Pure layout function: maps the platform's standard roots to the app directories.
+    /// `localappdata` is used on Windows so recordings stay outside the protected Documents
+    /// folder (Controlled Folder Access can block unsigned applications from writing there).
     pub fn for_platform(
         platform: Platform,
         home: &Path,
         appdata: Option<&Path>,
-        documents: Option<&Path>,
+        localappdata: Option<&Path>,
     ) -> Self {
         match platform {
             Platform::MacOs => {
@@ -109,10 +109,10 @@ impl Paths {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| home.join("AppData").join("Roaming"))
                     .join("Heterodyne");
-                let documents = documents
+                let localappdata = localappdata
                     .map(Path::to_path_buf)
-                    .unwrap_or_else(|| home.join("Documents"));
-                let recordings_dir = documents.join("Heterodyne").join("recordings");
+                    .unwrap_or_else(|| home.join("AppData").join("Local"));
+                let recordings_dir = localappdata.join("Heterodyne").join("recordings");
                 Self::new(config_dir.clone(), config_dir, recordings_dir)
             }
             Platform::Other => {
@@ -689,8 +689,8 @@ mod tests {
         assert_eq!(mac.config_file(), mac_config.join("heterodyne.toml"));
 
         let appdata = std::path::Path::new("appdata");
-        let documents = std::path::Path::new("docs");
-        let win = Paths::for_platform(Platform::Windows, home, Some(appdata), Some(documents));
+        let localappdata = std::path::Path::new("localappdata");
+        let win = Paths::for_platform(Platform::Windows, home, Some(appdata), Some(localappdata));
         assert_eq!(win.config_dir, appdata.join("Heterodyne"));
         assert_eq!(win.log_dir, appdata.join("Heterodyne"));
         assert_eq!(
@@ -699,7 +699,7 @@ mod tests {
         );
         assert_eq!(
             win.recordings_dir,
-            documents.join("Heterodyne").join("recordings")
+            localappdata.join("Heterodyne").join("recordings")
         );
 
         let win_fallback = Paths::for_platform(Platform::Windows, home, None, None);
@@ -709,7 +709,10 @@ mod tests {
         );
         assert_eq!(
             win_fallback.recordings_dir,
-            home.join("Documents").join("Heterodyne").join("recordings")
+            home.join("AppData")
+                .join("Local")
+                .join("Heterodyne")
+                .join("recordings")
         );
     }
 

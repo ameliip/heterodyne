@@ -17,10 +17,13 @@ User data is stored outside the executable directory:
 | Platform | Settings and logs | Recordings |
 |---|---|---|
 | macOS | `~/Library/Application Support/Heterodyne/heterodyne.toml`, `~/Library/Logs/Heterodyne/` | `~/Library/Application Support/Heterodyne/recordings/` |
-| Windows | `%APPDATA%\Heterodyne\heterodyne.toml`, `%APPDATA%\Heterodyne\heterodyne-app.log` | `Documents\Heterodyne\recordings\` |
+| Windows | `%APPDATA%\Heterodyne\heterodyne.toml`, `%APPDATA%\Heterodyne\heterodyne-app.log` | `%LOCALAPPDATA%\Heterodyne\recordings\` |
 
 Existing `heterodyne.toml`, `recordings/` and event logs next to the old executable are
 migrated on first start; existing files in the new locations are never overwritten.
+Windows recordings live under `%LOCALAPPDATA%` instead of `Documents` because Controlled
+Folder Access can block unsigned applications from creating files in the protected Documents
+folder.
 
 ## Local builds
 

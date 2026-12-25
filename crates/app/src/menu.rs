@@ -3,8 +3,10 @@
 //! The same actions are also installed as global app actions so the menu bar, the window
 //! controls and keyboard shortcuts share one implementation.
 
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::*;
+
+use crate::ui::workspace::Workspace;
 
 actions!(
     heterodyne_app,
@@ -86,7 +88,10 @@ pub fn init(cx: &mut App) {
 }
 
 fn about(_: &About, cx: &mut App) {
-    let Some(window) = cx.active_window() else {
+    let Some(window) = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next())
+    else {
         return;
     };
     let description = format!(
@@ -105,6 +110,12 @@ fn about(_: &About, cx: &mut App) {
                 )
                 .description(description.clone())
         });
+        // `open_alert_dialog` repaints Root, but Workspace owns and renders the dialog layer:
+        // notify it too so the alert is not left off-screen.
+        let view = Root::read(window, cx).view().clone();
+        if let Ok(workspace) = view.downcast::<Workspace>() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
     });
 }
 

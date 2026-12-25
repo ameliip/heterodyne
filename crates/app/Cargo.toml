@@ -13,7 +13,6 @@ rtlsdr = ["heterodyne-source/rtlsdr"]
 [dependencies]
 heterodyne-core.workspace = true
 heterodyne-dsp.workspace = true
-heterodyne-sim.workspace = true
 heterodyne-source.workspace = true
 heterodyne-decoders.workspace = true
 heterodyne-trunk.workspace = true
@@ -29,6 +28,7 @@ smallvec = "1"
 toml.workspace = true
 
 [dev-dependencies]
+heterodyne-sim.workspace = true
 tempfile.workspace = true
 
 # Embeds the "Nodo Eterodina" icon in the Windows executable (Explorer,
