@@ -797,10 +797,15 @@ mod tests {
         let (addr, handle) = server(vec![7u8; chunks * chunk], true);
         let mut src = RtlTcpSource::connect(&config(&addr)).unwrap();
 
-        // Reading starts only when the server is done: meanwhile the queue overflows.
+        // Reading starts only once the queue has overflowed; polling avoids racing the pump on
+        // CI runners where thread sleeps can be coalesced or delayed.
         let mut received = 0u64;
         let mut buf = vec![Cf32::default(); 4096];
-        std::thread::sleep(SETTLE + Duration::from_millis(1600));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while src.dropped_samples() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(src.dropped_samples() > 0, "the queue had to overflow");
         let error = loop {
             match src.read(&mut buf) {
                 Ok(n) => received += n as u64,
