@@ -51,13 +51,14 @@ Heterodyne.app/Contents/
   Info.plist
   PkgInfo
   MacOS/Heterodyne       # GUI executable (CFBundleExecutable)
-  MacOS/heterodyne       # CLI bundled in the same signed app
+  MacOS/heterodyne-cli   # CLI bundled in the same signed app
   Resources/AppIcon.icns
 ```
 
 The CLI is included in the signed bundle instead of shipping a separate archive, so macOS has
 one self-contained artifact and one ad-hoc signature covering both executables. It can be run
-as `Heterodyne.app/Contents/MacOS/heterodyne`.
+as `Heterodyne.app/Contents/MacOS/heterodyne-cli`. The `-cli` suffix avoids colliding with the
+GUI executable on the default case-insensitive APFS filesystem.
 
 ```bash
 bash scripts/bundle-macos.sh --target aarch64-apple-darwin --profile release --output dist

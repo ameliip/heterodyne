@@ -121,7 +121,7 @@ jobs:
           bash scripts/bundle-macos.sh --target aarch64-apple-darwin --profile release --output dist
           app="dist/Heterodyne.app"
           test -x "$app/Contents/MacOS/Heterodyne"
-          test -x "$app/Contents/MacOS/heterodyne"
+          test -x "$app/Contents/MacOS/heterodyne-cli"
           test -f "$app/Contents/Resources/AppIcon.icns"
           codesign --verify --deep --strict "$app"
           plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"

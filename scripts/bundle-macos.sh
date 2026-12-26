@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Heterodyne GUI and CLI and assembles (and ad-hoc signs) dist/Heterodyne.app.
 # The GUI is Contents/MacOS/Heterodyne; the CLI is bundled alongside it as
-# Contents/MacOS/heterodyne so the signed app bundle is the only macOS artifact.
+# Contents/MacOS/heterodyne-cli (a distinct name, because the default macOS filesystem is
+# case-insensitive) so the signed app bundle is the only macOS artifact.
 #
 # Usage: scripts/bundle-macos.sh [--target <triple>] [--profile <name>] [--output <dir>] [--no-build]
 # Defaults: target aarch64-apple-darwin, profile release, output dist.
@@ -92,8 +93,16 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$APP_BIN" "$APP/Contents/MacOS/Heterodyne"
-cp "$CLI_BIN" "$APP/Contents/MacOS/heterodyne"
-chmod +x "$APP/Contents/MacOS/Heterodyne" "$APP/Contents/MacOS/heterodyne"
+cp "$CLI_BIN" "$APP/Contents/MacOS/heterodyne-cli"
+chmod +x "$APP/Contents/MacOS/Heterodyne" "$APP/Contents/MacOS/heterodyne-cli"
+cmp -s "$APP_BIN" "$APP/Contents/MacOS/Heterodyne" || {
+    echo "GUI executable was overwritten in the bundle" >&2
+    exit 1
+}
+cmp -s "$CLI_BIN" "$APP/Contents/MacOS/heterodyne-cli" || {
+    echo "CLI executable missing from the bundle" >&2
+    exit 1
+}
 cp crates/app/assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
