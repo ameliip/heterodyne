@@ -3,6 +3,8 @@
 //! The same actions are also installed as global app actions so the menu bar, the window
 //! controls and keyboard shortcuts share one implementation.
 
+use std::sync::Arc;
+
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::*;
 
@@ -107,16 +109,16 @@ fn about(_: &About, cx: &mut App) {
         "Heterodyne SDR receiver\nVersion {}\n\nMIT License",
         env!("CARGO_PKG_VERSION")
     );
+    let logo = Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/icon.png").to_vec(),
+    ));
     with_active_window(cx, move |window, cx| {
+        let logo = logo.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
                 .title("Heterodyne")
-                .icon(
-                    gpui_kit::component::Icon::default()
-                        .data(include_bytes!("../assets/icon.svg"))
-                        .w(px(56.0))
-                        .h(px(56.0)),
-                )
+                .icon(img(logo.clone()).w(px(64.0)).h(px(64.0)))
                 .description(description.clone())
         });
         // `open_alert_dialog` repaints Root, but Workspace owns and renders the dialog layer:

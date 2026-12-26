@@ -104,7 +104,7 @@ Build the release binaries and compile the script:
 ```powershell
 cargo build --release -p heterodyne-app -p heterodyne-cli
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
-  "/DAppVersion=0.5.0" `
+  "/DAppVersion=0.5.1" `
   "/DSourceDir=$PWD\target\release" `
   "/DOutputDir=$PWD\dist" `
   "packaging\windows\heterodyne.iss"
@@ -124,15 +124,15 @@ The release workflow is `.github/workflows/release.yml`; it runs on tag pushes m
 and on `workflow_dispatch`. It creates a **draft** GitHub release and never publishes it
 automatically.
 
-1. Bump `[workspace.package] version` in `Cargo.toml` (for 0.5.0 it is already `0.5.0`) and
+1. Bump `[workspace.package] version` in `Cargo.toml` (for 0.5.1 it is already `0.5.1`) and
    refresh `Cargo.lock` with `cargo check --workspace` (or any Cargo build).
 2. Update `README.md` / `docs` and `localdata/` notes if needed.
 3. Commit and push to `main`.
 4. Tag the commit and push the tag:
 
    ```bash
-   git tag v0.5.0
-   git push origin v0.5.0
+   git tag v0.5.1
+   git push origin v0.5.1
    ```
 
    The workflow verifies that the tag equals `v` + the Cargo.toml version and fails on a
@@ -163,10 +163,10 @@ Its schema is:
 
 ```json
 {
-  "version": "0.5.0",
-  "tag": "v0.5.0",
+  "version": "0.5.1",
+  "tag": "v0.5.1",
   "date": "2026-12-24",
-  "html_url": "https://github.com/ameliip/heterodyne/releases/tag/v0.5.0",
+  "html_url": "https://github.com/ameliip/heterodyne/releases/tag/v0.5.1",
   "notes": "...",
   "assets": {
     "setup_windows_x64": { "url": "...", "sha256": "..." },
@@ -203,7 +203,7 @@ These builds are not code-signed or notarized (no paid certificates are used):
   globally. Verify the DMG checksum with `shasum -a 256 Heterodyne-vX.Y.Z-macos-arm64.dmg`.
 
 Future signing (Developer ID + notarization, Windows Authenticode) and silent auto-update
-(Sparkle or equivalent) are intentionally out of scope for 0.5.0.
+(Sparkle or equivalent) are intentionally out of scope for 0.5.1.
 
 ## Manual verification on Apple Silicon
 
