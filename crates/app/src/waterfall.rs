@@ -19,7 +19,9 @@ impl Waterfall {
         assert!(width > 0 && height > 0 && max_db > min_db);
         let mut rows = vec![0u8; width * height * 4];
         let floor = colormap(0.0);
-        rows.chunks_exact_mut(4)
+        rows.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .for_each(|p| p.copy_from_slice(&floor));
         let mut lut = [[0u8; 4]; 256];
         for (i, entry) in lut.iter_mut().enumerate() {
@@ -50,7 +52,7 @@ impl Waterfall {
         self.head = (self.head + self.height - 1) % self.height;
         let scale = 255.0 / (self.max_db - self.min_db);
         let row = &mut self.rows[self.head * self.width * 4..(self.head + 1) * self.width * 4];
-        for (pixel, value) in row.chunks_exact_mut(4).zip(db) {
+        for (pixel, value) in row.as_chunks_mut::<4>().0.iter_mut().zip(db) {
             let index = ((value - self.min_db) * scale).clamp(0.0, 255.0) as usize;
             pixel.copy_from_slice(&self.lut[index]);
         }

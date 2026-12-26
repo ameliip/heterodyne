@@ -2044,7 +2044,7 @@ impl Worker {
             // Power average of all whole FFTs contained in the block.
             power.fill(0.0);
             let segments = keep / FFT_SIZE;
-            for segment in window.chunks_exact(FFT_SIZE).take(segments) {
+            for segment in window.as_chunks::<FFT_SIZE>().0.iter().take(segments) {
                 spectrum.process(segment, &mut db);
                 for (p, d) in power.iter_mut().zip(&db) {
                     *p += 10f32.powf(d / 10.0);

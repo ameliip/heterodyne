@@ -466,7 +466,12 @@ impl Usbd {
         for (i, bit) in bits[..4].iter_mut().enumerate() {
             *bit = self.service_type >> (3 - i) & 1;
         }
-        for (chunk, byte) in bits[4..68].chunks_exact_mut(8).zip(&self.payload[..8]) {
+        for (chunk, byte) in bits[4..68]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(&self.payload[..8])
+        {
             for (k, bit) in chunk.iter_mut().enumerate() {
                 *bit = byte >> (7 - k) & 1;
             }

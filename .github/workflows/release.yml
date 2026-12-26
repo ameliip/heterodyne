@@ -17,7 +17,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify version and tag
         id: version
@@ -47,7 +47,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -88,7 +88,7 @@ jobs:
           if (-not (Test-Path $zip)) { throw "portable archive not created: $zip" }
           Remove-Item -Recurse -Force $staging
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-dist
           path: |
@@ -98,10 +98,10 @@ jobs:
   build-macos:
     name: macOS arm64
     needs: version
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -136,7 +136,7 @@ jobs:
           test -f "$dmg"
           rm -rf dist/dmg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-dist
           path: dist/Heterodyne-*.dmg
@@ -151,16 +151,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: windows-dist
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: macos-dist
           path: dist
@@ -233,7 +233,7 @@ jobs:
       - name: Attest build provenance (public repositories)
         if: ${{ github.event.repository.visibility == 'public' }}
         continue-on-error: true
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/Heterodyne-Setup-*.exe

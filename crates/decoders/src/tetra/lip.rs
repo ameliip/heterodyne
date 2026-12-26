@@ -741,7 +741,9 @@ pub(crate) fn location_system(r: &mut Reader) -> Option<LocationSystem> {
     let coding = r.take(8)? as u8;
     let data = r
         .rest()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| c.iter().fold(0u8, |a, &b| a << 1 | (b & 1)))
         .collect();
     Some(LocationSystem { coding, data })

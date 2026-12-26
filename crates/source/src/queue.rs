@@ -120,7 +120,7 @@ impl ChunkReceiver {
             };
             self.consumed = 0;
         }
-        let pairs = self.current[self.consumed..].chunks_exact(2);
+        let pairs = self.current[self.consumed..].as_chunks::<2>().0;
         let n = pairs.len().min(out.len());
         for (o, pair) in out.iter_mut().zip(pairs) {
             // Same conversion as the SigMF `cu8` format: zero at 127.5.

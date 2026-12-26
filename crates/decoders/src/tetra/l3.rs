@@ -1337,7 +1337,9 @@ fn ucs2(bits: &[u8]) -> String {
 /// 8-bit text: ISO 8859-1 (coding 1, Latin 1); the other 8-bit codings (other ISO 8859
 /// parts) are shown with the same table.
 fn eight_bit(bits: &[u8]) -> String {
-    bits.chunks_exact(8)
+    bits.as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| c.iter().fold(0u8, |a, &b| a << 1 | (b & 1)))
         .take_while(|&b| b != 0)
         .map(char::from)

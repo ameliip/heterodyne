@@ -541,19 +541,19 @@ impl Reader {
             .map_err(io_err(&self.data_path))?;
         match self.datatype {
             DataType::Cf32Le => {
-                for (o, c) in out.iter_mut().zip(self.buf.chunks_exact(8)) {
+                for (o, c) in out.iter_mut().zip(self.buf.as_chunks::<8>().0) {
                     let re = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     let im = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
                     *o = Cf32::new(re, im);
                 }
             }
             DataType::Cu8 => {
-                for (o, c) in out.iter_mut().zip(self.buf.chunks_exact(2)) {
+                for (o, c) in out.iter_mut().zip(self.buf.as_chunks::<2>().0) {
                     *o = Cf32::new(u8_to_f32(c[0]), u8_to_f32(c[1]));
                 }
             }
             DataType::Ci16Le => {
-                for (o, c) in out.iter_mut().zip(self.buf.chunks_exact(4)) {
+                for (o, c) in out.iter_mut().zip(self.buf.as_chunks::<4>().0) {
                     *o = Cf32::new(i16_to_f32(c[0], c[1]), i16_to_f32(c[2], c[3]));
                 }
             }

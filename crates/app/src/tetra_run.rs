@@ -317,7 +317,7 @@ impl TetraRun {
             lock,
             quality: reading.then_some(stats.quality),
             freq_offset_hz: reading.then_some(stats.freq_offset_hz),
-            ber: (mac.coded_bits > 0).then(|| mac.corrected as f32 / mac.coded_bits as f32),
+            ber: (mac.coded_bits > 0).then_some(mac.corrected as f32 / mac.coded_bits as f32),
             cpu_load: self.load(),
             location_area: sysinfo.map(|si| si.location_area),
             main_carrier: sysinfo.map(|si| si.main_carrier),
@@ -791,7 +791,7 @@ impl TetraRun {
     fn drain_calls(&mut self, center_freq: f64, out: &mut Vec<Event>) {
         let freq_hz = center_freq + self.offset_hz;
         let now = unix_s();
-        let closed: Vec<Call> = self.closed.drain(..).collect();
+        let closed: Vec<Call> = std::mem::take(&mut self.closed);
         for call in closed {
             let row = TrunkCall {
                 call: call.id,

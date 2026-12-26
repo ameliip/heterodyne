@@ -77,7 +77,7 @@ impl Pace {
             covariance += (t - mean_t) * (*n as f64 - mean_n);
             variance += (t - mean_t).powi(2);
         }
-        (variance > 0.0).then(|| covariance / variance)
+        (variance > 0.0).then_some(covariance / variance)
     }
 
     fn overall(&self) -> Option<f64> {

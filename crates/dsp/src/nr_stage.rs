@@ -323,7 +323,9 @@ mod tests {
     /// Smallest RMS over 2 ms windows, from `from` on.
     fn min_rms(y: &[f32], from: usize) -> f32 {
         y[from..]
-            .chunks_exact(96)
+            .as_chunks::<96>()
+            .0
+            .iter()
             .map(|w| (w.iter().map(|v| v * v).sum::<f32>() / w.len() as f32).sqrt())
             .fold(f32::INFINITY, f32::min)
     }

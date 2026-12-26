@@ -155,12 +155,8 @@ impl AutoNotch {
         let limit = ((limit_hz / bin_hz).floor() as usize).min(FFT_SIZE / 2 - 1);
 
         let mut pass = Vec::with_capacity(2 * limit + 1);
-        for k in 0..=limit {
-            pass.push(self.mags[k]);
-        }
-        for k in (FFT_SIZE - limit)..FFT_SIZE {
-            pass.push(self.mags[k]);
-        }
+        pass.extend_from_slice(&self.mags[..=limit]);
+        pass.extend_from_slice(&self.mags[FFT_SIZE - limit..]);
         pass.sort_by(f32::total_cmp);
         let median = pass[pass.len() / 2].max(f32::MIN_POSITIVE);
         let threshold = median * 10.0_f32.powf(MIN_SNR_DB / 20.0);

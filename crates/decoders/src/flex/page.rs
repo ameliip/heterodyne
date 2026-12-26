@@ -187,7 +187,9 @@ fn numeric_text(words: &[u32], skip: usize) -> String {
         .skip(skip)
         .collect();
     let text: String = bits
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| {
             let code = c
                 .iter()

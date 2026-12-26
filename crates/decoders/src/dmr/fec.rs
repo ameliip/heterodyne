@@ -189,8 +189,7 @@ pub fn rs_12_9_parity(data: &[u8; 9]) -> [u8; 3] {
     // g(x) = (x + α)(x + α²)(x + α³): remainder of data(x)·x³ by g(x).
     let g = gf();
     let mut gpoly = vec![1u8];
-    for j in 1..=3 {
-        let root = g.exp[j];
+    for &root in &g.exp[1..=3] {
         let mut next = vec![0u8; gpoly.len() + 1];
         for (i, c) in gpoly.iter().enumerate() {
             next[i] ^= *c;

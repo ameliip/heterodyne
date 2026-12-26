@@ -244,7 +244,7 @@ fn decode_iso7(bytes: &[u8]) -> String {
         bits.extend((0..8).map(|i| (b >> (7 - i)) & 1));
     }
     let mut out = String::new();
-    for chunk in bits.chunks_exact(7) {
+    for chunk in bits.as_chunks::<7>().0 {
         let v = chunk.iter().fold(0u8, |a, b| a << 1 | *b);
         if v == 0 {
             break;
@@ -256,7 +256,9 @@ fn decode_iso7(bytes: &[u8]) -> String {
 
 fn decode_utf16be(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .take_while(|u| *u != 0)
         .collect();
@@ -277,7 +279,9 @@ pub fn decode_defined_text(format: u8, bytes: &[u8]) -> Option<String> {
         20 => Some(decode_utf16be(bytes)),
         21 => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|u| *u != 0)
                 .collect();

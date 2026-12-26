@@ -244,7 +244,9 @@ impl IpHeader {
     /// From the N-PDU bits (whole octets; trailing bits ignored).
     pub fn parse(bits: &[u8]) -> IpHeader {
         let bytes: Vec<u8> = bits
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| c.iter().fold(0u8, |a, &b| a << 1 | (b & 1)))
             .collect();
         let Some(&first) = bytes.first() else {

@@ -761,7 +761,7 @@ impl AcelpDecoder {
         let mut last_t0 = self.old_t0;
         let mut t0_min = 0i16;
 
-        for (i_subfr, chunk) in subframe_params.chunks_exact(5).enumerate() {
+        for (i_subfr, chunk) in subframe_params.as_chunks::<5>().0.iter().enumerate() {
             let index = chunk[0];
             let (t0, t0_frac) = if i_subfr == 0 {
                 if bfi == 0 {
