@@ -112,6 +112,8 @@ pub(crate) struct RadioView {
     pub(crate) waterfall: Waterfall,
     pub(crate) latest: Arc<Vec<f32>>,
     pub(crate) image: Arc<RenderImage>,
+    /// New waterfall rows arrived since the last render.
+    pub(crate) image_dirty: bool,
     /// Images replaced since the last repaint.
     pub(crate) retired: Vec<Arc<RenderImage>>,
     /// Images replaced before the last repaint: no scene uses them anymore.
@@ -138,6 +140,7 @@ impl RadioView {
             waterfall,
             latest: Arc::new(vec![MIN_DB; FFT_SIZE]),
             image,
+            image_dirty: false,
             retired: Vec::new(),
             to_drop: Vec::new(),
             view_range: ViewRange::full(sample_rate),
@@ -165,8 +168,17 @@ impl RadioView {
         }
     }
 
-    /// Rebuilds the waterfall image after a batch of rows and retires the previous one.
-    pub(crate) fn refresh_image(&mut self) {
+    /// Marks the waterfall image as needing a rebuild at the next render.
+    pub(crate) fn mark_image_dirty(&mut self) {
+        self.image_dirty = true;
+    }
+
+    /// Rebuilds the waterfall image only when new rows arrived since the last render.
+    pub(crate) fn sync_image(&mut self) {
+        if !self.image_dirty {
+            return;
+        }
+        self.image_dirty = false;
         let image = make_image(&self.waterfall);
         self.retired.push(std::mem::replace(&mut self.image, image));
     }
@@ -2576,4 +2588,39 @@ fn paint_waterfall(
     );
     let _ = window.paint_image(bounds, image_bounds, Corners::default(), image, 0, false);
     paint_vfos(bounds, &overlay.vfos, window);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RadioView;
+
+    #[test]
+    fn waterfall_image_is_rebuilt_only_when_dirty() {
+        let mut view = RadioView::new(2_400_000.0);
+        let initial_id = view.image.id;
+
+        view.sync_image();
+        assert_eq!(view.image.id, initial_id);
+        assert!(view.retired.is_empty());
+
+        view.mark_image_dirty();
+        view.sync_image();
+        assert_ne!(view.image.id, initial_id);
+        assert_eq!(view.retired.len(), 1);
+        assert_eq!(view.retired[0].id, initial_id);
+        assert!(!view.image_dirty);
+
+        let synced_id = view.image.id;
+        // Without a render, repeated rows only set the flag: no image is retired.
+        for _ in 0..100 {
+            view.mark_image_dirty();
+        }
+        assert_eq!(view.retired.len(), 1);
+        assert_eq!(view.image.id, synced_id);
+        view.sync_image();
+        assert_eq!(view.retired.len(), 2);
+        assert_ne!(view.image.id, synced_id);
+        view.sync_image();
+        assert_eq!(view.retired.len(), 2);
+    }
 }

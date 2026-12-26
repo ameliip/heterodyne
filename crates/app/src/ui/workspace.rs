@@ -1660,7 +1660,7 @@ impl Workspace {
             && let Some(db) = newest
         {
             self.radio.latest = Arc::new(db);
-            self.radio.refresh_image();
+            self.radio.mark_image_dirty();
         }
     }
 
@@ -2655,6 +2655,7 @@ impl Render for Workspace {
         for image in self.radio.to_drop.drain(..) {
             let _ = window.drop_image(image);
         }
+        self.radio.sync_image();
         self.radio.to_drop.append(&mut self.radio.retired);
         if self.view == AppView::Radio {
             self.radio.update_rates();

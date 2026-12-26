@@ -3,7 +3,7 @@
 ; Build from the repository root with:
 ;   ISCC packaging\windows\heterodyne.iss
 ; Optional preprocessor defines:
-;   /DAppVersion=0.5.1  override the version read from Cargo.toml
+;   /DAppVersion=0.5.2  override the version read from Cargo.toml
 ;   /DSourceDir=...     directory containing heterodyne-app.exe and heterodyne.exe
 ;   /DOutputDir=...     directory for Heterodyne-Setup-vX.Y.Z-x64.exe
 
