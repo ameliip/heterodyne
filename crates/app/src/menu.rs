@@ -87,18 +87,27 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// Runs `f` on the active window once the current action dispatch has returned the window to
+/// the app. Global action handlers run while the window is borrowed by the dispatch tree, so
+/// updating that window synchronously here would fail silently.
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        let Some(window) = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next())
+        else {
+            return;
+        };
+        let _ = window.update(cx, |_, window, cx| f(window, cx));
+    });
+}
+
 fn about(_: &About, cx: &mut App) {
-    let Some(window) = cx
-        .active_window()
-        .or_else(|| cx.windows().into_iter().next())
-    else {
-        return;
-    };
     let description = format!(
         "Heterodyne SDR receiver\nVersion {}\n\nMIT License",
         env!("CARGO_PKG_VERSION")
     );
-    let _ = window.update(cx, |_, window, cx| {
+    with_active_window(cx, move |window, cx| {
         window.open_alert_dialog(cx, move |alert, _, _| {
             alert
                 .title("Heterodyne")
@@ -136,21 +145,15 @@ fn quit(_: &Quit, cx: &mut App) {
 }
 
 fn minimize(_: &Minimize, cx: &mut App) {
-    if let Some(window) = cx.active_window() {
-        let _ = window.update(cx, |_, window, _| window.minimize_window());
-    }
+    with_active_window(cx, |window, _| window.minimize_window());
 }
 
 fn zoom(_: &Zoom, cx: &mut App) {
-    if let Some(window) = cx.active_window() {
-        let _ = window.update(cx, |_, window, _| window.zoom_window());
-    }
+    with_active_window(cx, |window, _| window.zoom_window());
 }
 
 fn toggle_full_screen(_: &ToggleFullScreen, cx: &mut App) {
-    if let Some(window) = cx.active_window() {
-        let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
-    }
+    with_active_window(cx, |window, _| window.toggle_fullscreen());
 }
 
 fn bring_all_to_front(_: &BringAllToFront, cx: &mut App) {
